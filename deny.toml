@@ -1,0 +1,73 @@
+# MathRix Root Workspace cargo-deny Policy (cargo-deny 0.22+)
+#
+# This policy governs the full workspace, which includes GPL-3.0-or-later
+# application, CAS, structures, proof, and bridge crates.
+# Every MIT OR Apache-2.0 reusable crate is additionally checked against the
+# strict permissive allowlist in `tools/deny-mit.toml` via `tools/check_local.ps1`.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+ignore = []
+
+[licenses]
+# Allowed SPDX identifiers for the GPL-3.0-or-later root workspace.
+# Note: GPL-2.0-only, AGPL, and non-OSI / source-available licenses are forbidden.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    "GPL-3.0-or-later",
+    "LGPL-3.0-or-later",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+exceptions = []
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+allow-workspace = false
+deny = [
+    # Explicitly forbid non-OSI / source-available or LGPL crates that would
+    # statically contaminate MIT crates or violate license policy.
+    { crate = "symbolica", reason = "Source-available / non-OSI license (ADR-0002)" },
+    { crate = "malachite", reason = "LGPL-3.0 static Rust crate; use dashu + dynamic FLINT bridge (ADR-0002)" },
+    { crate = "rug", reason = "LGPL-3.0 GMP wrapper requiring MSYS2 on Windows; use FLINT bridge (ADR-0001)" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+# GPUI / Zed pinned git dependencies will be explicitly allowed when added in Sprint 2.
+github = []
+gitlab = []
+bitbucket = []

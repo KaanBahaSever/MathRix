@@ -1,0 +1,64 @@
+# MathRix Cargo Workspace
+#
+# Split Licensing Policy (ADR-0002):
+#   - Reusable infrastructure crates declare `license = "MIT OR Apache-2.0"` explicitly.
+#   - Application, CAS, structures, proof, and bridge crates declare `license = "GPL-3.0-or-later"`.
+#   - Every crate MUST declare its own `license` field explicitly (never inherited blindly),
+#     and every MIT/Apache crate is audited individually by `tools/deny-mit.toml`.
+
+[workspace]
+resolver = "2"
+# Sprint 1 crates are added here at the start of Phase B implementation.
+members = []
+
+[workspace.package]
+version = "0.1.0-alpha.0"
+edition = "2024"
+rust-version = "1.86"
+authors = ["MathRix Contributors"]
+repository = "https://github.com/mathrix-project/mathrix"
+homepage = "https://github.com/mathrix-project/mathrix"
+keywords = ["mathematics", "cas", "symbolic", "numerical", "gpui"]
+categories = ["mathematics", "science"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Allow pragmatic math/AST patterns without noisy false positives.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+
+[workspace.dependencies]
+# Sprint 1 approved third-party dependencies (all MIT / Apache-2.0 / BSD / ISC / Unicode)
+dashu-int = "0.4"
+dashu-ratio = "0.4"
+dashu-float = "0.4"
+rustc-hash = "2.1"
+hashbrown = "0.15"
+smallvec = { version = "1.15", features = ["union"] }
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+postcard = { version = "1.1", features = ["use-std"] }
+clap = { version = "4.5", features = ["derive"] }
+toml = "0.8"
+unicode-ident = "1.0"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+] }
+libc = "0.2"
+proptest = "1.6"

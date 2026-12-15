@@ -1,0 +1,104 @@
+# MathRix Theme: Defter (Default signature theme)
+# Warm ivory paper, fountain-pen ink, and coral accent.
+# Includes a 24px dot grid on the worksheet canvas.
+# All text/surface pairs are WCAG AA verified (>= 4.73:1 contrast).
+#
+# Secondary rule (Light mode):
+#   `secondary` (#E5553A) is reserved for graphics, icons, root dots, and accent bars.
+#   Always use `secondary_text` (#B53A22, >= 5.4:1 on white) for text or badges.
+# Integral area fills use the corresponding plot series color at 18% opacity (Light)
+# or 28% opacity (Dark).
+
+id = "defter"
+display_name_en = "Notebook"
+display_name_tr = "Defter"
+is_default = true
+
+[grid]
+kind = "dot"
+spacing_px = 24
+
+[radii]
+slot = 6
+card = 14
+panel = 20
+
+[light]
+name_en = "Notebook"
+name_tr = "Defter"
+appearance = "light"
+bg = "#EFEBE3"
+sidebar = "#F6F3EC"
+canvas = "#FBF9F4"
+canvas_grid = "#E6E0D3"
+card = "#FFFFFF"
+input_well = "#FFFFFF"
+step_bg = "#F5F2EA"
+border = "#E2DCCF"
+text = "#1D1B17"
+muted = "#6B655A"
+primary = "#2B4ACB"
+secondary = "#E5553A"
+secondary_text = "#B53A22"
+exact = "#2340B8"
+exact_badge = "#E9EDFF"
+approx = "#3E7C76"
+chip_primary_bg = "#2B4ACB"
+chip_primary_text = "#FFFFFF"
+chip_bg = "#FFFFFF"
+chip_border = "#D9D2C3"
+chip_text = "#2A2722"
+chip_done_bg = "#E6F2EE"
+chip_done_text = "#1F6B5C"
+slot = "#EEF1FF"
+slot_active = "#2B4ACB"
+math_var = "#1D1B17"
+math_const = "#2340B8"
+math_unit = "#3E7C76"
+placeholder = "#6B655A"
+error = "#B53A22"
+verdict_proven = "#1F6B5C"
+verdict_refuted = "#B53A22"
+verdict_unknown = "#6B655A"
+integral_fill_opacity = 0.18
+plot = ["#2B4ACB", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9"]
+
+[dark]
+name_en = "Night Notebook"
+name_tr = "Gece Defteri"
+appearance = "dark"
+bg = "#141311"
+sidebar = "#1A1916"
+canvas = "#1F1E1A"
+canvas_grid = "#2E2C27"
+card = "#26241F"
+input_well = "#1B1A17"
+step_bg = "#2C2A24"
+border = "#38352E"
+text = "#EDE8DE"
+muted = "#A39C8E"
+primary = "#8FA6FF"
+secondary = "#FF8A6B"
+secondary_text = "#FF8A6B"
+exact = "#AFC0FF"
+exact_badge = "#262D4D"
+approx = "#7CC4B8"
+chip_primary_bg = "#8FA6FF"
+chip_primary_text = "#10152E"
+chip_bg = "#2A2823"
+chip_border = "#45413A"
+chip_text = "#E6E0D4"
+chip_done_bg = "#1E3330"
+chip_done_text = "#8FD9C8"
+slot = "#232A45"
+slot_active = "#8FA6FF"
+math_var = "#EDE8DE"
+math_const = "#AFC0FF"
+math_unit = "#7CC4B8"
+placeholder = "#A39C8E"
+error = "#FF8A6B"
+verdict_proven = "#8FD9C8"
+verdict_refuted = "#FF8A6B"
+verdict_unknown = "#A39C8E"
+integral_fill_opacity = 0.28
+plot = ["#8FA6FF", "#FF9A5C", "#3CCB9C", "#E89AC7", "#F2C14E", "#7FD0F5"]

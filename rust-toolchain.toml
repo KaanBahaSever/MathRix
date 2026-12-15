@@ -1,0 +1,5 @@
+# MathRix Rust toolchain configuration.
+# Verified on rustc 1.100.1 (x86_64-pc-windows-msvc). Workspace MSRV is 1.86.
+[toolchain]
+channel = "stable"
+components = ["clippy", "rustfmt"]

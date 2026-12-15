@@ -1,0 +1,31 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+
+# IDE / Editor artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local native bridge / prebuilt FLINT artifacts (v0.2+)
+/bridges/*/build/
+/tools/.cache/
+*.dll
+*.dylib
+*.so
+*.pdb
+*.lib
+*.exp
+
+# Local logs & temporary scratch files
+*.log
+*.tmp
+.env
+.env.local

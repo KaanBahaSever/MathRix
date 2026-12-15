@@ -1,0 +1,103 @@
+# MathRix Theme: Prizma (Prism)
+# Lavender, violet, and mint; lively tactility paired with serious mathematical legibility.
+# All text/surface pairs are WCAG AA verified (>= 4.73:1 contrast).
+#
+# Secondary rule (Light mode):
+#   `secondary` (#10B48A) is reserved for graphics, icons, root dots, and accent bars.
+#   Always use `secondary_text` (#0A755A, >= 5.4:1 on white) for text or badges.
+# Integral area fills use the corresponding plot series color at 18% opacity (Light)
+# or 28% opacity (Dark).
+
+id = "prizma"
+display_name_en = "Prism"
+display_name_tr = "Prizma"
+is_default = false
+
+[grid]
+kind = "line"
+spacing_px = 24
+
+[radii]
+slot = 6
+card = 14
+panel = 20
+
+[light]
+name_en = "Prism"
+name_tr = "Prizma"
+appearance = "light"
+bg = "#F1EEF8"
+sidebar = "#F7F5FC"
+canvas = "#FCFBFF"
+canvas_grid = "#ECE7F7"
+card = "#FFFFFF"
+input_well = "#FFFFFF"
+step_bg = "#F4F1FB"
+border = "#E0DAEE"
+text = "#1A1530"
+muted = "#6A6385"
+primary = "#6A45F5"
+secondary = "#10B48A"
+secondary_text = "#0A755A"
+exact = "#5232DE"
+exact_badge = "#EEE8FF"
+approx = "#0F7A68"
+chip_primary_bg = "#6A45F5"
+chip_primary_text = "#FFFFFF"
+chip_bg = "#FFFFFF"
+chip_border = "#DCD4EE"
+chip_text = "#241D3D"
+chip_done_bg = "#E2F6EF"
+chip_done_text = "#0D6E58"
+slot = "#F1ECFF"
+slot_active = "#6A45F5"
+math_var = "#1A1530"
+math_const = "#5232DE"
+math_unit = "#0A755A"
+placeholder = "#6A6385"
+error = "#B53A22"
+verdict_proven = "#0D6E58"
+verdict_refuted = "#B53A22"
+verdict_unknown = "#6A6385"
+integral_fill_opacity = 0.18
+plot = ["#6A45F5", "#E8590C", "#0EA47A", "#D63384", "#E0A100", "#1C9BD8"]
+
+[dark]
+name_en = "Night Prism"
+name_tr = "Prizma Gece"
+appearance = "dark"
+bg = "#110F1A"
+sidebar = "#161321"
+canvas = "#1A1727"
+canvas_grid = "#262139"
+card = "#211D31"
+input_well = "#171424"
+step_bg = "#282339"
+border = "#342E4A"
+text = "#EEEAF8"
+muted = "#A69FBF"
+primary = "#A58BFF"
+secondary = "#4FD6AE"
+secondary_text = "#4FD6AE"
+exact = "#BDA9FF"
+exact_badge = "#2B2350"
+approx = "#7ED9C0"
+chip_primary_bg = "#A58BFF"
+chip_primary_text = "#150D33"
+chip_bg = "#241F36"
+chip_border = "#3D3556"
+chip_text = "#E4DEF5"
+chip_done_bg = "#173329"
+chip_done_text = "#86E0C3"
+slot = "#2A2248"
+slot_active = "#A58BFF"
+math_var = "#EEEAF8"
+math_const = "#BDA9FF"
+math_unit = "#7ED9C0"
+placeholder = "#A69FBF"
+error = "#FF8C8C"
+verdict_proven = "#86E0C3"
+verdict_refuted = "#FF8C8C"
+verdict_unknown = "#A69FBF"
+integral_fill_opacity = 0.28
+plot = ["#A58BFF", "#FF9461", "#3FD1A0", "#F27BB4", "#F5C451", "#5CC8F2"]

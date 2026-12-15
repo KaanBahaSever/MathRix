@@ -1,0 +1,65 @@
+# MathRix Strict Permissive License Policy for MIT OR Apache-2.0 Crates (cargo-deny 0.22+)
+#
+# Executed individually on every reusable infrastructure crate by `tools/check_local.ps1`
+# and `tools/check_local.sh` to guarantee ZERO copyleft (GPL/LGPL/AGPL/MPL) leakage
+# into MIT OR Apache-2.0 crates (ADR-0002).
+
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+ignore = []
+
+[licenses]
+# Strictly permissive SPDX identifiers ONLY.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+exceptions = []
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+allow-workspace = false
+deny = [
+    { crate = "symbolica", reason = "Source-available / non-OSI license (ADR-0002)" },
+    { crate = "malachite", reason = "LGPL-3.0 cannot enter MIT/Apache crates (ADR-0002)" },
+    { crate = "rug", reason = "LGPL-3.0 cannot enter MIT/Apache crates (ADR-0002)" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []

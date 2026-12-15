@@ -1,0 +1,103 @@
+# MathRix Theme: Gokyuzu (Sky)
+# A 2026 interpretation of Microsoft Mathematics' fresh blue: crisp clarity with sunflower accent.
+# All text/surface pairs are WCAG AA verified (>= 4.73:1 contrast).
+#
+# Secondary rule (Light mode):
+#   `secondary` (#FFB21E) is reserved for graphics, icons, root dots, and accent bars.
+#   Always use `secondary_text` (#945E00, >= 5.4:1 on white) for text or badges.
+# Integral area fills use the corresponding plot series color at 18% opacity (Light)
+# or 28% opacity (Dark).
+
+id = "gokyuzu"
+display_name_en = "Sky"
+display_name_tr = "Gökyüzü"
+is_default = false
+
+[grid]
+kind = "line"
+spacing_px = 24
+
+[radii]
+slot = 6
+card = 14
+panel = 20
+
+[light]
+name_en = "Sky"
+name_tr = "Gökyüzü"
+appearance = "light"
+bg = "#EAF0F7"
+sidebar = "#F3F7FC"
+canvas = "#F7FAFD"
+canvas_grid = "#E6EDF6"
+card = "#FFFFFF"
+input_well = "#FFFFFF"
+step_bg = "#F1F5FB"
+border = "#D5DEEA"
+text = "#0E1A2B"
+muted = "#5A6B82"
+primary = "#1663E0"
+secondary = "#FFB21E"
+secondary_text = "#945E00"
+exact = "#0B4FC0"
+exact_badge = "#E2ECFF"
+approx = "#56657A"
+chip_primary_bg = "#1663E0"
+chip_primary_text = "#FFFFFF"
+chip_bg = "#FFFFFF"
+chip_border = "#CBD7E6"
+chip_text = "#13253D"
+chip_done_bg = "#E3F5EA"
+chip_done_text = "#1A7A45"
+slot = "#EAF2FF"
+slot_active = "#1663E0"
+math_var = "#0E1A2B"
+math_const = "#0B4FC0"
+math_unit = "#1A7A45"
+placeholder = "#5A6B82"
+error = "#B53A22"
+verdict_proven = "#1A7A45"
+verdict_refuted = "#B53A22"
+verdict_unknown = "#5A6B82"
+integral_fill_opacity = 0.18
+plot = ["#1663E0", "#E8590C", "#2B9348", "#B5179E", "#F2A900", "#00A6C8"]
+
+[dark]
+name_en = "Night Sky"
+name_tr = "Gece Gökyüzü"
+appearance = "dark"
+bg = "#0B1220"
+sidebar = "#0F1829"
+canvas = "#121C30"
+canvas_grid = "#1B2840"
+card = "#172338"
+input_well = "#0F182A"
+step_bg = "#1B2940"
+border = "#26354F"
+text = "#E6EEF9"
+muted = "#93A3BC"
+primary = "#5EA2FF"
+secondary = "#FFC547"
+secondary_text = "#FFC547"
+exact = "#93C2FF"
+exact_badge = "#1A2E52"
+approx = "#A3B1C6"
+chip_primary_bg = "#5EA2FF"
+chip_primary_text = "#06142B"
+chip_bg = "#1A2740"
+chip_border = "#2E4061"
+chip_text = "#DCE6F5"
+chip_done_bg = "#15342A"
+chip_done_text = "#7FDCA4"
+slot = "#1A2C4D"
+slot_active = "#5EA2FF"
+math_var = "#E6EEF9"
+math_const = "#93C2FF"
+math_unit = "#7FDCA4"
+placeholder = "#93A3BC"
+error = "#FF8C6B"
+verdict_proven = "#7FDCA4"
+verdict_refuted = "#FF8C6B"
+verdict_unknown = "#93A3BC"
+integral_fill_opacity = 0.28
+plot = ["#5EA2FF", "#FF8C42", "#4CC38A", "#E879C9", "#FFD15C", "#3DD6E8"]
