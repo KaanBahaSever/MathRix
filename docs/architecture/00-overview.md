@@ -18,7 +18,7 @@
 | Pillar | Locked design | Controlling ADR |
 | :--- | :--- | :---: |
 | **Rust brain + FLINT 3 muscle** | Parsing, representation, simplification, rewrite rules, step traces, solvers, 1000+ op registry and structure/proof engine are written in Rust. Heavy number, polynomial, algebraic (`qqbar`) and rigorous ball (`arb`/`acb`) arithmetic use **FLINT 3** via a runtime-loaded C-ABI bridge DLL inside the worker only. | [ADR-0001](../adr/ADR-0001.md) |
-| **Split licensing with a hard wall** | Reusable infrastructure crates (14 crates, including units, ODE, linear algebra, plotting, GPU, math layout and protocol DTOs) are **MIT OR Apache-2.0**. The desktop app, CAS, structure/proof engine, worker and front ends are **GPL-3.0-or-later**. Per-crate `cargo deny` enforces zero MIT→GPL leakage. | [ADR-0002](../adr/ADR-0002.md) |
+| **Split licensing with a hard wall** | Reusable infrastructure crates (15 crates, including units, ODE, linear algebra, plotting, GPU, math layout, export and protocol DTOs) are **MIT OR Apache-2.0**. The desktop app, CAS, structure/proof engine, worker and front ends are **GPL-3.0-or-later**. Per-crate `cargo deny` enforces zero MIT→GPL leakage. | [ADR-0002](../adr/ADR-0002.md) |
 | **Four-layer representation** | `SourceDoc`/`EditTree` → `SurfaceAST` → per-job hash-consed arena DAG `CoreIR` (radians, exact rationals, no `Ord` on `ExprId`) → `DisplayIR`. Minimal automatic simplification preserves pedagogical steps. | [ADR-0003](../adr/ADR-0003.md) |
 | **Exact + guaranteed decimal + 3-valued truth** | Symbolic exact form paired with adaptive ball arithmetic (every displayed digit certified, `p_max` cap). Zero equivalence and property decisions are strictly three-valued: `True/Proven`, `False/Refuted` (concrete counterexample), or `Unknown`. Pre-evaluation `pow_result_bits` guards against `2^(2^30)` OOM. | [ADR-0004](../adr/ADR-0004.md), [ADR-0011](../adr/ADR-0011.md) |
 | **Honest step-by-step** | Three tiers: real Rust rewrite steps, oracle result + cheap Rust verification step, or an honest *"verified"* badge with zero fabricated prose. | [ADR-0005](../adr/ADR-0005.md) |
@@ -26,6 +26,7 @@
 | **Silent CPU SIMD + `wgpu` dispatch** | Precision tags (`Exact`, `Guaranteed`, `Answer`, `Visual`, `Statistical`) route work silently. Exact and `verify` always run on CPU; `wgpu` powers visualization (zero-copy VRAM within `wgpu`, async double-buffered readback to GPUI in v0.3) and Freivalds-checked large GEMM / Monte Carlo, chunked to 10–16 ms to avoid Windows TDR. | [ADR-0007](../adr/ADR-0007.md) |
 | **Clean, predictable UX** | Default UI mode is `ℝ + Degree (°)` (TI-Nspire consistent); external API defaults to `real + rad`. User-selectable decimal mark (`Auto | Dot | Comma`; Code Mode/CLI/MCP always `.`). Non-reactive worksheet (`Stale` badges + one-click *Update all*), max `1 + ≤3` chips (+ `⋯`), 34 courses tucked behind `Ctrl+K` and a single *Courses* drawer. | [ADR-0008](../adr/ADR-0008.md), [ADR-0009](../adr/ADR-0009.md) |
 | **External AI without bloat or risk** | Single `mathrix` binary, JSON schema `1.0`, deterministic exit codes `0..4`, 9 orthogonal MCP tools, opt-in Live IPC (Windows DACL Named Pipe / POSIX `0600` UDS, 256-bit token, append-only `[AI]` cells, zero filesystem/shell surface). | [ADR-0010](../adr/ADR-0010.md) |
+| **Portable worksheets & honest export** | User documents are diffable UTF-8 JSON `*.mathrix` files (atomic save, untrusted result cache, opening never evaluates); large data uses an opt-in `*.mathrixz` bundle; SQLite holds only disposable app-local state. The MIT `mathrix-export` crate writes LaTeX/Typst/Markdown/HTML+MathML/PDF/SVG/PNG/CSV/JSON/NPY/3D meshes without ever writing uncertified digits. | [ADR-0013](../adr/ADR-0013.md) |
 | **Local-only quality & English codebase** | Zero GitHub Actions / cloud CI; all checks run locally via `tools/check_local.ps1` / `tools/check_local.sh`. 100% English repo, extensible `en`/`tr` UI localization via `locales/*.toml`. | [ADR-0012](../adr/ADR-0012.md) |
 
 ---
@@ -96,6 +97,7 @@ Crates are introduced incrementally by milestone (see [ROADMAP.md](../ROADMAP.md
 | `mathrix-gpu` | `wgpu` compute: zero-copy VRAM visuals, `df64` self-test, Freivalds GEMM, Monte Carlo | `linalg` | ✅ | **v0.3 / v0.4.x** |
 | `mathrix-geom` | 2D/3D numeric geometry constraint solver (LM/DogLeg + DOF rank analysis) | `linalg` | ✅ | **v0.6+** |
 | `mathrix-lean` | External `lean --server` LSP client + `CoreIR`/step-chain Lean 4 emitter | `ir`, `proto` | ✅ | **v0.6+** |
+| `mathrix-export` | Multi-format export (LaTeX, Typst, Markdown, HTML+MathML, PDF, SVG, PNG, CSV/TSV, JSON, NPY, OBJ/STL/glTF, opt. Parquet) from MIT inputs only | `proto`, `ir`, `mathlayout`, `plot` | ✅ | **v0.1** (text) / **v0.3** (3D, Parquet) |
 
 ### 4.2 Application, CAS & Curriculum Crates (`GPL-3.0-or-later`)
 
@@ -108,7 +110,7 @@ Crates are introduced incrementally by milestone (see [ROADMAP.md](../ROADMAP.md
 | `mathrix-cli` | `mathrix` binary entry point, subcommands, JSON `1.0`, exit codes `0..4` | **Sprint 1** |
 | `mathrix-classify` | `<1 ms` deterministic smart-chip classifier (max `1 + ≤3` + `⋯`, zero computation) | **Sprint 2** |
 | `mathrix-calculus` | Differentiation (100% stepped), Rubi integration (Phases 1–2), limits/Gruntz, series | **Sprint 2 / v0.2** |
-| `mathrix-app` | GPUI desktop shell, worksheet, palettes, Live IPC gate, `.mxw` persistence | **Sprint 2** |
+| `mathrix-app` | GPUI desktop shell, worksheet, palettes, Live IPC gate, `.mathrix` persistence (atomic save), app-local SQLite state (`state.db`) | **Sprint 2** |
 | `mathrix-solve` | Equations, inequalities, extraneous-root checks, systems, symbolic ODEs | **Sprint 3 / v0.3** |
 | `mathrix-mcp` | JSON-RPC 2.0 MCP server (9 orthogonal tools) + Live IPC client | **Sprint 3** |
 | `mathrix-editor` | GPUI `MathView` (read-only 2D in alpha) + full interactive `MathEditor` (v0.1) | **Sprint 4–6 / v0.1** |
@@ -126,7 +128,7 @@ Crates are introduced incrementally by milestone (see [ROADMAP.md](../ROADMAP.md
 | :---: | :--- | :--- |
 | 1 | **[00-overview.md](00-overview.md)** *(this document)* | Big picture, pillars, crate/license boundaries |
 | 2 | **[01-brand-and-design-system.md](01-brand-and-design-system.md)** | `MathRix` identity, Porcelain M-Saddle + dot icon spec, 6 WCAG themes, typography, red-line UX |
-| 3 | **[02-ui-and-2d-editor.md](02-ui-and-2d-editor.md)** | GPUI architecture, 120 FPS budget, OpenType `MATH` layout engine, 2D editor, 20 scenes, `.mxw` & export |
+| 3 | **[02-ui-and-2d-editor.md](02-ui-and-2d-editor.md)** | GPUI architecture, 120 FPS budget, OpenType `MATH` layout engine, 2D editor, 20 scenes, `.mathrix` worksheets & export |
 | 4 | **[03-core-engine.md](03-core-engine.md)** | 4-layer IR, exact/ball pipeline, 3-valued zero test, step policy, workers, GPU dispatch, curriculum structures |
 | 5 | **[04-external-ai-mcp-ipc.md](04-external-ai-mcp-ipc.md)** | CLI contract, JSON `1.0` envelope, 9 MCP tools, Live IPC threat model |
 | 6 | **[05-curriculum-map.md](05-curriculum-map.md)** | All 5 departments / 34 undergraduate courses mapped to solvers, certificates, scenes and chips |

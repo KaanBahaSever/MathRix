@@ -63,7 +63,7 @@ All execution modes ship inside a **single multi-call binary** (`mathrix`). Ship
 
 | Command | Purpose | Example |
 | :--- | :--- | :--- |
-| `mathrix [file.mxw]` | Launch the GPUI desktop application | `mathrix` / `mathrix analysis_hw.mxw` |
+| `mathrix [file.mathrix]` | Launch the GPUI desktop application | `mathrix` / `mathrix analysis_hw.mathrix` |
 | `mathrix eval <expr>` | Exact form + guaranteed decimal digits + optional steps | `mathrix eval "sqrt(8) + 2" --digits 20 --steps student --json` |
 | `mathrix solve <eq>` | Equations, inequalities, systems, ODEs, linear systems | `mathrix solve "x^2 - 2 = 0" --var x --domain real --json` |
 | `mathrix verify <claim>` | Three-valued verification (equivalence, diff/int, roots, proofs) | `mathrix verify "diff(sin(x^2), x) == 2*x*cos(x^2)" --json` |
@@ -72,6 +72,7 @@ All execution modes ship inside a **single multi-call binary** (`mathrix`). Ship
 | `mathrix numeric <subcmd>` | Numerical analysis, crypto, LP, finance, coding (`root`, `interp`, `quad`, `ode`, `linalg`, `crypto`, `lp`, `finance`, `coding`) | `mathrix numeric root "cos(x)-x" --method newton --x0 0.5 --table --json` |
 | `mathrix units <expr>` | Dimensional analysis and unit conversion | `mathrix units "9.80665 m/s^2 * 120 kg" --to N --json` |
 | `mathrix plot <expr>` | Headless SVG/PNG export or `--live` push to open GPUI window | `mathrix plot "sin(x)/x" --range -10:10 --out graph.svg` |
+| `mathrix export <file.mathrix>` | Export a `.mathrix` worksheet or single cell via `mathrix-export` (`--format`, `--cell`, `--out`; [ADR-0013](../adr/ADR-0013.md)) | `mathrix export analysis_hw.mathrix --format pdf --out analysis_hw.pdf` |
 | `mathrix mcp` | Run MCP server (`--transport stdio` default; `--transport http --bind 127.0.0.1:31415`) | `mathrix mcp` |
 | `mathrix worker` | Internal isolated worker subprocess (`MXP1` binary IPC; internal use) | *(internal)* |
 
@@ -158,7 +159,10 @@ Designed for shell pipelines, differential testing, and agent automation:
 | **6** | `mathrix_numeric` | Numerical analysis, crypto/ECC, coding theory, linear programming, finance, linear algebra, ODEs, Monte Carlo (with iteration/error/Simplex/amortization tables) | `task` (`root\|interp\|quad\|ode\|linalg\|crypto\|lp\|finance\|coding\|monte_carlo`), `spec` (JSON), `tol?`, `return_table?`, `seed?` | `value`, `error_bound`, `iterations_table[]`, `confidence_interval?`, `precision_tag`, `hardware_used` | **v0.2** *(crypto/root)* / **v0.3** *(ode/linalg/num)* / **v0.3.x** *(lp/finance/coding)* / **v0.4.x** *(monte_carlo)* |
 | **7** | `mathrix_units` | Dimensional analysis, dimensional consistency checks, and exact/decimal unit conversion | `expr`, `target_unit?`, `check_dimension_of?` | `value_exact`, `value_decimal`, `dimension_vec`, `si_canonical`, `compatible` (`bool`) | **v0.3** |
 | **8** | `mathrix_session` | Isolated multi-turn sessions backed by `SessionLog` (stateless by default when omitted) | `action` (`create\|define\|assume\|list\|reset\|close`), `session_id?`, `payload?` | `session_id`, `session_rev`, `definitions[]`, `assumptions[]` | **v0.1** |
-| **9** | `mathrix_live_canvas` | Live interaction with an open MathRix GPUI window (`read_worksheet`, `append_cell` using canonical `.mxw` `input_code`, `render_plot_scene` using `mathrix-proto::SceneKind`) | `action` (`read_worksheet\|append_cell\|render_plot_scene`), `input_code?` / `scene_kind?` + `scene_spec?`, `token?` | `applied` (`bool`), `cell_id?`, `scene_id?`, `permission_denied_reason?` | **v0.1** *(2D)* / **v0.3** *(3D/scenes)* |
+| **9** | `mathrix_live_canvas` | Live interaction with an open MathRix GPUI window (`read_worksheet`, `append_cell` using canonical `.mathrix` `input_code`, `render_plot_scene` using `mathrix-proto::SceneKind`) | `action` (`read_worksheet\|append_cell\|render_plot_scene`), `input_code?` / `scene_kind?` + `scene_spec?`, `token?` | `applied` (`bool`), `cell_id?`, `scene_id?`, `permission_denied_reason?` | **v0.1** *(2D)* / **v0.3** *(3D/scenes)* |
+
+> [!NOTE]
+> **Inline export without tool bloat ([ADR-0013](../adr/ADR-0013.md)):** Result-returning tools accept an optional `export_format` parameter that returns rendered output inline (UTF-8 text or base64, capped at **8 MiB**). MCP adds **no 10th tool** and performs **zero filesystem writes**.
 
 ### Read-Only MCP Resources
 
@@ -185,8 +189,8 @@ When an external agent verifies a derivation or explores a dynamical system, it 
 
 - Live IPC starts **disabled**. There is no separate status bar; users opt in via **`Ctrl+K` → "Enable Live AI Connection"** or Settings. While active, a compact pill appears in the **42 px top bar** displaying a status indicator, connected client name, and a one-click disconnect control ([02-ui-and-2d-editor.md](02-ui-and-2d-editor.md)).
 - **Three Granular Permission Scopes:**
-  1. `read_worksheet` — Read-only inspection of worksheet cells and results (identical canonical model to `.mxw`).
-  2. `append_cell` — Accepts canonical `input_code` (identical to `.mxw`) and appends a new cell at the end of the worksheet tagged with an **`AI`** badge; the new cell generates contextual chips like any user cell. **Deleting, editing, or overwriting existing user cells does not exist in the protocol.**
+  1. `read_worksheet` — Read-only inspection of worksheet cells and results (identical canonical model to `.mathrix`).
+  2. `append_cell` — Accepts canonical `input_code` (identical to `.mathrix`) and appends a new cell at the end of the worksheet tagged with an **`AI`** badge; the new cell generates contextual chips like any user cell. **Deleting, editing, or overwriting existing user cells does not exist in the protocol.**
   3. `render_plot_scene` — Sends a typed scene to the right plot drawer using the shared **20-variant `mathrix-proto::SceneKind` (MIT)** enum: `Curve2D`, `Implicit2D`, `Surface3D`, `VectorField`, `PhasePortrait`, `Frenet3D`, `Isometry`, `SurfaceCurvature`, `ConicQuadric`, `DomainColoring`, `NumericIterPlot`, `RealLineSet`, `FiniteStructure`, `ModularEC`, `MarkovChain`, `RiemannSum`, `DistPlot`, `PdeGridAnim`, `LpPolytope`, `ConvexEpigraph`. Users can revert to the previous scene with one click.
 - **Zero Filesystem and Zero Shell Surface:** Neither `mathrix-mcp` nor the Live IPC protocol exposes arbitrary file read/write, outbound networking, or shell command execution.
 

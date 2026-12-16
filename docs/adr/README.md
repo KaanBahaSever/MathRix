@@ -18,6 +18,7 @@ This directory records the locked architectural decisions for **MathRix**. Each 
 | [ADR-0010](ADR-0010.md) | External AI Integration (Zero Embedded AI, 9 Orthogonal MCP Tools, Opt-In Live IPC) | Accepted | 2026-12-16 |
 | [ADR-0011](ADR-0011.md) | Undergraduate Curriculum Structures and Certificate Engine (`Proven / Refuted / Unknown`) | Accepted | 2026-12-16 |
 | [ADR-0012](ADR-0012.md) | Local-Only Verification Workflow and English Codebase with `en`/`tr` Localization | Accepted | 2026-12-16 |
+| [ADR-0013](ADR-0013.md) | `.mathrix` Worksheet Persistence, App-Local SQLite State and Multi-Format Export | Accepted | 2026-12-16 |
 
 ## Adding a new ADR
 

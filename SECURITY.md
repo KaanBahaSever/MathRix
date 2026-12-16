@@ -20,8 +20,8 @@ MathRix is a **local** application. It has no accounts, no cloud services, no te
 ### What MathRix never does
 
 - It never opens a network listener by default.
-- Neither the MCP server nor the live IPC bridge exposes file-system access, shell execution or arbitrary network requests. These capabilities do not exist in the protocols.
-- A `.mxw` worksheet is data only (canonical math input, settings and an optional result cache). Opening a worksheet never executes code.
+- Neither the MCP server nor the live IPC bridge exposes file-system access, shell execution or arbitrary network requests. These capabilities do not exist in the protocols (MCP `export_format` returns inline text or base64 capped at 8 MiB with zero filesystem writes).
+- A `.mathrix` worksheet is data only (canonical math input, settings and an optional untrusted result cache). Opening a worksheet never executes code and never triggers automatic evaluation (DoS-by-document defense). Opt-in `*.mathrixz` ZIP bundles (v0.3+) enforce strict zip-slip and zip-bomb caps ([ADR-0013](docs/adr/ADR-0013.md)).
 
 ### Worker isolation: robustness, not a sandbox
 

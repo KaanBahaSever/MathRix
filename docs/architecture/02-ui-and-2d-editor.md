@@ -341,24 +341,29 @@ In total there are **20 canonical `SceneKind`s**. All 34 courses are covered by 
 
 The scene list is kept in one-to-one alignment with the curriculum map (§8). Any scene that appears in the map but is missing here is added to this table.
 
-### 4.4 Export
+### 4.4 Export (`mathrix-export`, MIT OR Apache-2.0)
 
-| Format | Path |
-| :--- | :--- |
-| **SVG** | `DisplayList` → glyph outlines (`ttf-parser` outline) → paths. No font embedding required. |
-| **PDF** | `krilla` (MIT/Apache, Typst's PDF library). A font subset is embedded; text remains selectable. |
-| **PNG** | `DisplayList` rasterization with `tiny-skia` (BSD-3). wgpu frame capture for plots/scenes. |
-| **LaTeX / Typst** | `mathrix-syntax` emitters |
-| **MathML** | For accessibility and external tools |
-| **`.mxw` worksheet** | §4.5 |
+Export lives in the reusable `mathrix-export` crate (**MIT OR Apache-2.0**), taking MIT inputs only (`mathrix-proto`, `mathrix-ir::DNode`, `mathrix-mathlayout::DisplayList`, `mathrix-plot`). In the GUI, export is accessed through a single **`Export…` (`Ctrl+E`)** dialog plus quick-copy actions inside each cell's `⋯` overflow menu (preserving K10 surface restraint). See [ADR-0013](../adr/ADR-0013.md) for full format, honesty, and CLI/MCP contracts.
 
-### 4.5 `.mxw` worksheet format
+| Family | Formats | Path & notes |
+| :--- | :--- | :--- |
+| **Documents & markup** | **LaTeX**, **Typst**, **Markdown**, **HTML + MathML Core**, **JSON** | `mathrix-syntax` / `mathrix-export` emitters; MathML Core serves accessibility and external tools |
+| **Vector & print** | **SVG**, **PDF** | SVG: `DisplayList` → glyph outlines (`ttf-parser`) → paths (no font embedding). PDF: `krilla` (MIT/Apache) with font subsetting and selectable text |
+| **Raster** | **PNG** (150 / 300 / 600 DPI) | `DisplayList` rasterization via `tiny-skia` (BSD-3); `wgpu` frame capture for 3D/scenes |
+| **Tables & scientific data** | **CSV / TSV** (*Standard* `,`+`.` and *Excel TR* `;`+`,` + opt. BOM), **JSONL**, LaTeX `bmatrix`, **MATLAB `.m`**, **NumPy `.npy`**, opt-in **Parquet** | Exact strings + guaranteed decimals + `error_bound`; float-only targets are explicitly labeled lossy. Uncertified digits are never written |
+| **3D meshes (v0.3+)** | **OBJ**, **STL**, **glTF (`.glb`)** | Exported from `mathrix-plot` 3D surface/curve primitives |
+| **Worksheet** | **`.mathrix`** (+ opt-in **`*.mathrixz`**) | §4.5 |
 
-- **UTF-8, human-readable, stable key-ordered, pretty-printed JSON.** Each cell is an object. Git diffs stay readable, and AI agents can easily read and write it ([04-external-ai-mcp-ipc.md](04-external-ai-mcp-ipc.md)).
-- **Source of truth:** the canonical MathRix code in each cell's `input_code` field. The `EditTree` is derived from it losslessly.
-- Other fields: `schema_version`, `session` (mode, assumptions, definitions; the same model as `SessionLog`), optional `results_cache` (stamped with engine version + `session_rev`; ignored on engine version mismatch), and `ui` (fold state, open scenes).
-- **Live AI `append_cell`:** an incoming cell also carries `input_code` (canonical MathRix code). It is appended to the end of the worksheet with an `[AI]` badge and produces chips like a user cell. Existing cells cannot be modified at the protocol level.
-- **Security:** the file never executes code. It contains only math input and settings. Cached results are shown with a "from cache" badge until recomputed.
+### 4.5 `.mathrix` worksheet format
+
+Controlled by [ADR-0013](../adr/ADR-0013.md):
+
+- **Canonical, diffable UTF-8 JSON (`*.mathrix`):** `"format": "mathrix-worksheet"`, `"format_version": "1.0"`, DTOs owned by MIT `mathrix-proto::doc`. Serialized deterministically (stable key order, 2-space indent, LF, trailing newline, exact numbers as strings) with **no volatile fields** (no timestamps, `session_rev`, window geometry, or absolute paths) so Git diffs stay clean.
+- **Source of truth & compatibility:** canonical MathRix code in each cell's `input_code` (always `.` decimal and `,` argument separator); `EditTree` is derived losslessly. Cell IDs are stable and never renumbered. Unknown fields round-trip via a flattened `extra` map; newer `MAJOR` versions open read-only.
+- **Atomic save & security:** saves write to a sibling temp file → `sync_all` → atomic rename (with Windows sharing-violation retry backoff; never truncating in place). **Opening a `.mathrix` file never executes code and never auto-evaluates** (DoS-by-document defense). Optional `cache` entries (stamped with `build_id` + input hash, 64 KiB cap per cell) are displayed with a *"From cache"* badge and never trusted for verification.
+- **Large data (`*.mathrixz`, v0.3+):** opt-in ZIP bundle via explicit *Save as bundle* or a prompt above 2 MiB (never silently switching extension), or relative-path + SHA-256 linked data; readers enforce zip-slip and zip-bomb caps.
+- **App-local SQLite `state.db`:** disposable app-local cache (WAL mode, linked **only** in GPL `mathrix-app`) holding recent-files index, FTS5 search, idle crash-recovery autosave (≤ 10 s), per-file UI fold/window state, and `HardwarePlanner` cache.
+- **Live AI `append_cell`:** uses the same canonical `input_code`, appended at the end with an `[AI]` badge; existing user cells cannot be modified or deleted at the protocol level.
 
 ---
 
@@ -375,7 +380,7 @@ The scene list is kept in one-to-one alignment with the curriculum map (§8). An
 | **Squircle-masked app icon** | 1024 → macOS squircle (4× AA); square + rounded-corner variant for Windows/Linux | 48 px "tooth" risk: slim the legs, raise edge contrast, slightly enlarge the sphere |
 | **16 / 24 / 32 px vectors** | Hand-drawn, pixel-aligned SVG. Bands reduced to 2; the sphere is kept. | Never obtained by downscaling the render |
 | **Monochrome tray glyph** | M-strip with an **open** bottom edge (so it does not read as a crown or book), 2 px stroke at 16 px, black + alpha template | macOS template image |
-| **`.mxw` file icon** | Notebook-enamel variant | Distinguishable from the app icon |
+| **`.mathrix` file icon** | Notebook-enamel variant | Distinguishable from the app icon |
 | **Packages** | Windows `.ico` (16, 20, 24, 32, 40, 48, 64, 256), macOS `.icns` (16–1024, @1x/@2x), Linux hicolor PNG + scalable SVG + `.desktop` | The macOS 26 layered icon format (Icon Composer) is evaluated separately |
 
 ### 5.2 Theme tokens → GPUI `Theme`
@@ -412,12 +417,13 @@ struct Theme {
 | :--- | :--- | :--- |
 | `mathrix-mathlayout` | **MIT/Apache** | New. GPUI-independent TeX-style layout; reusable in the rocket simulator. |
 | `mathrix-theme` | **MIT/Apache** | New. Token model and palettes, shared with `mathrix-plot`. |
+| `mathrix-export` | **MIT/Apache** | New ([ADR-0013](../adr/ADR-0013.md)). Multi-format document, vector/raster, table, and 3D mesh exporters (MIT inputs only). |
 | `mathrix-editor` | GPL-3.0+ | New. `MathView` + `MathEditor` (GPUI). |
 | `mathrix-scenes` | GPL-3.0+ | New. Course scenes, built on `mathrix-plot` and `mathrix-gpu`. |
-| `mathrix-app` | GPL-3.0+ | Workspace, worksheet, palette, drawers |
+| `mathrix-app` | GPL-3.0+ | Workspace, worksheet, palette, drawers, app-local SQLite `state.db` |
 | `mathrix-classify` | GPL-3.0+ | Chip catalog + `courses` tags |
 
-MIT crates must not depend on GPL crates. `mathrix-mathlayout` and `mathrix-theme` use only `mathrix-syntax`, `ttf-parser`, and similar MIT/Apache dependencies.
+MIT crates must not depend on GPL crates. `mathrix-mathlayout`, `mathrix-theme`, and `mathrix-export` use only `mathrix-proto`, `mathrix-ir`, `mathrix-syntax`, `mathrix-plot`, `ttf-parser`, `krilla`, and similar MIT/Apache/BSD dependencies.
 
 ---
 
@@ -429,7 +435,7 @@ MIT crates must not depend on GPL crates. `mathrix-mathlayout` and `mathrix-them
 | `mathrix-mathlayout` read-only + `MathView` | v0.1-alpha | ~1.5–2 months |
 | Chips + `Ctrl+K` + welcome screen | v0.1-alpha | ~0.5 months |
 | Full 2D editor: cursor, selection, templates, IME, undo, code sync | v0.1 | ~2–3 months |
-| 2D plot drawer + sliders + SVG/PDF/PNG + `.mxw` | v0.1 | ~1.5–2 months |
+| 2D plot drawer + sliders + `mathrix-export` (SVG/PDF/PNG) + `.mathrix` | v0.1 | ~1.5–2 months |
 | "Courses" drawer (data-driven) | v0.2 | ~0.5 months |
 | 3D + wgpu readback + first scenes (`Surface3D`, `VectorField`, `PhasePortrait`, `Frenet3D`, `Isometry`, `SurfaceCurvature`, `ConicQuadric`) | v0.3 | ~2–3 months |
 | `DomainColoring`, `LpPolytope`, `ModularEC` scenes, iteration table maturation | v0.3.x | ~1–1.5 months |
@@ -444,7 +450,7 @@ See [ROADMAP.md](../ROADMAP.md) for how these items fit the overall release plan
 ## 8. Cross-Alignment Checklist
 
 - [x] **Curriculum map** ([05-curriculum-map.md](05-curriculum-map.md)): 34 courses, 5 main branches. Chips follow the 1 primary + at most 3 secondary rule. Visualizations map to the 20 canonical `SceneKind`s. The drawer opens via `Ctrl+D` and the single top-bar button. Release targets are aligned with the v0.3/v0.3.x and v0.4/v0.4.x split.
-- [x] **External AI and workspace** ([04-external-ai-mcp-ipc.md](04-external-ai-mcp-ipc.md), [ROADMAP.md](../ROADMAP.md)): the workspace contains `mathrix-mathlayout`, `mathrix-theme` (MIT) and `mathrix-editor`, `mathrix-scenes` (GPL). `SceneKind` lives in `mathrix-proto`. `append_cell` uses the same `input_code` as `.mxw`. The Live AI pill is in the top bar. Themes are TOML. GPUI on Windows = DX11. `ops-structures` was removed.
+- [x] **External AI and workspace** ([04-external-ai-mcp-ipc.md](04-external-ai-mcp-ipc.md), [ROADMAP.md](../ROADMAP.md)): the workspace contains `mathrix-mathlayout`, `mathrix-theme`, `mathrix-export` (MIT) and `mathrix-editor`, `mathrix-scenes` (GPL). `SceneKind` and `.mathrix` document DTOs live in `mathrix-proto`. `append_cell` uses the same `input_code` as `.mathrix`. The Live AI pill is in the top bar. Themes are TOML. GPUI on Windows = DX11. `ops-structures` was removed.
 - [x] **Core engine** ([03-core-engine.md](03-core-engine.md)): the placement of mode switches, the 3D composition cost, and the release table (v0.3.x/v0.4.x) are updated to match this document.
 
 ---

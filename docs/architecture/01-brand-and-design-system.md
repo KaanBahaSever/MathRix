@@ -71,7 +71,7 @@ The first (v1) exploration produced thin-line, diagram-like icons that collapsed
 | **Squircle-masked app icon** | 1024 → macOS squircle (4× AA); a square + rounded-corner variant for Windows and Linux | Apply the 48 px "tooth" mitigations: slimmer legs, higher edge contrast, slightly larger sphere |
 | **16 / 24 / 32 px vectors** | Hand-drawn, **pixel-aligned SVG**. Bands reduced to 2; the coral sphere is kept | Never obtained by downscaling the render |
 | **Monochrome tray glyph** | A thick M-strip with an **open bottom edge**: the peak–valley–peak curve along the top, two outer legs descending, one level curve inside. 2 px stroke at 16 px. Black + alpha template | macOS template image. A closed bottom edge reads as a **crown** or an **open book** at small sizes and is not allowed |
-| **`.mxw` worksheet file icon** | Notebook-enamel variant: cream dotted-notebook tile, ink-blue → petrol → amber → coral enamel bands, coral solution sphere | Must be clearly distinguishable from the app icon |
+| **`.mathrix` worksheet file icon** | Notebook-enamel variant: cream dotted-notebook tile, ink-blue → petrol → amber → coral enamel bands, coral solution sphere | Must be clearly distinguishable from the app icon |
 | **Packages** | Windows `.ico` (16, 20, 24, 32, 40, 48, 64, 256); macOS `.icns` (16–1024, @1x/@2x); Linux hicolor PNG set + scalable SVG + `.desktop` entry | macOS 26 layered icon format (Icon Composer) to be evaluated separately |
 
 ---

@@ -45,13 +45,13 @@
 - [ ] **`mathrix-solve` (GPL-3.0+):** Linear, quadratic, rational, and radical equations with EN/TR steps, extraneous root verification, and `ℝ/ℂ` branch handling
 - [ ] **`mathrix-mcp` (GPL-3.0+):** `stdio` JSON-RPC 2.0 server (`mathrix_evaluate`, `mathrix_solve`, `mathrix_verify`, `mathrix_session`, `mathrix_live_canvas`)
 - [ ] **Live IPC Gate:** Windows Named Pipe (user-SID DACL) / POSIX UDS (`0600`), opt-in via `Ctrl+K` / Settings, top-bar active pill, 256-bit CSPRNG token, 3 scopes (`read_worksheet`, `append_cell`, `render_plot_scene`)
-- [ ] **`.mxw` Worksheet Persistence:** Canonical human-readable JSON save/load with stamped `results_cache`
+- [ ] **`.mathrix` Worksheet Persistence ([ADR-0013](adr/ADR-0013.md)):** Canonical deterministic UTF-8 JSON (`mathrix-proto::doc`), crash-safe atomic save/load (with Windows retry backoff), untrusted stamped `cache`, and zero auto-evaluation on open
 
 ---
 
 ## Upcoming Milestones (Tracked in `docs/ROADMAP.md`)
 - [ ] **Sprints 4–6 (`v0.1-alpha`):** `mathrix-mathlayout` (MIT, OpenType `MATH` + TeX Appendix G) + `mathrix-editor::MathView` (read-only 2D typography)
-- [ ] **`v0.1`:** Interactive `MathEditor`, full `OpSpec` registry, SVG/PDF (`krilla`)/PNG (`tiny-skia`) export
+- [ ] **`v0.1`:** Interactive `MathEditor`, full `OpSpec` registry, `mathrix-export` (MIT — LaTeX/Typst/Markdown/HTML+MathML/SVG/PDF via `krilla`/PNG via `tiny-skia`/CSV/JSON) + `mathrix export` CLI, app-local SQLite `state.db`
 - [ ] **`v0.2`:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits, `ops-nt` (Number Theory + Cryptography), Rubi Phase 1, Courses drawer (`Ctrl+D`)
 - [ ] **`v0.3` & `v0.3.x`:** `mathrix-linalg` (`faer`), `mathrix-ode`, `mathrix-units`, `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
 - [ ] **`v0.4` & `v0.4.x`:** `mathrix-structures` + `mathrix-proof` Layer 1 (`Proven`/`Refuted`/`Unknown`), Lebesgue measure, Borel/Baire, finite topologies/σ-algebras/groups, Markov, PDE grids, GPU `df64` GEMM + Freivalds

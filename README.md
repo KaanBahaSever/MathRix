@@ -47,7 +47,7 @@ MathRix uses a deliberate split license ([ADR-0002](docs/adr/ADR-0002.md)):
 
 | Layer | Crates | License |
 | :--- | :--- | :--- |
-| Reusable infrastructure | `mathrix-num`, `-ir`, `-syntax`, `-proto`, `-eval-vm`, `-linalg`, `-ode`, `-units`, `-plot`, `-gpu`, `-mathlayout`, `-theme`, `-geom`, `-lean` | **MIT OR Apache-2.0** |
+| Reusable infrastructure | `mathrix-num`, `-ir`, `-syntax`, `-proto`, `-eval-vm`, `-linalg`, `-ode`, `-units`, `-plot`, `-gpu`, `-mathlayout`, `-theme`, `-export`, `-geom`, `-lean` | **MIT OR Apache-2.0** |
 | Application, CAS, structures/proof, worker, front ends | `mathrix-app`, `-editor`, `-scenes`, `-classify`, `-steps`, `-rules`, `-simplify`, `-calculus`, `-solve`, `-registry`, `-ops-*`, `-eval`, `-structures`, `-proof`, `-engine`, `-worker`, `-cli`, `-mcp`, `mathrix-flint-bridge` | **GPL-3.0-or-later** |
 
 An MIT/Apache crate may never depend on a GPL crate; `cargo-deny` enforces this locally. FLINT, GMP and MPFR are LGPL-3.0-or-later and are loaded dynamically. See [LICENSE-GPL-3.0](LICENSE-GPL-3.0), [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE-2.0](LICENSE-APACHE-2.0).
