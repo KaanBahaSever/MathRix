@@ -13,21 +13,21 @@
 - [x] Add local verification scripts (`tools/check_local.ps1`, `tools/check_local.sh`)
 - [x] Add theme definitions (`assets/themes/{defter,gokyuzu,prizma}.toml`) and localization files (`locales/{en,tr}.toml`)
 - [x] Publish English root docs, architecture docs (`docs/architecture/00..05.md`), ADRs (`docs/adr/ADR-0001..0012.md`), `docs/ROADMAP.md`, and `docs/TODO.md`
-- [ ] Lock Sprint 1 Rust public API & crate dependency contract (`@opus-architect` + `@neon-systems`)
+- [x] Lock Sprint 1 Rust public API & crate dependency contract (`@opus-architect` + `@neon-systems`)
 
 ---
 
 ## Sprint 1 — Headless Core, Isolated Worker & CLI Verification (Weeks 1–2)
-- [ ] Configure root `Cargo.toml` workspace members, `[workspace.lints]`, and shared `[workspace.dependencies]`
-- [ ] **`mathrix-num` (MIT/Apache):** `SmallInt` / `BigInt` / `BigRat` (`dashu`), pure-Rust `Ball`, `e·log₂(b)` digit-count pre-estimator (`2^(2^30)` guard), deterministic primality helpers
-- [ ] **`mathrix-ir` (MIT/Apache):** `SurfaceAST`, per-job hash-consed arena DAG `CoreIR` (`ExprId(u32)`), platform-independent structural `Ord`, `DisplayIR`, `AngleMode`/`DomainMode`/`DecimalFormat`, assumptions
-- [ ] **`mathrix-syntax` (MIT/Apache):** `EditTree`, incremental code parser (with locale decimal/separator rules for linear mode and strict dot/comma for Code Mode), lossless `print(EditTree)` round-trip tests, LaTeX emitter
-- [ ] **`mathrix-proto` (MIT/Apache):** `MXP1` binary IPC framing + `postcard` wire types, JSON `schema_version: "1.0"` DTOs, 20-variant `SceneKind` enum
-- [ ] **`mathrix-steps` (GPL-3.0+):** `Step`, `StepKind`, `StepTrace`, `Level` (Student/Standard/Engineer), EN/TR template formatting
-- [ ] **`mathrix-rules` & `mathrix-simplify` (GPL-3.0+):** Minimal automatic simplification (Cohen level), exact radical extraction/rationalization (`sqrt(8) -> 2*sqrt(2)`), exact special-angle trig table, `Step` emission
-- [ ] **`mathrix-worker` (GPL-3.0+):** `mathrix worker` subprocess, 2-worker supervisor (`interactive` + `heavy`), warm standby spawn, `SessionLog` replay (`session_rev`), Windows `Job Object` + POSIX `SIGKILL` hard-kill, 3-layer memory guard (`_exit(42)` in allocator hooks + OS limit + RSS watchdog)
-- [ ] **`mathrix-cli` (GPL-3.0+):** Multi-call `mathrix` binary (`eval`, `verify`, `worker`), `--json` `schema_version: "1.0"`, deterministic exit codes `0/1/2/3/4`
-- [ ] Verify `.\tools\check_local.ps1` passes 100% (fmt, clippy `-D warnings`, unit/integration/OOM/cancel tests, dual `cargo-deny` firewall)
+- [x] Configure root `Cargo.toml` workspace members, `[workspace.lints]`, and shared `[workspace.dependencies]`
+- [x] **`mathrix-num` (MIT/Apache):** `Integer` / `Rational` (`dashu`), pure-Rust midpoint-radius `Ball` (zero platform `libm`), guaranteed decimal rounding, `pow_result_bits` & `estimate_pow_decimal` (`2^(2^30)` guard)
+- [x] **`mathrix-ir` (MIT/Apache):** `SurfaceAst`, per-job hash-consed arena DAG `CoreIR` (`ExprId(u32)`), Structural Normal Form (SNF), deterministic Cohen total order (`Arena::cmp`), `DisplayIR`, `AngleMode`/`DomainMode`/`EvalContext`, `SymbolTable` + `Assumptions`, `CancelToken`/`Budget`
+- [x] **`mathrix-syntax` (MIT/Apache):** `SourceText`, never-panicking Pratt parser (`DecimalMark::Dot | Comma`), lossless `print_code` round-trip tests, `print_latex` and `print_unicode` emitters
+- [x] **`mathrix-proto` (MIT/Apache):** `MXP1` binary IPC framing + `Hello { build_id }` handshake + `postcard` wire types, JSON `schema_version: "1.0"` envelope & exit codes `0..=4`, 20-variant `SceneKind` enum
+- [x] **`mathrix-steps` (GPL-3.0+):** `RuleId`, `Step`, `StepKind`, `StepLevel`, `NoopSink`/`TraceSink`, `Localizer` (`en`/`tr`) verified for all 18 Sprint 1 rule IDs
+- [x] **`mathrix-rules` & `mathrix-simplify` (GPL-3.0+):** Cooperative budget-bounded `bottom_up`/`fixpoint`, minimal automatic simplification (ASF), expansion (`SimplifyGoal::Expand`), radical extraction/rationalization/denesting (`sqrt(8) -> 2*sqrt(2)`, `sqrt(3+2*sqrt(2)) -> 1+sqrt(2)`), exact special-angle trig table (`π/12` grid), 64 Mbit power-folding guard, `eval_ball`/`eval_guaranteed_decimal`
+- [x] **`mathrix-worker` (GPL-3.0+):** `mathrix worker --stdio` subprocess, `WorkerHandle` + `Supervisor` (warm standby + `SessionLogDto` replay), Windows Job Object (`KILL_ON_JOB_CLOSE` + `PROCESS_MEMORY`) + POSIX `RLIMIT_AS`/`SIGKILL`, 3-layer memory guard (`CountingAlloc` `_exit(42)`/`ExitProcess(42)` + OS limit + 25 ms RSS watchdog), 4-step `verify` ladder
+- [x] **`mathrix-cli` (GPL-3.0+):** Multi-call `mathrix` binary (`eval`, `verify`, hidden `worker --stdio`), `--json` `schema_version: "1.0"`, deterministic exit codes `0/1/2/3/4`, binary-level `#[global_allocator]`
+- [x] Verify `.\tools\check_local.ps1` passes 100% (fmt, clippy `-D warnings`, all unit/proptest/CLI integration/cancel/OOM tests, dual `cargo-deny` firewall)
 
 ---
 

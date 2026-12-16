@@ -1,0 +1,21 @@
+[package]
+name = "mathrix-steps"
+description = "Pedagogical step trace model and en/tr template localizer for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-ir.workspace = true
+mathrix-proto.workspace = true
+smallvec.workspace = true
+toml.workspace = true

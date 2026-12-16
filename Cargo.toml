@@ -13,6 +13,11 @@ members = [
     "crates/mathrix-ir",
     "crates/mathrix-syntax",
     "crates/mathrix-proto",
+    "crates/mathrix-steps",
+    "crates/mathrix-rules",
+    "crates/mathrix-simplify",
+    "crates/mathrix-worker",
+    "crates/mathrix-cli",
 ]
 
 [workspace.package]
@@ -39,6 +44,7 @@ must_use_candidate = "allow"
 return_self_not_must_use = "allow"
 similar_names = "allow"
 too_many_lines = "allow"
+many_single_char_names = "allow"
 assert_is_empty = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
@@ -53,13 +59,16 @@ mathrix-num = { version = "0.1.0-alpha.0", path = "crates/mathrix-num" }
 mathrix-ir = { version = "0.1.0-alpha.0", path = "crates/mathrix-ir" }
 mathrix-syntax = { version = "0.1.0-alpha.0", path = "crates/mathrix-syntax" }
 mathrix-proto = { version = "0.1.0-alpha.0", path = "crates/mathrix-proto" }
+mathrix-steps = { version = "0.1.0-alpha.0", path = "crates/mathrix-steps" }
+mathrix-rules = { version = "0.1.0-alpha.0", path = "crates/mathrix-rules" }
+mathrix-simplify = { version = "0.1.0-alpha.0", path = "crates/mathrix-simplify" }
+mathrix-worker = { version = "0.1.0-alpha.0", path = "crates/mathrix-worker" }
 
 # Sprint 1 approved third-party dependencies (all MIT / Apache-2.0 / BSD / ISC / Unicode)
 dashu-int = "0.4"
 dashu-ratio = "0.4"
 dashu-float = "0.4"
 rustc-hash = "2.1"
-hashbrown = "0.15"
 smallvec = { version = "1.15", features = ["union"] }
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -68,8 +77,9 @@ postcard = { version = "1.1", features = ["use-std"] }
 clap = { version = "4.5", features = ["derive"] }
 toml = "0.8"
 unicode-ident = "1.0"
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",

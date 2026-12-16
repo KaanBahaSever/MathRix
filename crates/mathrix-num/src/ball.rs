@@ -100,6 +100,11 @@ impl Ball {
         self.rad
     }
 
+    /// Alias for [`Self::rad`]: returns the outward-rounded error radius [`Mag`].
+    pub fn radius(&self) -> Mag {
+        self.rad
+    }
+
     /// Returns `true` if the ball is exact (`rad == 0`) and finite.
     pub fn is_exact(&self) -> bool {
         self.rad.is_zero() && !self.mid.repr().is_infinite()

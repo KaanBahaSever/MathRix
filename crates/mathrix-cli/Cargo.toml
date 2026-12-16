@@ -1,0 +1,25 @@
+[package]
+name = "mathrix-cli"
+description = "Command-line interface and multi-call binary for MathRix"
+license = "GPL-3.0-or-later"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "mathrix"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+mathrix-proto.workspace = true
+mathrix-worker.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

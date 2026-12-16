@@ -1,0 +1,537 @@
+#![forbid(unsafe_code)]
+
+//! Symbolic simplification engine for MathRix (ADR-0003, ADR-0004, ADR-0005).
+//!
+//! Provides:
+//! - [`SimplifyGoal::Auto`]: Cohen's minimal Automatically Simplified Form (ASF): exact numeric
+//!   folding, like-term/like-base combination, `x^0 = 1` (recording `x != 0`), canonical
+//!   `Arena::cmp` ordering, exact special-angle trig tables, square/power radical extraction,
+//!   and 64 Mbit power-folding size guard (`2^(2^30)` stays symbolic with a [`SizeEstimate`]).
+//! - [`SimplifyGoal::Expand`]: polynomial distribution and binomial expansion under budget.
+//! - [`SimplifyGoal::Radicals`]: square/power extraction, rationalization, and nested square-root
+//!   denesting (`sqrt(3 + 2*sqrt(2)) → 1 + sqrt(2)`).
+//! - [`eval_ball`]: rigorous arbitrary-precision ball evaluation of constant `CoreIR` expressions
+//!   (zero platform `libm`).
+//! - [`detect_huge_power`]: pre-evaluation size estimator for unmaterialized huge powers.
+
+mod algebra;
+mod helpers;
+mod radicals;
+mod trig;
+
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+
+use mathrix_ir::{Arena, BuiltinFn, Constant, ExprId, Func, Interrupted, Node, SymbolId};
+use mathrix_num::{Ball, Integer, Precision, SizeEstimate, estimate_pow_decimal, pow_result_bits};
+use mathrix_rules::{RewriteCtx, Rule, fixpoint};
+use rustc_hash::FxHashMap;
+
+use crate::algebra::{
+    BinomialExpandRule, BuiltinEvalRule, DistributeRule, SimplifyAddRule, SimplifyMulRule,
+    SimplifyPowRule,
+};
+pub use crate::helpers::MAX_FOLD_POW_BITS;
+use crate::radicals::{DenestSqrtRule, ExtractRadicalRule, RationalizeRule};
+use crate::trig::ExactTrigRule;
+
+/// Simplification goal selected by the caller or derived from an explicit call (`expand(...)`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SimplifyGoal {
+    /// Minimal Automatically Simplified Form (ASF): numeric folding, like terms/bases,
+    /// special-angle trig, canonical ordering, and clean radical extraction.
+    #[default]
+    Auto,
+    /// ASF plus algebraic distribution and integer binomial expansion.
+    Expand,
+    /// ASF plus full radical extraction, rationalization, and nested square-root denesting.
+    Radicals,
+}
+
+/// Simplifies `e` according to `goal`, recording pedagogical steps into `cx.sink`.
+///
+/// Explicit wrapper calls at the root (`expand(inner)` or `simplify(inner)`) are unwrapped and
+/// dispatched automatically.
+pub fn simplify(
+    cx: &mut RewriteCtx<'_>,
+    mut e: ExprId,
+    mut goal: SimplifyGoal,
+) -> Result<ExprId, Interrupted> {
+    // Unwrap top-level `expand(...)` or `simplify(...)` directives.
+    if let Node::Apply(Func::Builtin(BuiltinFn::Expand), args) = cx.arena.get(e).clone()
+        && args.len() == 1
+    {
+        e = args[0];
+        goal = SimplifyGoal::Expand;
+    } else if let Node::Apply(Func::Builtin(BuiltinFn::Simplify), args) = cx.arena.get(e).clone()
+        && args.len() == 1
+    {
+        e = args[0];
+    }
+
+    let add_r = SimplifyAddRule;
+    let mul_r = SimplifyMulRule;
+    let pow_r = SimplifyPowRule;
+    let trig_r = ExactTrigRule;
+    let extract_r = ExtractRadicalRule;
+    let rat_r = RationalizeRule;
+    let denest_r = DenestSqrtRule;
+    let builtin_r = BuiltinEvalRule;
+    let dist_r = DistributeRule;
+    let binom_r = BinomialExpandRule;
+
+    match goal {
+        SimplifyGoal::Auto => {
+            let rules: &[&dyn Rule] = &[
+                &pow_r, &mul_r, &add_r, &trig_r, &extract_r, &rat_r, &denest_r, &builtin_r,
+            ];
+            fixpoint(cx, e, rules, 64)
+        }
+        SimplifyGoal::Expand => {
+            let rules: &[&dyn Rule] = &[
+                &binom_r, &dist_r, &pow_r, &mul_r, &add_r, &trig_r, &extract_r, &rat_r, &denest_r,
+                &builtin_r,
+            ];
+            fixpoint(cx, e, rules, 128)
+        }
+        SimplifyGoal::Radicals => {
+            let rules: &[&dyn Rule] = &[
+                &denest_r, &extract_r, &rat_r, &pow_r, &mul_r, &add_r, &trig_r, &builtin_r,
+            ];
+            fixpoint(cx, e, rules, 64)
+        }
+    }
+}
+
+/// Checks if `id` is an unmaterialized integer power `base ^ exp` exceeding [`MAX_FOLD_POW_BITS`]
+/// (e.g. `2^(2^30)` or `2^(-(2^30))`), returning a guaranteed [`SizeEstimate`] without allocating
+/// the giant integer.
+pub fn detect_huge_power(arena: &Arena, id: ExprId) -> Option<SizeEstimate> {
+    let Node::Pow(base, exp) = arena.get(id) else {
+        return None;
+    };
+    let Node::Integer(b) = arena.get(*base) else {
+        return None;
+    };
+    let Node::Integer(e) = arena.get(*exp) else {
+        return None;
+    };
+    let bits = pow_result_bits(b, e);
+    let oversized = match bits {
+        None => true,
+        Some(n) => n > MAX_FOLD_POW_BITS,
+    };
+    if !oversized {
+        return None;
+    }
+    estimate_pow_decimal(b, e, 10)
+}
+
+/// Evaluates a `CoreIR` expression to a rigorous [`Ball`] at binary precision `prec`, substituting
+/// any symbols from `env` (empty map for constant expressions).
+///
+/// Returns `None` if the expression contains unbound symbols, `Undefined`/`Infinity`, a relation,
+/// or hits a domain singularity (e.g. division by a ball containing `0`, square root of a ball
+/// touching negative numbers). Never calls platform `libm`.
+pub fn eval_ball<S: BuildHasher>(
+    arena: &Arena,
+    id: ExprId,
+    env: &HashMap<SymbolId, Ball, S>,
+    prec: Precision,
+) -> Option<Ball> {
+    match arena.get(id) {
+        Node::Integer(i) => Some(Ball::from_integer(i, prec)),
+        Node::Rational(r) => Some(Ball::from_rational(r, prec)),
+        Node::Symbol(s) => env.get(s).cloned(),
+        Node::Constant(c) => match c {
+            Constant::Pi => Some(Ball::pi(prec)),
+            Constant::E => Some(Ball::e(prec)),
+            Constant::EulerGamma | Constant::I | Constant::Infinity | Constant::Undefined => None,
+        },
+        Node::Add(terms) => {
+            let mut acc = eval_ball(arena, terms[0], env, prec)?;
+            for &t in &terms[1..] {
+                let v = eval_ball(arena, t, env, prec)?;
+                acc = acc.add(&v, prec);
+            }
+            Some(acc)
+        }
+        Node::Mul(factors) => {
+            let mut acc = eval_ball(arena, factors[0], env, prec)?;
+            for &f in &factors[1..] {
+                let v = eval_ball(arena, f, env, prec)?;
+                acc = acc.mul(&v, prec);
+            }
+            Some(acc)
+        }
+        Node::Pow(base, exp) => {
+            // Fast exact paths: integer exponent or 1/2 exponent (`sqrt`).
+            if let Node::Integer(k) = arena.get(*exp) {
+                if let Some(ki) = k.to_i64() {
+                    let b = eval_ball(arena, *base, env, prec)?;
+                    return b.pow_i64(ki, prec);
+                }
+                return None;
+            }
+            if helpers::is_half(arena, *exp) {
+                let b = eval_ball(arena, *base, env, prec)?;
+                return b.sqrt(prec);
+            }
+            // General positive real power: b^e = exp(e * ln(b)).
+            let b = eval_ball(arena, *base, env, prec)?;
+            let e = eval_ball(arena, *exp, env, prec)?;
+            let ln_b = b.ln(prec)?;
+            let prod = e.mul(&ln_b, prec);
+            Some(prod.exp(prec))
+        }
+        Node::Apply(Func::Builtin(bf), args) => match (bf, args.as_ref()) {
+            (BuiltinFn::Abs, [x]) => Some(eval_ball(arena, *x, env, prec)?.abs()),
+            (BuiltinFn::Sin, [x]) => Some(eval_ball(arena, *x, env, prec)?.sin(prec)),
+            (BuiltinFn::Cos, [x]) => Some(eval_ball(arena, *x, env, prec)?.cos(prec)),
+            (BuiltinFn::Tan, [x]) => eval_ball(arena, *x, env, prec)?.tan(prec),
+            (BuiltinFn::Exp, [x]) => Some(eval_ball(arena, *x, env, prec)?.exp(prec)),
+            (BuiltinFn::Ln, [x]) => eval_ball(arena, *x, env, prec)?.ln(prec),
+            (BuiltinFn::Log10, [x]) => eval_ball(arena, *x, env, prec)?.log10(prec),
+            (BuiltinFn::LogBase, [b, x]) => {
+                let vb = eval_ball(arena, *b, env, prec)?;
+                let vx = eval_ball(arena, *x, env, prec)?;
+                let ln_b = vb.ln(prec)?;
+                let ln_x = vx.ln(prec)?;
+                ln_x.div(&ln_b, prec)
+            }
+            (BuiltinFn::Factorial, [x]) => {
+                if let Node::Integer(n) = arena.get(*x)
+                    && let Some(nv) = n.to_u32()
+                    && nv <= 10_000
+                {
+                    let mut acc = Integer::one();
+                    for i in 2..=nv {
+                        acc = acc * Integer::from(i);
+                    }
+                    return Some(Ball::from_integer(&acc, prec));
+                }
+                None
+            }
+            _ => None,
+        },
+        Node::Apply(Func::User(_), _) | Node::Rel(_, _, _) => None,
+    }
+}
+
+/// Evaluates a constant `CoreIR` expression to `sig_digits` guaranteed significant decimal digits
+/// by doubling ball precision up to `p_max = 64 * sig_digits + 256` bits (ADR-0004).
+///
+/// Returns `Some((canonical_decimal_string, error_bound_string))` when certified, or `None` if
+/// non-constant, undefined, or precision ceiling `p_max` was reached without deciding rounding.
+pub fn eval_guaranteed_decimal(
+    arena: &Arena,
+    id: ExprId,
+    sig_digits: u32,
+) -> Option<(String, String)> {
+    let sig_digits = sig_digits.clamp(1, 2000);
+    let p_max = Precision::max_for_digits(sig_digits);
+    let mut prec = Precision::clamped((sig_digits.saturating_mul(4)).saturating_add(64));
+    let empty_env = FxHashMap::default();
+
+    loop {
+        let ball = eval_ball(arena, id, &empty_env, prec)?;
+        if let Some(dec) = ball.to_decimal(sig_digits) {
+            let err_exp = dec.exp10.saturating_sub(i64::from(sig_digits));
+            let err_bound = if ball.radius().is_zero() {
+                "0".to_owned()
+            } else {
+                format!("1e{err_exp}")
+            };
+            return Some((dec.to_canonical_string(), err_bound));
+        }
+        if prec.0 >= p_max.0 {
+            return None;
+        }
+        prec = prec.doubled_capped(p_max);
+    }
+}
+
+/// Convenience helper for substituting exact rational values into a `CoreIR` expression.
+pub fn substitute_symbols<S: BuildHasher>(
+    arena: &mut Arena,
+    id: ExprId,
+    map: &HashMap<SymbolId, ExprId, S>,
+) -> Result<ExprId, Interrupted> {
+    let mut memo: FxHashMap<ExprId, ExprId> = FxHashMap::default();
+    subst_rec(arena, id, map, &mut memo)
+}
+
+fn subst_rec<S: BuildHasher>(
+    arena: &mut Arena,
+    id: ExprId,
+    map: &HashMap<SymbolId, ExprId, S>,
+    memo: &mut FxHashMap<ExprId, ExprId>,
+) -> Result<ExprId, Interrupted> {
+    if let Some(&v) = memo.get(&id) {
+        return Ok(v);
+    }
+    let out = match arena.get(id).clone() {
+        Node::Symbol(s) => map.get(&s).copied().unwrap_or(id),
+        Node::Integer(_) | Node::Rational(_) | Node::Constant(_) => id,
+        Node::Add(xs) => {
+            let mut next = Vec::with_capacity(xs.len());
+            for &c in &xs {
+                next.push(subst_rec(arena, c, map, memo)?);
+            }
+            arena.add(next)?
+        }
+        Node::Mul(xs) => {
+            let mut next = Vec::with_capacity(xs.len());
+            for &c in &xs {
+                next.push(subst_rec(arena, c, map, memo)?);
+            }
+            arena.mul(next)?
+        }
+        Node::Pow(b, e) => {
+            let nb = subst_rec(arena, b, map, memo)?;
+            let ne = subst_rec(arena, e, map, memo)?;
+            arena.pow(nb, ne)?
+        }
+        Node::Apply(f, args) => {
+            let mut next = Vec::with_capacity(args.len());
+            for &a in &args {
+                next.push(subst_rec(arena, a, map, memo)?);
+            }
+            arena.intern(Node::Apply(f, next.into_boxed_slice()))?
+        }
+        Node::Rel(op, l, r) => {
+            let nl = subst_rec(arena, l, map, memo)?;
+            let nr = subst_rec(arena, r, map, memo)?;
+            arena.rel(op, nl, nr)?
+        }
+    };
+    memo.insert(id, out);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use mathrix_ir::{
+        AngleMode, Arena, Budget, CancelToken, DisplayOptions, EvalContext, SymbolTable, lower,
+        to_display,
+    };
+    use mathrix_steps::{NoopSink, TraceSink};
+    use mathrix_syntax::{NumberFormat, ParseConfig, parse, print_code, print_unicode};
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn run_simplify(src: &str, goal: SimplifyGoal, angle: AngleMode) -> (String, String, usize) {
+        let mut syms = SymbolTable::new();
+        let mut arena = Arena::default();
+        let ctx = EvalContext {
+            angle,
+            ..EvalContext::default()
+        };
+        let parsed = parse(src, &ParseConfig::default());
+        assert!(
+            !parsed.ast.has_errors(),
+            "parse failed: {:?}",
+            parsed.diagnostics
+        );
+        let id = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+        let budget = Budget::default();
+        let cancel = CancelToken::new();
+        let mut sink = TraceSink::default();
+        let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+        let res = simplify(&mut rcx, id, goal).unwrap();
+        let d = to_display(&arena, &syms, res, &DisplayOptions::default());
+        (
+            print_code(&d),
+            print_unicode(&d, &NumberFormat::default()),
+            sink.steps.len(),
+        )
+    }
+
+    #[test]
+    fn golden_sqrt8_plus_2_exact_and_20_digits() {
+        let mut syms = SymbolTable::new();
+        let mut arena = Arena::default();
+        let ctx = EvalContext::default();
+        let parsed = parse("sqrt(8) + 2", &ParseConfig::default());
+        let id = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+        let budget = Budget::default();
+        let cancel = CancelToken::new();
+        let mut sink = TraceSink::default();
+        let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+        let res = simplify(&mut rcx, id, SimplifyGoal::Auto).unwrap();
+
+        let d = to_display(&arena, &syms, res, &DisplayOptions::default());
+        assert_eq!(print_code(&d), "2 + 2*sqrt(2)");
+        assert_eq!(print_unicode(&d, &NumberFormat::default()), "2 + 2√2");
+        assert!(!sink.steps.is_empty());
+
+        let (dec, _err) = eval_guaranteed_decimal(&arena, res, 20).unwrap();
+        assert_eq!(dec, "4.8284271247461900976");
+    }
+
+    #[test]
+    fn golden_nested_radical_denest() {
+        let (code, uni, steps) = run_simplify(
+            "sqrt(3 + 2*sqrt(2))",
+            SimplifyGoal::Radicals,
+            AngleMode::Radian,
+        );
+        assert_eq!(code, "1 + sqrt(2)");
+        assert_eq!(uni, "1 + √2");
+        assert!(steps >= 1);
+    }
+
+    #[test]
+    fn golden_special_trig_values_rad_and_deg() {
+        assert_eq!(
+            run_simplify("sin(30°)", SimplifyGoal::Auto, AngleMode::Radian).0,
+            "1/2"
+        );
+        assert_eq!(
+            run_simplify("sin(30°)", SimplifyGoal::Auto, AngleMode::Degree).0,
+            "1/2"
+        );
+        assert_eq!(
+            run_simplify("sin(30)", SimplifyGoal::Auto, AngleMode::Degree).0,
+            "1/2"
+        );
+        assert_eq!(
+            run_simplify("cos(60°)", SimplifyGoal::Auto, AngleMode::Radian).0,
+            "1/2"
+        );
+        assert_eq!(
+            run_simplify("sin(45°)", SimplifyGoal::Auto, AngleMode::Radian).0,
+            "sqrt(2)/2"
+        );
+        assert_eq!(
+            run_simplify("tan(45°)", SimplifyGoal::Auto, AngleMode::Radian).0,
+            "1"
+        );
+        assert_eq!(
+            run_simplify("sin(pi/6)", SimplifyGoal::Auto, AngleMode::Radian).0,
+            "1/2"
+        );
+    }
+
+    #[test]
+    fn golden_expand_binomial_and_polynomial_order() {
+        let (code, uni, steps) = run_simplify("(x + 1)^2", SimplifyGoal::Expand, AngleMode::Radian);
+        assert_eq!(code, "x^2 + 2*x + 1");
+        assert_eq!(uni, "x² + 2x + 1");
+        assert!(steps >= 1);
+
+        let (code2, _, _) =
+            run_simplify("expand((x + 1)^2)", SimplifyGoal::Auto, AngleMode::Radian);
+        assert_eq!(code2, "x^2 + 2*x + 1");
+    }
+
+    #[test]
+    fn golden_huge_power_2_pow_2_pow_30_does_not_oom() {
+        let mut syms = SymbolTable::new();
+        let mut arena = Arena::default();
+        let ctx = EvalContext::default();
+        let parsed = parse("2^(2^30)", &ParseConfig::default());
+        let id = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+        let budget = Budget::default();
+        let cancel = CancelToken::new();
+        let mut sink = NoopSink;
+        let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+        let res = simplify(&mut rcx, id, SimplifyGoal::Auto).unwrap();
+
+        let est = detect_huge_power(&arena, res).expect("2^(2^30) must trigger SizeEstimate");
+        assert_eq!(est.digits, 323_228_497);
+        assert!(est.leading.starts_with("4.1971"), "got {}", est.leading);
+        assert!(!est.is_reciprocal);
+    }
+
+    #[test]
+    fn pow_zero_records_nonzero_assumption_and_0_pow_0_is_undefined() {
+        let mut syms = SymbolTable::new();
+        let mut arena = Arena::default();
+        let ctx = EvalContext::default();
+        let budget = Budget::default();
+        let cancel = CancelToken::new();
+
+        let p_x0 = parse("x^0", &ParseConfig::default());
+        let id_x0 = lower(&p_x0.ast, &mut arena, &mut syms, &ctx).unwrap();
+        let mut sink = TraceSink::default();
+        let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+        let r_x0 = simplify(&mut rcx, id_x0, SimplifyGoal::Auto).unwrap();
+        assert!(!rcx.assumptions().is_empty());
+        assert_eq!(
+            print_code(&to_display(&arena, &syms, r_x0, &DisplayOptions::default())),
+            "1"
+        );
+
+        assert_eq!(
+            run_simplify("0^0", SimplifyGoal::Auto, AngleMode::Radian).0,
+            "undefined"
+        );
+    }
+
+    #[test]
+    fn rationalizing_and_like_terms() {
+        assert_eq!(
+            run_simplify("1/sqrt(2)", SimplifyGoal::Radicals, AngleMode::Radian).0,
+            "sqrt(2)/2"
+        );
+        assert_eq!(
+            run_simplify("x + x + 3*x", SimplifyGoal::Auto, AngleMode::Radian).0,
+            "5*x"
+        );
+        assert_eq!(
+            run_simplify("x^2 * x^3", SimplifyGoal::Auto, AngleMode::Radian).0,
+            "x^5"
+        );
+        assert_eq!(
+            run_simplify("cbrt(-8)", SimplifyGoal::Auto, AngleMode::Radian).0,
+            "-2"
+        );
+    }
+
+    proptest! {
+        /// Simplification must be idempotent and preserve numerical value at random rational points.
+        #[test]
+        fn prop_simplify_idempotent_and_value_preserving(
+            a in -8i64..=8,
+            b in -8i64..=8,
+            c in 1i64..=6,
+            x_num in -5i64..=5,
+            x_den in 1i64..=4,
+        ) {
+            let src = format!("({a}*x + {b})^2 + {c}*x + {a}*x - {b}");
+            let mut syms = SymbolTable::new();
+            let mut arena = Arena::default();
+            let ctx = EvalContext::default();
+            let parsed = parse(&src, &ParseConfig::default());
+            let id = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+
+            let budget = Budget::default();
+            let cancel = CancelToken::new();
+            let mut sink = NoopSink;
+
+            let s1 = {
+                let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+                simplify(&mut rcx, id, SimplifyGoal::Expand).unwrap()
+            };
+            let s2 = {
+                let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+                simplify(&mut rcx, s1, SimplifyGoal::Expand).unwrap()
+            };
+            // Idempotence
+            prop_assert_eq!(s1, s2);
+
+            // Value preservation via overlapping balls
+            let prec = Precision::DEFAULT;
+            let x_val = mathrix_num::Rational::from_i64_pair(x_num, x_den).unwrap();
+            let mut env = FxHashMap::default();
+            if let Some(xsym) = syms.get("x") {
+                env.insert(xsym, Ball::from_rational(&x_val, prec));
+            }
+            let b_orig = eval_ball(&arena, id, &env, prec).unwrap();
+            let b_simp = eval_ball(&arena, s1, &env, prec).unwrap();
+            prop_assert!(b_orig.overlaps(&b_simp));
+        }
+    }
+}

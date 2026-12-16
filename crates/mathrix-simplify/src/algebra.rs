@@ -1,0 +1,535 @@
+use mathrix_ir::{Constant, ExprId, Interrupted, Node};
+use mathrix_num::{Integer, Rational, pow_result_bits};
+use mathrix_rules::{Rewrite, RewriteCtx, Rule};
+use mathrix_steps::{Assume, RuleId, StepLevel, Template};
+use smallvec::SmallVec;
+
+use crate::helpers::{
+    MAX_BINOMIAL_EXP, MAX_FOLD_POW_BITS, as_rational, intern_rational, is_provably_nonzero,
+    rebuild_term, split_base_and_exp, split_coeff_and_base,
+};
+
+/// Folds exact numerical terms inside `Add`, drops `0`, combines like terms (`x + x → 2x`),
+/// and canonically orders terms by `Arena::cmp`.
+///
+/// Emits `arith.fold_add` when pure numeric folding dominates or `alg.combine_like_terms` when
+/// symbolic like terms combine.
+pub(crate) struct SimplifyAddRule;
+
+impl Rule for SimplifyAddRule {
+    fn id(&self) -> RuleId {
+        RuleId("alg.combine_like_terms")
+    }
+
+    fn level(&self) -> StepLevel {
+        StepLevel::Student
+    }
+
+    fn apply(&self, cx: &mut RewriteCtx<'_>, e: ExprId) -> Result<Option<Rewrite>, Interrupted> {
+        let Node::Add(terms) = cx.arena.get(e).clone() else {
+            return Ok(None);
+        };
+
+        // Propagate Undefined.
+        if terms
+            .iter()
+            .any(|&t| matches!(cx.arena.get(t), Node::Constant(Constant::Undefined)))
+        {
+            let u = cx.arena.constant(Constant::Undefined)?;
+            return Ok(Some(Rewrite::simple(u, "arith.fold_add")));
+        }
+
+        let mut const_sum = Rational::zero();
+        let mut const_count = 0usize;
+        let mut had_zero = false;
+        let mut groups: Vec<(Vec<ExprId>, Rational, usize)> = Vec::new();
+
+        for &t in &terms {
+            if let Some(q) = as_rational(cx.arena, t) {
+                if q.is_zero() {
+                    had_zero = true;
+                } else {
+                    const_sum = const_sum + q;
+                    const_count += 1;
+                }
+                continue;
+            }
+            let (coeff, mut base) = split_coeff_and_base(cx.arena, t);
+            base.sort_by(|&a, &b| cx.arena.cmp(cx.syms, a, b));
+            if let Some(existing) = groups.iter_mut().find(|(b, _, _)| *b == base) {
+                existing.1 = &existing.1 + &coeff;
+                existing.2 += 1;
+            } else {
+                groups.push((base, coeff, 1));
+            }
+        }
+
+        let combined_symbolic = groups.iter().any(|(_, _, cnt)| *cnt > 1);
+        let folded_numeric = const_count > 1 || had_zero;
+
+        let mut out_terms: Vec<ExprId> = Vec::with_capacity(groups.len() + 1);
+        if !const_sum.is_zero() {
+            out_terms.push(intern_rational(cx.arena, const_sum)?);
+        }
+        for (base, coeff, _) in groups {
+            if !coeff.is_zero() {
+                out_terms.push(rebuild_term(cx.arena, cx.syms, coeff, base)?);
+            }
+        }
+
+        out_terms.sort_by(|&a, &b| cx.arena.cmp(cx.syms, a, b));
+        let after = cx.arena.add(out_terms)?;
+        if after == e {
+            return Ok(None);
+        }
+
+        let key = if combined_symbolic {
+            "alg.combine_like_terms"
+        } else if folded_numeric {
+            "arith.fold_add"
+        } else {
+            // Pure canonical reordering (kept concise).
+            "alg.combine_like_terms"
+        };
+        Ok(Some(Rewrite::simple(after, key)))
+    }
+}
+
+/// Folds exact numerical factors inside `Mul`, handles `0` annihilation and `1` identity,
+/// combines powers with the same base (`x * x → x^2`, `x^2 * x^3 → x^5`), and sorts factors by
+/// `Arena::cmp`.
+///
+/// Emits `arith.fold_mul` or `alg.combine_like_bases`.
+pub(crate) struct SimplifyMulRule;
+
+impl Rule for SimplifyMulRule {
+    fn id(&self) -> RuleId {
+        RuleId("alg.combine_like_bases")
+    }
+
+    fn level(&self) -> StepLevel {
+        StepLevel::Student
+    }
+
+    fn apply(&self, cx: &mut RewriteCtx<'_>, e: ExprId) -> Result<Option<Rewrite>, Interrupted> {
+        let Node::Mul(factors) = cx.arena.get(e).clone() else {
+            return Ok(None);
+        };
+
+        if factors
+            .iter()
+            .any(|&f| matches!(cx.arena.get(f), Node::Constant(Constant::Undefined)))
+        {
+            let u = cx.arena.constant(Constant::Undefined)?;
+            return Ok(Some(Rewrite::simple(u, "arith.fold_mul")));
+        }
+
+        let mut num_prod = Rational::one();
+        let mut num_count = 0usize;
+        let mut had_one = false;
+        let mut base_groups: Vec<(ExprId, Vec<ExprId>)> = Vec::new();
+        let mut assumptions: SmallVec<[Assume; 2]> = SmallVec::new();
+
+        for &f in &factors {
+            if let Some(q) = as_rational(cx.arena, f) {
+                if q.is_zero() {
+                    let z = cx.arena.int(0i64)?;
+                    return Ok(Some(Rewrite::simple(z, "arith.fold_mul")));
+                }
+                if q.is_one() {
+                    had_one = true;
+                } else {
+                    num_prod = num_prod * q;
+                    num_count += 1;
+                }
+                continue;
+            }
+            let (base, exp_opt) = split_base_and_exp(cx.arena, f);
+            let exp = match exp_opt {
+                Some(ex) => ex,
+                None => cx.arena.int(1i64)?,
+            };
+            if let Some(group) = base_groups.iter_mut().find(|(b, _)| *b == base) {
+                group.1.push(exp);
+            } else {
+                base_groups.push((base, vec![exp]));
+            }
+        }
+
+        let combined_bases = base_groups.iter().any(|(_, exps)| exps.len() > 1);
+        let folded_numeric = num_count > 1 || had_one;
+
+        let mut out_factors: Vec<ExprId> = Vec::with_capacity(base_groups.len() + 1);
+        if !num_prod.is_one() || base_groups.is_empty() {
+            out_factors.push(intern_rational(cx.arena, num_prod)?);
+        }
+
+        for (base, exps) in base_groups {
+            if exps.len() == 1 {
+                out_factors.push(cx.arena.pow(base, exps[0])?);
+            } else {
+                // Sum exponents (fold numeric exponents immediately if all rational).
+                let all_rat: Option<Vec<Rational>> =
+                    exps.iter().map(|&ex| as_rational(cx.arena, ex)).collect();
+                if let Some(rats) = all_rat {
+                    let mut sum = Rational::zero();
+                    let mut had_neg = false;
+                    for r in rats {
+                        if r.is_negative() {
+                            had_neg = true;
+                        }
+                        sum = sum + r;
+                    }
+                    if sum.is_zero() {
+                        if had_neg && !is_provably_nonzero(cx.arena, cx.syms, base) {
+                            assumptions.push(Assume::NonZero(base));
+                        }
+                        // base^0 = 1 (dropped from product).
+                    } else {
+                        let sum_id = intern_rational(cx.arena, sum)?;
+                        out_factors.push(cx.arena.pow(base, sum_id)?);
+                    }
+                } else {
+                    let exp_sum = cx.arena.add(exps)?;
+                    out_factors.push(cx.arena.pow(base, exp_sum)?);
+                }
+            }
+        }
+
+        out_factors.sort_by(|&a, &b| cx.arena.cmp(cx.syms, a, b));
+        let after = cx.arena.mul(out_factors)?;
+        if after == e {
+            return Ok(None);
+        }
+
+        let key = if combined_bases {
+            "alg.combine_like_bases"
+        } else if folded_numeric {
+            "arith.fold_mul"
+        } else {
+            "alg.combine_like_bases"
+        };
+        Ok(Some(Rewrite {
+            after,
+            why: Template::simple(key),
+            assumptions,
+        }))
+    }
+}
+
+/// Simplifies powers:
+/// - `x^1 → x` (`alg.pow_one`, also enforced by SNF)
+/// - `0^0 → Undefined`, `0^(negative) → Undefined`, `0^(positive) → 0`
+/// - `x^0 → 1` with `Assume::NonZero(x)` (`alg.pow_zero`)
+/// - `1^y → 1`
+/// - `(x^a)^b → x^(a*b)` when `b` is an integer
+/// - `(a*b)^n → a^n * b^n` when `n` is an integer
+/// - Exact numeric `q^n` folding **guarded by [`MAX_FOLD_POW_BITS`] (64 Mbit)** so `2^(2^30)`
+///   stays symbolic and never OOMs!
+pub(crate) struct SimplifyPowRule;
+
+impl Rule for SimplifyPowRule {
+    fn id(&self) -> RuleId {
+        RuleId("arith.fold_pow")
+    }
+
+    fn level(&self) -> StepLevel {
+        StepLevel::Student
+    }
+
+    fn apply(&self, cx: &mut RewriteCtx<'_>, e: ExprId) -> Result<Option<Rewrite>, Interrupted> {
+        let Node::Pow(base, exp) = cx.arena.get(e).clone() else {
+            return Ok(None);
+        };
+
+        if matches!(cx.arena.get(base), Node::Constant(Constant::Undefined))
+            || matches!(cx.arena.get(exp), Node::Constant(Constant::Undefined))
+        {
+            let u = cx.arena.constant(Constant::Undefined)?;
+            return Ok(Some(Rewrite::simple(u, "arith.fold_pow")));
+        }
+
+        // Exponent is 0.
+        if let Some(q_exp) = as_rational(cx.arena, exp) {
+            if q_exp.is_zero() {
+                if let Some(q_base) = as_rational(cx.arena, base)
+                    && q_base.is_zero()
+                {
+                    let u = cx.arena.constant(Constant::Undefined)?;
+                    return Ok(Some(Rewrite::simple(u, "arith.fold_pow")));
+                }
+                let one = cx.arena.int(1i64)?;
+                let mut assumptions = SmallVec::new();
+                if !is_provably_nonzero(cx.arena, cx.syms, base) {
+                    assumptions.push(Assume::NonZero(base));
+                }
+                return Ok(Some(Rewrite {
+                    after: one,
+                    why: Template::with_expr("alg.pow_zero", base),
+                    assumptions,
+                }));
+            }
+            if q_exp.is_one() {
+                return Ok(Some(Rewrite::simple(base, "alg.pow_one")));
+            }
+        }
+
+        // Base is 0 or 1.
+        if let Some(q_base) = as_rational(cx.arena, base) {
+            if q_base.is_zero()
+                && let Some(q_exp) = as_rational(cx.arena, exp)
+            {
+                let after = if q_exp.is_positive() {
+                    cx.arena.int(0i64)?
+                } else {
+                    cx.arena.constant(Constant::Undefined)?
+                };
+                return Ok(Some(Rewrite::simple(after, "arith.fold_pow")));
+            }
+            if q_base.is_one() {
+                let one = cx.arena.int(1i64)?;
+                return Ok(Some(Rewrite::simple(one, "arith.fold_pow")));
+            }
+        }
+
+        // Exact numeric integer/rational power with strict 64 Mbit size guard!
+        if let (Some(q_base), Node::Integer(k)) =
+            (as_rational(cx.arena, base), cx.arena.get(exp).clone())
+        {
+            let numer = q_base.numer();
+            let denom = q_base.denom();
+            let num_bits = pow_result_bits(&numer, &k);
+            let den_bits = pow_result_bits(&denom, &k);
+            let within_budget = matches!(
+                (num_bits, den_bits),
+                (Some(nb), Some(db)) if nb <= MAX_FOLD_POW_BITS && db <= MAX_FOLD_POW_BITS
+            );
+            if within_budget
+                && let Some(k_i32) = k.to_i64().and_then(|v| i32::try_from(v).ok())
+                && let Ok(val) = q_base.pow_i32(k_i32)
+            {
+                let after = intern_rational(cx.arena, val)?;
+                return Ok(Some(Rewrite::simple(after, "arith.fold_pow")));
+            }
+            // Exceeded 64 Mbit cap (e.g. `2^(2^30)` or `2^(-(2^30))`): leave symbolic!
+            return Ok(None);
+        }
+
+        // `(a^b)^k -> a^(b*k)` for exact integer `k`.
+        if let (Node::Pow(inner_base, inner_exp), Node::Integer(_)) =
+            (cx.arena.get(base).clone(), cx.arena.get(exp).clone())
+        {
+            let new_exp = cx.arena.mul(vec![inner_exp, exp])?;
+            let after = cx.arena.pow(inner_base, new_exp)?;
+            return Ok(Some(Rewrite::simple(after, "alg.combine_like_bases")));
+        }
+
+        // `(a * b)^k -> a^k * b^k` for small integer `k` (keeps monomials normalized).
+        if let (Node::Mul(factors), Node::Integer(k)) =
+            (cx.arena.get(base).clone(), cx.arena.get(exp).clone())
+            && let Some(kv) = k.to_i64()
+            && kv.abs() <= i64::from(MAX_BINOMIAL_EXP)
+        {
+            let mut out = Vec::with_capacity(factors.len());
+            for &f in &factors {
+                out.push(cx.arena.pow(f, exp)?);
+            }
+            let after = cx.arena.mul(out)?;
+            return Ok(Some(Rewrite::simple(after, "alg.distribute")));
+        }
+
+        Ok(None)
+    }
+}
+
+/// Distributes products over sums: `a * (b + c) → a*b + a*c`.
+/// Only runs under `SimplifyGoal::Expand` (minimal auto-simplification never expands unasked).
+pub(crate) struct DistributeRule;
+
+impl Rule for DistributeRule {
+    fn id(&self) -> RuleId {
+        RuleId("alg.distribute")
+    }
+
+    fn level(&self) -> StepLevel {
+        StepLevel::Standard
+    }
+
+    fn apply(&self, cx: &mut RewriteCtx<'_>, e: ExprId) -> Result<Option<Rewrite>, Interrupted> {
+        let Node::Mul(factors) = cx.arena.get(e).clone() else {
+            return Ok(None);
+        };
+        let Some(sum_idx) = factors
+            .iter()
+            .position(|&f| matches!(cx.arena.get(f), Node::Add(_)))
+        else {
+            return Ok(None);
+        };
+        let Node::Add(sum_terms) = cx.arena.get(factors[sum_idx]).clone() else {
+            return Ok(None);
+        };
+        let other_factors: Vec<ExprId> = factors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &f)| if i == sum_idx { None } else { Some(f) })
+            .collect();
+
+        let mut distributed = Vec::with_capacity(sum_terms.len());
+        for &term in &sum_terms {
+            cx.tick()?;
+            let mut prod = Vec::with_capacity(other_factors.len() + 1);
+            prod.extend_from_slice(&other_factors);
+            prod.push(term);
+            distributed.push(cx.arena.mul(prod)?);
+        }
+        let after = cx.arena.add(distributed)?;
+        Ok(Some(Rewrite::simple(after, "alg.distribute")))
+    }
+}
+
+/// Expands positive integer powers of sums `(a + b + ...)^n` for `2 <= n <= MAX_BINOMIAL_EXP`.
+/// Only runs under `SimplifyGoal::Expand`.
+pub(crate) struct BinomialExpandRule;
+
+impl Rule for BinomialExpandRule {
+    fn id(&self) -> RuleId {
+        RuleId("alg.binomial_expand")
+    }
+
+    fn level(&self) -> StepLevel {
+        StepLevel::Standard
+    }
+
+    fn apply(&self, cx: &mut RewriteCtx<'_>, e: ExprId) -> Result<Option<Rewrite>, Interrupted> {
+        let Node::Pow(base, exp) = cx.arena.get(e).clone() else {
+            return Ok(None);
+        };
+        let Node::Add(terms) = cx.arena.get(base).clone() else {
+            return Ok(None);
+        };
+        let Node::Integer(k) = cx.arena.get(exp).clone() else {
+            return Ok(None);
+        };
+        let Some(n) = k.to_u32() else {
+            return Ok(None);
+        };
+        if !(2..=MAX_BINOMIAL_EXP).contains(&n) {
+            return Ok(None);
+        }
+
+        // Fast exact binomial formula for 2 terms: sum_{j=0..=n} C(n, j) * a^(n-j) * b^j.
+        if terms.len() == 2 {
+            let a = terms[0];
+            let b = terms[1];
+            let mut sum_terms = Vec::with_capacity((n + 1) as usize);
+            let mut binom = Integer::one();
+            for j in 0..=n {
+                cx.tick()?;
+                let mut factors = Vec::with_capacity(3);
+                if !binom.is_one() {
+                    factors.push(cx.arena.int(binom.clone())?);
+                }
+                let exp_a = n - j;
+                if exp_a > 0 {
+                    let ea = cx.arena.int(i64::from(exp_a))?;
+                    factors.push(cx.arena.pow(a, ea)?);
+                }
+                if j > 0 {
+                    let ej = cx.arena.int(i64::from(j))?;
+                    factors.push(cx.arena.pow(b, ej)?);
+                }
+                sum_terms.push(cx.arena.mul(factors)?);
+                if j < n {
+                    // C(n, j+1) = C(n, j) * (n - j) / (j + 1)
+                    let numer = &binom * &Integer::from(i64::from(n - j));
+                    binom = &numer / &Integer::from(i64::from(j + 1));
+                }
+            }
+            let after = cx.arena.add(sum_terms)?;
+            return Ok(Some(Rewrite::simple(after, "alg.binomial_expand")));
+        }
+
+        // Multinomial: rewrite `(sum)^n` as `sum * sum^(n-1)` so `DistributeRule` expands cleanly
+        // under budget control.
+        let n_minus_1 = cx.arena.int(i64::from(n - 1))?;
+        let rest = cx.arena.pow(base, n_minus_1)?;
+        let after = cx.arena.mul(vec![base, rest])?;
+        Ok(Some(Rewrite::simple(after, "alg.binomial_expand")))
+    }
+}
+
+/// Evaluates explicit `expand(x)` / `simplify(x)` calls inside an expression and simplifies
+/// `abs(numeric)`, `ln(1)`, `ln(e)`, `exp(0)`, `log(1)`, `log(10)`, `factorial(small n)`.
+pub(crate) struct BuiltinEvalRule;
+
+impl Rule for BuiltinEvalRule {
+    fn id(&self) -> RuleId {
+        RuleId("arith.fold_pow")
+    }
+
+    fn level(&self) -> StepLevel {
+        StepLevel::Standard
+    }
+
+    fn apply(&self, cx: &mut RewriteCtx<'_>, e: ExprId) -> Result<Option<Rewrite>, Interrupted> {
+        let Node::Apply(mathrix_ir::Func::Builtin(bf), args) = cx.arena.get(e).clone() else {
+            return Ok(None);
+        };
+        match (bf, args.as_ref()) {
+            (mathrix_ir::BuiltinFn::Abs, [x]) => {
+                if let Some(q) = as_rational(cx.arena, *x) {
+                    let after = intern_rational(cx.arena, q.abs())?;
+                    return Ok(Some(Rewrite::simple(after, "arith.fold_mul")));
+                }
+            }
+            (mathrix_ir::BuiltinFn::Exp, [x]) => {
+                if let Some(q) = as_rational(cx.arena, *x)
+                    && q.is_zero()
+                {
+                    let one = cx.arena.int(1i64)?;
+                    return Ok(Some(Rewrite::simple(one, "arith.fold_pow")));
+                }
+            }
+            (mathrix_ir::BuiltinFn::Ln, [x]) => {
+                if let Some(q) = as_rational(cx.arena, *x)
+                    && q.is_one()
+                {
+                    let z = cx.arena.int(0i64)?;
+                    return Ok(Some(Rewrite::simple(z, "arith.fold_pow")));
+                }
+                if matches!(cx.arena.get(*x), Node::Constant(Constant::E)) {
+                    let one = cx.arena.int(1i64)?;
+                    return Ok(Some(Rewrite::simple(one, "arith.fold_pow")));
+                }
+            }
+            (mathrix_ir::BuiltinFn::Log10, [x]) => {
+                if let Some(q) = as_rational(cx.arena, *x) {
+                    if q.is_one() {
+                        let z = cx.arena.int(0i64)?;
+                        return Ok(Some(Rewrite::simple(z, "arith.fold_pow")));
+                    }
+                    if q.is_integer() && q.numer() == 10i64 {
+                        let one = cx.arena.int(1i64)?;
+                        return Ok(Some(Rewrite::simple(one, "arith.fold_pow")));
+                    }
+                }
+            }
+            (mathrix_ir::BuiltinFn::Factorial, [x]) => {
+                if let Node::Integer(n) = cx.arena.get(*x).clone()
+                    && let Some(nv) = n.to_u32()
+                    && nv <= 10_000
+                {
+                    let mut acc = Integer::one();
+                    for i in 2..=nv {
+                        cx.tick()?;
+                        acc = acc * Integer::from(i);
+                    }
+                    let after = cx.arena.int(acc)?;
+                    return Ok(Some(Rewrite::simple(after, "arith.fold_mul")));
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}

@@ -1,0 +1,54 @@
+[package]
+name = "mathrix-worker"
+description = "Isolated MXP1 compute worker subprocess, OS guards, and fault-tolerant supervisor for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+keywords.workspace = true
+categories.workspace = true
+
+# `mathrix-worker::os::{alloc, windows, unix}` is the sole Sprint 1 boundary permitted to call
+# OS FFI / `GlobalAlloc` unsafe APIs; all other modules carry `#[forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+many_single_char_names = "allow"
+assert_is_empty = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+
+[dependencies]
+mathrix-ir.workspace = true
+mathrix-num.workspace = true
+mathrix-proto.workspace = true
+mathrix-rules.workspace = true
+mathrix-simplify.workspace = true
+mathrix-steps.workspace = true
+mathrix-syntax.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

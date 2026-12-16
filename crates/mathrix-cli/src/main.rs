@@ -1,0 +1,391 @@
+#![forbid(unsafe_code)]
+
+//! `mathrix` multi-call CLI binary (`eval`, `verify`, and hidden `worker --stdio`).
+//!
+//! Architecture invariants (ADR-0006, ADR-0010, Sprint 1 Contract v1.1 §8.2):
+//! - `#[global_allocator]` is attached **only** in binary crates, delegating to
+//!   [`mathrix_worker::os::alloc::CountingAlloc`]. Its memory ceiling stays dormant
+//!   (`usize::MAX`) in CLI mode and is activated strictly inside `mathrix worker`.
+//! - `mathrix eval` and `mathrix verify` **never** execute CAS computations in-process;
+//!   they always spawn `current_exe() worker --stdio` so CLI, GUI, and MCP share identical
+//!   cancellation and OOM isolation guarantees.
+//! - Deterministic exit codes `0..=4` follow `docs/architecture/04-external-ai-mcp-ipc.md`.
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use mathrix_proto::{
+    AngleDto, DomainDto, EXIT_RUNTIME_LIMIT, EXIT_SYNTAX_OR_DOMAIN, ErrorDto, ErrorKind, EvalOpts,
+    ExternalEnvelope, GoalDto, LangDto, Request, RequestBody, StepLevelDto, VerdictDto,
+    ZeroEquivDto,
+};
+use mathrix_worker::{Limits, WorkerHandle, WorkerKind};
+
+#[global_allocator]
+static GLOBAL_ALLOC: mathrix_worker::os::alloc::CountingAlloc =
+    mathrix_worker::os::alloc::CountingAlloc;
+
+/// MathRix — Local, deterministic, zero-embedded-AI mathematical workstation.
+#[derive(Debug, Parser)]
+#[command(name = "mathrix", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Evaluate an expression to exact form, guaranteed decimal digits, and optional steps.
+    Eval {
+        /// Mathematical expression in canonical MathRix syntax (always `.` decimal mark).
+        expr: String,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+    /// Verify equivalence of two expressions (`verify <lhs> <rhs>` or `verify "<lhs> == <rhs>"`).
+    Verify {
+        /// Left-hand side expression, or a single `"lhs == rhs"` claim.
+        lhs: String,
+        /// Optional right-hand side expression (omit when passing `"lhs == rhs"`).
+        rhs: Option<String>,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+    /// Internal isolated MXP1 worker subprocess (invoked automatically by GUI/CLI/MCP).
+    #[command(hide = true)]
+    Worker {
+        /// Communicate via MXP1 binary frames over stdin/stdout.
+        #[arg(long)]
+        stdio: bool,
+        /// Memory ceiling in `MiB` enforced by `CountingAlloc` inside this worker.
+        #[arg(long, alias = "mem-limit-mb", default_value_t = 2048)]
+        mem: u64,
+    },
+}
+
+#[derive(Debug, Args)]
+struct CommonArgs {
+    /// Emit versioned JSON (`schema_version = "1.0"`).
+    #[arg(long)]
+    json: bool,
+
+    /// Significant decimal digits for guaranteed ball evaluation.
+    #[arg(long, default_value_t = 20)]
+    digits: u32,
+
+    /// Step-by-step explanation verbosity.
+    #[arg(long, value_enum, default_value_t = StepArg::None)]
+    steps: StepArg,
+
+    /// Angle unit (`rad` is the external API default per ADR-0008).
+    #[arg(long, value_enum, default_value_t = AngleArg::Rad)]
+    angle: AngleArg,
+
+    /// Mathematical domain (`real` default).
+    #[arg(long, value_enum, default_value_t = DomainArg::Real)]
+    domain: DomainArg,
+
+    /// Language for step explanations (`en` default).
+    #[arg(long, value_enum, default_value_t = LangArg::En)]
+    lang: LangArg,
+
+    /// Simplification goal for `eval`.
+    #[arg(long, value_enum, default_value_t = GoalArg::Auto)]
+    goal: GoalArg,
+
+    /// Hard timeout in seconds (default 15, capped at 120).
+    #[arg(long, default_value_t = 15)]
+    timeout: u64,
+
+    /// Fine-grained timeout in milliseconds (overrides `--timeout` when set; capped at 120000).
+    #[arg(long)]
+    timeout_ms: Option<u64>,
+
+    /// Worker memory cap in `MiB` (default 2048).
+    #[arg(long, alias = "mem-limit-mb", default_value_t = 2048)]
+    mem: u64,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum StepArg {
+    None,
+    Student,
+    Standard,
+    Engineer,
+}
+
+impl From<StepArg> for StepLevelDto {
+    fn from(v: StepArg) -> Self {
+        match v {
+            StepArg::None => Self::None,
+            StepArg::Student => Self::Student,
+            StepArg::Standard => Self::Standard,
+            StepArg::Engineer => Self::Engineer,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum AngleArg {
+    Rad,
+    Deg,
+}
+
+impl From<AngleArg> for AngleDto {
+    fn from(v: AngleArg) -> Self {
+        match v {
+            AngleArg::Rad => Self::Rad,
+            AngleArg::Deg => Self::Deg,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum DomainArg {
+    Real,
+    Complex,
+}
+
+impl From<DomainArg> for DomainDto {
+    fn from(v: DomainArg) -> Self {
+        match v {
+            DomainArg::Real => Self::Real,
+            DomainArg::Complex => Self::Complex,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum LangArg {
+    En,
+    Tr,
+}
+
+impl From<LangArg> for LangDto {
+    fn from(v: LangArg) -> Self {
+        match v {
+            LangArg::En => Self::En,
+            LangArg::Tr => Self::Tr,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum GoalArg {
+    Auto,
+    Expand,
+    Radicals,
+}
+
+impl From<GoalArg> for GoalDto {
+    fn from(v: GoalArg) -> Self {
+        match v {
+            GoalArg::Auto => Self::Auto,
+            GoalArg::Expand => Self::Expand,
+            GoalArg::Radicals => Self::Radicals,
+        }
+    }
+}
+
+impl CommonArgs {
+    fn to_eval_opts(&self) -> EvalOpts {
+        EvalOpts {
+            digits: self.digits.clamp(1, 10_000),
+            steps: self.steps.into(),
+            angle: self.angle.into(),
+            domain: self.domain.into(),
+            lang: self.lang.into(),
+            goal: self.goal.into(),
+        }
+    }
+
+    fn to_limits(&self) -> Limits {
+        let timeout = if let Some(ms) = self.timeout_ms {
+            Duration::from_millis(ms.clamp(10, 120_000))
+        } else {
+            Duration::from_secs(self.timeout.clamp(1, 120))
+        };
+        Limits {
+            mem_mib: self.mem,
+            timeout,
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let code = match cli.command {
+        Commands::Worker { stdio, mem } => {
+            if !stdio {
+                eprintln!("error: `mathrix worker` requires `--stdio`");
+                return ExitCode::from(EXIT_SYNTAX_OR_DOMAIN as u8);
+            }
+            if mem > 0 {
+                let limit_bytes =
+                    usize::try_from(mem.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+                mathrix_worker::os::alloc::enable_worker_memory_limit(limit_bytes);
+            }
+            match mathrix_worker::run_stdio_worker() {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("worker error: {e}");
+                    EXIT_RUNTIME_LIMIT
+                }
+            }
+        }
+        Commands::Eval { expr, common } => run_eval(expr, &common),
+        Commands::Verify { lhs, rhs, common } => run_verify(lhs, rhs, &common),
+    };
+    ExitCode::from(code as u8)
+}
+
+fn run_eval(expr: String, common: &CommonArgs) -> i32 {
+    let opts = common.to_eval_opts();
+    let body = RequestBody::Eval {
+        input: expr,
+        opts: opts.clone(),
+    };
+    execute_and_print("eval", body, &opts, common)
+}
+
+fn run_verify(lhs: String, rhs: Option<String>, common: &CommonArgs) -> i32 {
+    let (lhs_expr, rhs_expr) = match rhs {
+        Some(r) => (lhs, r),
+        None => {
+            if let Some((a, b)) = lhs.split_once("==") {
+                (a.trim().to_owned(), b.trim().to_owned())
+            } else if let Some((a, b)) = lhs.split_once('=') {
+                (a.trim().to_owned(), b.trim().to_owned())
+            } else {
+                let err = ErrorDto {
+                    kind: ErrorKind::Syntax,
+                    message: "verify expects `<lhs> <rhs>` or `\"<lhs> == <rhs>\"`".to_owned(),
+                    span: None,
+                };
+                let opts = common.to_eval_opts();
+                let env = ExternalEnvelope::from_error("verify", opts.domain, opts.angle, err);
+                emit_envelope(&env, None, common.json);
+                return env.exit_code();
+            }
+        }
+    };
+    let opts = common.to_eval_opts();
+    let body = RequestBody::Verify {
+        lhs: lhs_expr,
+        rhs: rhs_expr,
+        opts: opts.clone(),
+    };
+    execute_and_print("verify", body, &opts, common)
+}
+
+fn execute_and_print(
+    command: &str,
+    body: RequestBody,
+    opts: &EvalOpts,
+    common: &CommonArgs,
+) -> i32 {
+    let limits = common.to_limits();
+    let mut handle = match WorkerHandle::spawn(WorkerKind::Interactive, limits) {
+        Ok(h) => h,
+        Err(err) => {
+            let env = ExternalEnvelope::from_error(command, opts.domain, opts.angle, err);
+            emit_envelope(&env, None, common.json);
+            return env.exit_code();
+        }
+    };
+
+    let req = Request {
+        job_id: 1,
+        session_rev: 0,
+        body,
+    };
+    let resp = handle.execute(req, None);
+    handle.shutdown();
+
+    match resp.result {
+        Ok(dto) => {
+            let unicode = dto.exact_unicode.clone();
+            let env = ExternalEnvelope::from_result(command, opts.domain, opts.angle, dto);
+            emit_envelope(&env, Some(&unicode), common.json);
+            env.exit_code()
+        }
+        Err(err) => {
+            let env = ExternalEnvelope::from_error(command, opts.domain, opts.angle, err);
+            emit_envelope(&env, None, common.json);
+            env.exit_code()
+        }
+    }
+}
+
+fn emit_envelope(env: &ExternalEnvelope, exact_unicode: Option<&str>, as_json: bool) {
+    if as_json {
+        match env.to_json_pretty() {
+            Ok(s) => println!("{s}"),
+            Err(e) => eprintln!("serialization error: {e}"),
+        }
+        return;
+    }
+
+    if let Some(err) = &env.error {
+        eprintln!("error [{:?}]: {}", err.kind, err.message);
+        return;
+    }
+
+    if let Some(res) = &env.result {
+        if env.command == "verify" {
+            let status = match res.verdict {
+                Some(VerdictDto::Proven) => "PROVEN",
+                Some(VerdictDto::Refuted) => "REFUTED",
+                Some(VerdictDto::Unknown) => "UNKNOWN",
+                None => match res.zero_equiv {
+                    Some(ZeroEquivDto::True) => "PROVEN",
+                    Some(ZeroEquivDto::False) => "REFUTED",
+                    _ => "UNKNOWN",
+                },
+            };
+            println!("{status}");
+            if let Some(ce) = &res.counterexample {
+                println!("counterexample: {ce}");
+            }
+        } else {
+            let shown = exact_unicode
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&res.exact_code);
+            println!("= {shown}");
+            if let Some(dec) = &res.decimal_guaranteed {
+                println!("≈ {dec}");
+            } else if let Some(est) = &res.size_estimate {
+                let kind = if est.is_reciprocal {
+                    "reciprocal digits"
+                } else {
+                    "digits"
+                };
+                println!(
+                    "≈ {}…×10^{} ({} {kind}, unmaterialized)",
+                    est.leading, est.exp10, est.digits
+                );
+            }
+        }
+    }
+
+    if !env.steps.is_empty() {
+        println!("\nSteps:");
+        for (idx, step) in env.steps.iter().enumerate() {
+            println!(
+                "  {}. [{}] {} -> {}",
+                idx + 1,
+                step.rule,
+                step.before,
+                step.after
+            );
+            if !step.why.is_empty() {
+                println!("     {}", step.why);
+            }
+        }
+    }
+
+    for diag in &env.diagnostics {
+        eprintln!("note [{}]: {}", diag.code, diag.message);
+    }
+}
