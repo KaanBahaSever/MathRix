@@ -5,9 +5,9 @@ use std::f64::consts::TAU;
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
-    Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Window, canvas, div, fill, hsla, point,
-    prelude::*, px, size,
+    Bounds, ContentMask, Context, EventEmitter, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Window,
+    canvas, div, fill, hsla, point, prelude::*, px, size,
 };
 use mathrix_eval_vm::{PlotPolylines, Program, sample_curve_2d, sample_polar_2d};
 use mathrix_ir::{
@@ -15,15 +15,23 @@ use mathrix_ir::{
 };
 use mathrix_proto::{PlotConfigDto, SceneKind};
 use mathrix_syntax::{ParseConfig, parse};
-use mathrix_theme::{HslaColor, Theme};
+use mathrix_theme::{HslaColor, Theme, ThemeMode};
 
 use crate::viewport::{
-    MAX_SPAN, POLAR_SPOKE_DEGREES, PlotViewport, format_tick_label, nice_ticks, polar_radii,
+    MAX_SPAN, POLAR_SPOKE_DEGREES, PlotViewport, clip_segment_rect, format_tick_label, nice_ticks,
+    polar_radii,
 };
 
 /// Default sampling resolution per frame (keeps 120 FPS interactive pan/zoom crisp and sub-ms).
 const CURVE_SAMPLES: usize = 720;
 const POLAR_SAMPLES: usize = 960;
+
+/// Events emitted by [`PlotView`] to its host drawer container.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PlotViewEvent {
+    /// User clicked the plot drawer's close (`✕`) button.
+    CloseRequested,
+}
 
 /// Localized UI labels injected by the host application (defaults to crisp English).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +49,7 @@ impl Default for PlotLabels {
         Self {
             title_2d: "2D Plot".to_owned(),
             title_polar: "Polar Plot".to_owned(),
-            reset_label: "Reset view".to_owned(),
+            reset_label: "Reset".to_owned(),
             empty_label: "Select a function or polar curve to plot".to_owned(),
             hint_pan_zoom: "drag to pan · scroll to zoom".to_owned(),
             unsupported_scene: "Plot scene kind is not yet supported in 2D plotter".to_owned(),
@@ -252,6 +260,8 @@ pub struct PlotView {
     labels: PlotLabels,
 }
 
+impl EventEmitter<PlotViewEvent> for PlotView {}
+
 impl std::fmt::Debug for PlotView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PlotView")
@@ -280,7 +290,7 @@ impl PlotView {
             drag_last: None,
             canvas_bounds: Arc::new(Mutex::new(Bounds::new(
                 point(px(0.0), px(0.0)),
-                size(px(360.0), px(360.0)),
+                size(px(420.0), px(460.0)),
             ))),
             labels: PlotLabels::default(),
         }
@@ -509,10 +519,10 @@ impl PlotView {
         self.polylines
             .roots
             .iter()
-            .take(8)
+            .take(6)
             .enumerate()
             .map(|(i, &[x, _])| RootMarker {
-                label: format!("{var}{} ≈ {:.4}", subscript_digit(i + 1), x),
+                label: format!("{var}{} ≈ {:.3}", subscript_digit(i + 1), x),
                 x,
             })
             .collect()
@@ -522,14 +532,17 @@ impl PlotView {
 impl Render for PlotView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let c = self.theme.colors;
+        let is_dark = self.theme.mode == ThemeMode::Dark;
         let curve_color = to_gpui(self.theme.plot[0]);
         let root_color = to_gpui(self.theme.plot[1]);
-        let grid_color = to_gpui(c.border.with_alpha(0.55));
-        let axis_color = to_gpui(c.muted.with_alpha(0.85));
-        let crosshair_color = to_gpui(c.primary.with_alpha(0.35));
+        // Ultra-light Desmos/Apple grid lines for maximum visual clarity.
+        let grid_color = to_gpui(c.text.with_alpha(if is_dark { 0.10 } else { 0.08 }));
+        let axis_color = to_gpui(c.muted.with_alpha(if is_dark { 0.72 } else { 0.65 }));
+        let crosshair_color = to_gpui(c.primary.with_alpha(0.30));
         let bg_color = to_gpui(c.card);
+        let label_bg = to_gpui(c.card.with_alpha(0.88));
 
-        let title = match self.viewport.kind {
+        let kind_badge = match self.viewport.kind {
             SceneKind::Polar2D => self.labels.title_polar.clone(),
             _ => self.labels.title_2d.clone(),
         };
@@ -537,23 +550,16 @@ impl Render for PlotView {
         let hover_text = self.hover_world.map_or_else(
             || match self.viewport.kind {
                 SceneKind::Polar2D => match self.angle_mode {
-                    AngleMode::Degree => format!(
-                        "θ ∈ [{:.0}°, {:.0}°] · {}",
-                        self.viewport.theta_min.to_degrees(),
-                        self.viewport.theta_max.to_degrees(),
-                        self.labels.hint_pan_zoom
-                    ),
-                    AngleMode::Radian => format!(
-                        "θ ∈ [{:.2}, {:.2}] rad · {}",
-                        self.viewport.theta_min, self.viewport.theta_max, self.labels.hint_pan_zoom
-                    ),
+                    AngleMode::Degree => format!("θ ∈ [0°, 360°] · {}", self.labels.hint_pan_zoom),
+                    AngleMode::Radian => format!("θ ∈ [0, 2π] · {}", self.labels.hint_pan_zoom),
                 },
                 _ => format!(
-                    "x ∈ [{}, {}], y ∈ [{}, {}]",
+                    "x ∈ [{}, {}]  ·  y ∈ [{}, {}]  ·  {}",
                     format_tick_label(self.viewport.x_min),
                     format_tick_label(self.viewport.x_max),
                     format_tick_label(self.viewport.y_min),
-                    format_tick_label(self.viewport.y_max)
+                    format_tick_label(self.viewport.y_max),
+                    self.labels.hint_pan_zoom
                 ),
             },
             |(wx, wy)| {
@@ -570,83 +576,223 @@ impl Render for PlotView {
         let bounds_sink = Arc::clone(&self.canvas_bounds);
         let has_plot = self.program.is_some();
 
-        // Share ONE tick list per axis between painted gridlines and pixel-positioned tick labels!
-        let x_ticks = Arc::new(nice_ticks(self.viewport.x_min, self.viewport.x_max, 7));
-        let y_ticks = Arc::new(nice_ticks(self.viewport.y_min, self.viewport.y_max, 7));
+        let rect = self.canvas_rect();
+        let canvas_w = f32::from(rect.size.width).max(160.0);
+        let canvas_h = f32::from(rect.size.height).max(160.0);
+
+        // Adaptive tick density sized to the live canvas dimensions so ticks never crowd.
+        let x_target = ((canvas_w / 78.0).floor() as usize).clamp(3, 8);
+        let y_target = ((canvas_h / 54.0).floor() as usize).clamp(3, 8);
+        let x_ticks = Arc::new(nice_ticks(
+            self.viewport.x_min,
+            self.viewport.x_max,
+            x_target,
+        ));
+        let y_ticks = Arc::new(nice_ticks(
+            self.viewport.y_min,
+            self.viewport.y_max,
+            y_target,
+        ));
         let x_ticks_paint = Arc::clone(&x_ticks);
         let y_ticks_paint = Arc::clone(&y_ticks);
 
-        let rect = self.canvas_rect();
-        let canvas_w = f32::from(rect.size.width).max(1.0);
-        let canvas_h = f32::from(rect.size.height).max(1.0);
+        // Build clean, non-overlapping Cartesian tick labels (min 64px X spacing, 40px Y spacing).
+        let (x_positioned, y_positioned) = if has_plot && self.viewport.kind == SceneKind::Curve2D {
+            let mut xs: Vec<(f32, String)> = Vec::new();
+            let mut last_x_px = f32::NEG_INFINITY;
+            let mut has_origin_x = false;
+            for &tx in x_ticks.iter() {
+                let (lx, _) = self.viewport.world_to_local(tx, 0.0, canvas_w, canvas_h);
+                if lx.is_finite() && lx >= 44.0 && lx <= canvas_w - 28.0 && (lx - last_x_px) >= 64.0
+                {
+                    if tx.abs() < 1e-12 {
+                        has_origin_x = true;
+                    }
+                    xs.push((lx, format_tick_label(tx)));
+                    last_x_px = lx;
+                }
+            }
+            let mut ys: Vec<(f32, String)> = Vec::new();
+            let mut last_y_px = f32::NEG_INFINITY;
+            for &ty in y_ticks.iter().rev() {
+                if has_origin_x && ty.abs() < 1e-12 {
+                    continue; // Avoid duplicate "0" label collision near the origin.
+                }
+                let (_, ly) = self.viewport.world_to_local(0.0, ty, canvas_w, canvas_h);
+                if ly.is_finite() && ly >= 14.0 && ly <= canvas_h - 32.0 && (ly - last_y_px) >= 40.0
+                {
+                    ys.push((ly, format_tick_label(ty)));
+                    last_y_px = ly;
+                }
+            }
+            (xs, ys)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        // Cardinal polar angle labels (`0° / 90° / 180° / 270°` or `0 / π/2 / π / 3π/2`) + ring ticks.
+        let polar_labels: Vec<(f32, f32, String)> =
+            if has_plot && self.viewport.kind == SceneKind::Polar2D {
+                let mut out = Vec::new();
+                let max_r = self
+                    .viewport
+                    .x_min
+                    .abs()
+                    .max(self.viewport.x_max.abs())
+                    .max(self.viewport.y_min.abs())
+                    .max(self.viewport.y_max.abs())
+                    .min(MAX_SPAN);
+                let rings = polar_radii(max_r, 4);
+                let mut last_rx = f32::NEG_INFINITY;
+                for r in &rings {
+                    let (lx, ly) = self.viewport.world_to_local(*r, 0.0, canvas_w, canvas_h);
+                    if lx.is_finite()
+                        && ly.is_finite()
+                        && lx >= 24.0
+                        && lx <= canvas_w - 36.0
+                        && ly >= 16.0
+                        && ly <= canvas_h - 24.0
+                        && (lx - last_rx) >= 48.0
+                    {
+                        out.push((
+                            lx - 10.0,
+                            (ly + 4.0).min(canvas_h - 18.0),
+                            format_tick_label(*r),
+                        ));
+                        last_rx = lx;
+                    }
+                }
+                let cardinals: [(&str, &str, f32, f32); 4] = [
+                    ("0°", "0", canvas_w - 30.0, (canvas_h * 0.5 - 8.0).max(8.0)),
+                    ("90°", "π/2", (canvas_w * 0.5 - 14.0).max(8.0), 8.0),
+                    ("180°", "π", 8.0, (canvas_h * 0.5 - 8.0).max(8.0)),
+                    (
+                        "270°",
+                        "3π/2",
+                        (canvas_w * 0.5 - 16.0).max(8.0),
+                        (canvas_h - 20.0).max(8.0),
+                    ),
+                ];
+                for (deg_lbl, rad_lbl, x, y) in cardinals {
+                    let lbl = match self.angle_mode {
+                        AngleMode::Degree => deg_lbl,
+                        AngleMode::Radian => rad_lbl,
+                    };
+                    out.push((x, y, lbl.to_owned()));
+                }
+                out
+            } else {
+                Vec::new()
+            };
 
         div()
             .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(to_gpui(c.sidebar))
             .border_l_1()
             .border_color(to_gpui(c.border))
-            // Header strip: title + expression badge + Reset view button
+            // Clean Header Strip (44px): badge + truncated expression + Reset + Close ✕
             .child(
                 div()
+                    .h(px(44.0))
+                    .flex_shrink_0()
                     .px(px(12.0))
-                    .py(px(8.0))
                     .border_b_1()
                     .border_color(to_gpui(c.border))
+                    .bg(to_gpui(c.sidebar))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(to_gpui(self.theme.math.exact_badge))
+                                    .text_size(px(11.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui(c.text))
-                                    .child(title),
+                                    .text_color(to_gpui(self.theme.math.exact))
+                                    .child(kind_badge),
                             )
                             .when(!self.expr_label.is_empty(), |row| {
                                 row.child(
                                     div()
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .bg(to_gpui(c.card))
-                                        .border_1()
-                                        .border_color(to_gpui(c.border))
-                                        .text_size(px(11.0))
-                                        .text_color(to_gpui(self.theme.math.exact))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(to_gpui(c.text))
                                         .child(self.expr_label.clone()),
                                 )
                             }),
                     )
                     .child(
                         div()
-                            .id("plot-reset-btn")
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(to_gpui(c.card))
-                            .border_1()
-                            .border_color(to_gpui(c.border))
-                            .text_size(px(11.0))
-                            .text_color(to_gpui(c.muted))
-                            .on_click(cx.listener(|this, _, _, cx| this.reset_view(cx)))
-                            .child(reset_label),
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("plot-reset-btn")
+                                    .cursor_pointer()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .bg(to_gpui(c.card))
+                                    .border_1()
+                                    .border_color(to_gpui(c.border))
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(to_gpui(c.muted))
+                                    .on_click(cx.listener(|this, _, _, cx| this.reset_view(cx)))
+                                    .child(reset_label),
+                            )
+                            .child(
+                                div()
+                                    .id("plot-close-btn")
+                                    .cursor_pointer()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(7.0))
+                                    .bg(to_gpui(c.card))
+                                    .border_1()
+                                    .border_color(to_gpui(c.border))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .text_color(to_gpui(c.muted))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(PlotViewEvent::CloseRequested);
+                                    }))
+                                    .child("✕"),
+                            ),
                     ),
             )
-            // Interactive GPU Canvas Area
+            // Interactive GPU Canvas Area (strictly clipped via `overflow_hidden` + `ContentMask` + Liang-Barsky!)
             .child(
                 div()
                     .id("plot-canvas-container")
                     .flex_1()
                     .w_full()
+                    .min_h(px(0.0))
                     .relative()
                     .overflow_hidden()
                     .bg(bg_color)
@@ -664,82 +810,85 @@ impl Render for PlotView {
                                     bounds
                                 },
                                 move |bounds, _, window, _cx| {
-                                    paint_plot_scene(
-                                        window,
-                                        bounds,
-                                        &viewport_snap,
-                                        &polylines_snap,
-                                        &x_ticks_paint,
-                                        &y_ticks_paint,
-                                        &roots,
-                                        hover_snap,
-                                        grid_color,
-                                        axis_color,
-                                        curve_color,
-                                        root_color,
-                                        crosshair_color,
+                                    // Clip EVERY painted GPU path/quad strictly to the canvas rect!
+                                    window.with_content_mask(
+                                        Some(ContentMask { bounds }),
+                                        |window| {
+                                            paint_plot_scene(
+                                                window,
+                                                bounds,
+                                                &viewport_snap,
+                                                &polylines_snap,
+                                                &x_ticks_paint,
+                                                &y_ticks_paint,
+                                                &roots,
+                                                hover_snap,
+                                                grid_color,
+                                                axis_color,
+                                                curve_color,
+                                                root_color,
+                                                crosshair_color,
+                                                bg_color,
+                                            );
+                                        },
                                     );
                                 },
                             )
                             .size_full(),
                         )
                     })
-                    // Pixel-accurate Cartesian tick labels aligned directly with gridlines!
-                    .when(
-                        has_plot && self.viewport.kind == SceneKind::Curve2D,
-                        |container| {
-                            let mut x_positioned: Vec<(f32, String)> = Vec::new();
-                            let mut last_x_px = f32::NEG_INFINITY;
-                            for &tx in x_ticks.iter() {
-                                let (lx, _) =
-                                    self.viewport.world_to_local(tx, 0.0, canvas_w, canvas_h);
-                                if lx.is_finite()
-                                    && lx >= 26.0
-                                    && lx <= canvas_w - 22.0
-                                    && (lx - last_x_px) >= 34.0
-                                {
-                                    x_positioned.push((lx, format_tick_label(tx)));
-                                    last_x_px = lx;
-                                }
-                            }
-                            let mut y_positioned: Vec<(f32, String)> = Vec::new();
-                            let mut last_y_px = f32::NEG_INFINITY;
-                            for &ty in y_ticks.iter().rev() {
-                                let (_, ly) =
-                                    self.viewport.world_to_local(0.0, ty, canvas_w, canvas_h);
-                                if ly.is_finite()
-                                    && ly >= 10.0
-                                    && ly <= canvas_h - 24.0
-                                    && (ly - last_y_px) >= 18.0
-                                {
-                                    y_positioned.push((ly, format_tick_label(ty)));
-                                    last_y_px = ly;
-                                }
-                            }
-                            container
-                                .children(x_positioned.into_iter().map(|(lx, lbl)| {
-                                    div()
-                                        .absolute()
-                                        .bottom(px(4.0))
-                                        .left(px((lx - 16.0).max(0.0)))
-                                        .w(px(32.0))
-                                        .flex()
-                                        .justify_center()
-                                        .text_size(px(10.0))
-                                        .text_color(to_gpui(c.muted))
-                                        .child(lbl)
-                                }))
-                                .children(y_positioned.into_iter().map(|(ly, lbl)| {
-                                    div()
-                                        .absolute()
-                                        .left(px(4.0))
-                                        .top(px((ly - 7.0).max(0.0)))
-                                        .text_size(px(10.0))
-                                        .text_color(to_gpui(c.muted))
-                                        .child(lbl)
-                                }))
-                        },
-                    )
+                    // Non-overlapping Cartesian tick labels positioned directly at their gridlines
+                    .when(!x_positioned.is_empty() || !y_positioned.is_empty(), |container| {
+                        container
+                            .children(x_positioned.into_iter().map(|(lx, lbl)| {
+                                div()
+                                    .absolute()
+                                    .bottom(px(6.0))
+                                    .left(px((lx - 24.0).clamp(40.0, (canvas_w - 52.0).max(40.0))))
+                                    .w(px(48.0))
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .px(px(4.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(label_bg)
+                                            .text_size(px(10.0))
+                                            .text_color(to_gpui(c.muted))
+                                            .child(lbl),
+                                    )
+                            }))
+                            .children(y_positioned.into_iter().map(|(ly, lbl)| {
+                                div()
+                                    .absolute()
+                                    .left(px(6.0))
+                                    .top(px((ly - 8.0).clamp(6.0, (canvas_h - 32.0).max(6.0))))
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(label_bg)
+                                    .text_size(px(10.0))
+                                    .text_color(to_gpui(c.muted))
+                                    .child(lbl)
+                            }))
+                    })
+                    // Clean Polar2D cardinal spoke & ring labels
+                    .when(!polar_labels.is_empty(), |container| {
+                        container.children(polar_labels.into_iter().map(|(x, y, lbl)| {
+                            div()
+                                .absolute()
+                                .left(px(x.max(4.0)))
+                                .top(px(y.max(4.0)))
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(label_bg)
+                                .text_size(px(10.0))
+                                .text_color(to_gpui(c.muted))
+                                .child(lbl)
+                        }))
+                    })
                     .when(!has_plot, |container| {
                         let msg = self
                             .error_message
@@ -756,21 +905,23 @@ impl Render for PlotView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .p(px(20.0))
+                                .p(px(24.0))
                                 .text_size(px(13.0))
                                 .text_color(fg)
                                 .child(msg),
                         )
                     }),
             )
-            // Optional detected/exact roots badge row
+            // Optional detected/exact roots badge row (clean non-overlapping wrap)
             .when(!root_chips.is_empty(), |col| {
                 col.child(
                     div()
+                        .flex_shrink_0()
                         .px(px(12.0))
-                        .py(px(6.0))
+                        .py(px(8.0))
                         .border_t_1()
                         .border_color(to_gpui(c.border))
+                        .bg(to_gpui(c.sidebar))
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -778,25 +929,32 @@ impl Render for PlotView {
                         .children(root_chips.into_iter().enumerate().map(|(i, rm)| {
                             div()
                                 .id((SharedString::from("plot-root-chip"), i))
-                                .px(px(7.0))
+                                .px(px(8.0))
                                 .py(px(2.0))
                                 .rounded_full()
                                 .bg(to_gpui(c.card))
                                 .border_1()
                                 .border_color(root_color)
                                 .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(to_gpui(c.text))
                                 .child(rm.label)
                         })),
                 )
             })
-            // Footer: Live hover coordinates `(x, y)` or Polar `(r, θ) · (x, y)`
+            // Footer: Single-line clipped live hover coordinates
             .child(
                 div()
+                    .flex_shrink_0()
+                    .h(px(30.0))
                     .px(px(12.0))
-                    .py(px(6.0))
                     .border_t_1()
                     .border_color(to_gpui(c.border))
+                    .bg(to_gpui(c.sidebar))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_size(px(11.0))
                     .text_color(to_gpui(c.muted))
                     .child(hover_text),
@@ -819,13 +977,19 @@ fn paint_plot_scene(
     curve_color: Hsla,
     root_color: Hsla,
     crosshair_color: Hsla,
+    bg_color: Hsla,
 ) {
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
     let w = f32::from(bounds.size.width).max(1.0);
     let h = f32::from(bounds.size.height).max(1.0);
+    let min_x = ox;
+    let min_y = oy;
+    let max_x = ox + w;
+    let max_y = oy + h;
 
-    let to_screen = |wx: f64, wy: f64| -> Option<Point<Pixels>> {
+    // Raw projection to screen coordinates (may be outside bounds; clipped below!).
+    let project_raw = |wx: f64, wy: f64| -> Option<(f32, f32)> {
         if !(wx.is_finite() && wy.is_finite()) {
             return None;
         }
@@ -833,11 +997,25 @@ fn paint_plot_scene(
         let sx = ox + lx;
         let sy = oy + ly;
         if sx.is_finite() && sy.is_finite() && sx.abs() < 1e7 && sy.abs() < 1e7 {
-            Some(point(px(sx), px(sy)))
+            Some((sx, sy))
         } else {
             None
         }
     };
+
+    let paint_clipped_line =
+        |window: &mut Window, p0: (f32, f32), p1: (f32, f32), stroke_w: f32, color: Hsla| {
+            if let Some((cx0, cy0, cx1, cy1)) =
+                clip_segment_rect(p0.0, p0.1, p1.0, p1.1, min_x, min_y, max_x, max_y)
+            {
+                let mut line = PathBuilder::stroke(px(stroke_w));
+                line.move_to(point(px(cx0), px(cy0)));
+                line.line_to(point(px(cx1), px(cy1)));
+                if let Ok(path) = line.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        };
 
     // 1. Background grid (Polar concentric circles + spokes OR Cartesian grid lines).
     if vp.kind == SceneKind::Polar2D {
@@ -851,59 +1029,63 @@ fn paint_plot_scene(
         let spoke_r = (max_r * 1.45).min(MAX_SPAN);
 
         // Concentric radial circles `r = step, 2*step, ...`.
-        for r in polar_radii(max_r, 5) {
+        for r in polar_radii(max_r, 4) {
+            let steps = 96usize;
+            let mut prev_raw: Option<(f32, f32)> = None;
             let mut ring = PathBuilder::stroke(px(1.0));
-            let steps = 72usize;
             let mut started = false;
             for i in 0..=steps {
                 let ang = TAU * (i as f64) / (steps as f64);
-                if let Some(pt) = to_screen(r * ang.cos(), r * ang.sin()) {
-                    if started {
-                        ring.line_to(pt);
-                    } else {
-                        ring.move_to(pt);
-                        started = true;
+                let cur = project_raw(r * ang.cos(), r * ang.sin());
+                if let (Some(p0), Some(p1)) = (prev_raw, cur) {
+                    if let Some((cx0, cy0, cx1, cy1)) =
+                        clip_segment_rect(p0.0, p0.1, p1.0, p1.1, min_x, min_y, max_x, max_y)
+                    {
+                        if !started {
+                            ring.move_to(point(px(cx0), px(cy0)));
+                            started = true;
+                        }
+                        ring.line_to(point(px(cx1), px(cy1)));
+                        if (cx1 - p1.0).abs() > 0.5 || (cy1 - p1.1).abs() > 0.5 {
+                            if let Ok(path) = ring.build() {
+                                window.paint_path(path, grid_color);
+                            }
+                            ring = PathBuilder::stroke(px(1.0));
+                            started = false;
+                        }
+                    } else if started {
+                        if let Ok(path) = ring.build() {
+                            window.paint_path(path, grid_color);
+                        }
+                        ring = PathBuilder::stroke(px(1.0));
+                        started = false;
                     }
                 }
+                prev_raw = cur;
             }
             if started && let Ok(path) = ring.build() {
                 window.paint_path(path, grid_color);
             }
         }
 
-        // Angular spoke rays (0°, 30°, 45°, 60°, ..., 330°).
-        if let Some(center) = to_screen(0.0, 0.0) {
+        // Angular spoke rays (every 30° + 45° diagonals).
+        if let Some(center) = project_raw(0.0, 0.0) {
             for &deg in POLAR_SPOKE_DEGREES {
                 let rad = deg.to_radians();
-                if let Some(tip) = to_screen(spoke_r * rad.cos(), spoke_r * rad.sin()) {
-                    let mut spoke = PathBuilder::stroke(px(1.0));
-                    spoke.move_to(center);
-                    spoke.line_to(tip);
-                    if let Ok(path) = spoke.build() {
-                        window.paint_path(path, grid_color);
-                    }
+                if let Some(tip) = project_raw(spoke_r * rad.cos(), spoke_r * rad.sin()) {
+                    paint_clipped_line(window, center, tip, 1.0, grid_color);
                 }
             }
         }
     } else {
         for &tx in x_ticks {
-            if let (Some(p0), Some(p1)) = (to_screen(tx, vp.y_min), to_screen(tx, vp.y_max)) {
-                let mut line = PathBuilder::stroke(px(1.0));
-                line.move_to(p0);
-                line.line_to(p1);
-                if let Ok(path) = line.build() {
-                    window.paint_path(path, grid_color);
-                }
+            if let (Some(p0), Some(p1)) = (project_raw(tx, vp.y_min), project_raw(tx, vp.y_max)) {
+                paint_clipped_line(window, p0, p1, 1.0, grid_color);
             }
         }
         for &ty in y_ticks {
-            if let (Some(p0), Some(p1)) = (to_screen(vp.x_min, ty), to_screen(vp.x_max, ty)) {
-                let mut line = PathBuilder::stroke(px(1.0));
-                line.move_to(p0);
-                line.line_to(p1);
-                if let Ok(path) = line.build() {
-                    window.paint_path(path, grid_color);
-                }
+            if let (Some(p0), Some(p1)) = (project_raw(vp.x_min, ty), project_raw(vp.x_max, ty)) {
+                paint_clipped_line(window, p0, p1, 1.0, grid_color);
             }
         }
     }
@@ -911,59 +1093,65 @@ fn paint_plot_scene(
     // 2. Principal X and Y axes through the origin (0, 0).
     if vp.y_min <= 0.0
         && vp.y_max >= 0.0
-        && let (Some(p0), Some(p1)) = (to_screen(vp.x_min, 0.0), to_screen(vp.x_max, 0.0))
+        && let (Some(p0), Some(p1)) = (project_raw(vp.x_min, 0.0), project_raw(vp.x_max, 0.0))
     {
-        let mut x_axis = PathBuilder::stroke(px(1.5));
-        x_axis.move_to(p0);
-        x_axis.line_to(p1);
-        if let Ok(path) = x_axis.build() {
-            window.paint_path(path, axis_color);
-        }
+        paint_clipped_line(window, p0, p1, 1.25, axis_color);
     }
     if vp.x_min <= 0.0
         && vp.x_max >= 0.0
-        && let (Some(p0), Some(p1)) = (to_screen(0.0, vp.y_min), to_screen(0.0, vp.y_max))
+        && let (Some(p0), Some(p1)) = (project_raw(0.0, vp.y_min), project_raw(0.0, vp.y_max))
     {
-        let mut y_axis = PathBuilder::stroke(px(1.5));
-        y_axis.move_to(p0);
-        y_axis.line_to(p1);
-        if let Ok(path) = y_axis.build() {
-            window.paint_path(path, axis_color);
-        }
+        paint_clipped_line(window, p0, p1, 1.25, axis_color);
     }
 
-    // 3. Hover crosshair hairlines.
+    // 3. Hover crosshair hairlines (strictly inside canvas).
     if let Some((hx, hy)) = hover_world
-        && let Some(hp) = to_screen(hx, hy)
+        && let Some((sx, sy)) = project_raw(hx, hy)
+        && sx >= min_x
+        && sx <= max_x
+        && sy >= min_y
+        && sy <= max_y
     {
-        let mut v_line = PathBuilder::stroke(px(1.0));
-        v_line.move_to(point(hp.x, px(oy)));
-        v_line.line_to(point(hp.x, px(oy + h)));
-        if let Ok(path) = v_line.build() {
-            window.paint_path(path, crosshair_color);
-        }
-        let mut h_line = PathBuilder::stroke(px(1.0));
-        h_line.move_to(point(px(ox), hp.y));
-        h_line.line_to(point(px(ox + w), hp.y));
-        if let Ok(path) = h_line.build() {
-            window.paint_path(path, crosshair_color);
-        }
+        paint_clipped_line(window, (sx, min_y), (sx, max_y), 1.0, crosshair_color);
+        paint_clipped_line(window, (min_x, sy), (max_x, sy), 1.0, crosshair_color);
     }
 
-    // 4. Asymptote-safe disconnected polylines — split cleanly on any non-finite point!
+    // 4. Asymptote-safe disconnected polylines — Liang-Barsky clipped to [min_x..max_x, min_y..max_y]!
     for seg in &polylines.polylines {
         if seg.len() < 2 {
             continue;
         }
         let mut builder = PathBuilder::stroke(px(2.2));
         let mut started = false;
+        let mut last_pt: Option<(f32, f32)> = None;
+        let mut prev_raw: Option<(f32, f32)> = None;
+
         for &[wx, wy] in seg {
-            if let Some(pt) = to_screen(wx, wy) {
-                if started {
-                    builder.line_to(pt);
-                } else {
-                    builder.move_to(pt);
-                    started = true;
+            let cur = project_raw(wx, wy);
+            if let (Some(p0), Some(p1)) = (prev_raw, cur) {
+                if let Some((cx0, cy0, cx1, cy1)) =
+                    clip_segment_rect(p0.0, p0.1, p1.0, p1.1, min_x, min_y, max_x, max_y)
+                {
+                    let continuous = last_pt.is_some_and(|(lx, ly)| {
+                        (lx - cx0).abs() <= 0.75 && (ly - cy0).abs() <= 0.75
+                    });
+                    if !started || !continuous {
+                        if started && let Ok(path) = builder.build() {
+                            window.paint_path(path, curve_color);
+                        }
+                        builder = PathBuilder::stroke(px(2.2));
+                        builder.move_to(point(px(cx0), px(cy0)));
+                        started = true;
+                    }
+                    builder.line_to(point(px(cx1), px(cy1)));
+                    last_pt = Some((cx1, cy1));
+                } else if started {
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, curve_color);
+                    }
+                    builder = PathBuilder::stroke(px(2.2));
+                    started = false;
+                    last_pt = None;
                 }
             } else if started {
                 if let Ok(path) = builder.build() {
@@ -971,24 +1159,36 @@ fn paint_plot_scene(
                 }
                 builder = PathBuilder::stroke(px(2.2));
                 started = false;
+                last_pt = None;
             }
+            prev_raw = cur;
         }
         if started && let Ok(path) = builder.build() {
             window.paint_path(path, curve_color);
         }
     }
 
-    // 5. Highlighted root markers on the x-axis (for `Curve2D`).
+    // 5. Highlighted root markers on the x-axis with clean halo ring (strictly inside viewport).
     if vp.kind == SceneKind::Curve2D {
         for rm in roots {
             if rm.x >= vp.x_min
                 && rm.x <= vp.x_max
                 && vp.y_min <= 0.0
                 && vp.y_max >= 0.0
-                && let Some(p) = to_screen(rm.x, 0.0)
+                && let Some((sx, sy)) = project_raw(rm.x, 0.0)
+                && sx >= min_x + 4.0
+                && sx <= max_x - 4.0
+                && sy >= min_y + 4.0
+                && sy <= max_y - 4.0
             {
+                let halo = px(6.5);
+                let halo_bounds = Bounds::new(
+                    point(px(sx) - halo, px(sy) - halo),
+                    size(halo * 2.0, halo * 2.0),
+                );
+                window.paint_quad(fill(halo_bounds, bg_color).corner_radii(halo));
                 let r = px(4.5);
-                let dot_bounds = Bounds::new(point(p.x - r, p.y - r), size(r * 2.0, r * 2.0));
+                let dot_bounds = Bounds::new(point(px(sx) - r, px(sy) - r), size(r * 2.0, r * 2.0));
                 window.paint_quad(fill(dot_bounds, root_color).corner_radii(r));
             }
         }

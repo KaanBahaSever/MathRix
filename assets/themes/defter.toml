@@ -1,11 +1,11 @@
 # MathRix Theme: Defter (Default signature theme)
-# Warm ivory paper, fountain-pen ink, and coral accent.
-# Includes a 24px dot grid on the worksheet canvas.
-# All text/surface pairs are WCAG AA verified (>= 4.73:1 contrast).
+# Luminous crisp studio white, slate hairlines, vivid cobalt ink, and warm coral accent.
+# Includes a subtle 24px dot grid on the worksheet canvas.
+# All text/surface pairs are WCAG AA verified (>= 4.5:1 contrast).
 #
 # Secondary rule (Light mode):
 #   `secondary` (#E5553A) is reserved for graphics, icons, root dots, and accent bars.
-#   Always use `secondary_text` (#B53A22, >= 5.4:1 on white) for text or badges.
+#   Always use `secondary_text` (#B91C1C, >= 5.4:1 on white) for text or badges.
 # Integral area fills use the corresponding plot series color at 18% opacity (Light)
 # or 28% opacity (Dark).
 
@@ -27,41 +27,41 @@ panel = 20
 name_en = "Notebook"
 name_tr = "Defter"
 appearance = "light"
-bg = "#EFEBE3"
-sidebar = "#F6F3EC"
-canvas = "#FBF9F4"
-canvas_grid = "#E6E0D3"
+bg = "#F5F7FA"
+sidebar = "#F8FAFC"
+canvas = "#FFFFFF"
+canvas_grid = "#E2E8F0"
 card = "#FFFFFF"
 input_well = "#FFFFFF"
-step_bg = "#F5F2EA"
-border = "#E2DCCF"
-text = "#1D1B17"
-muted = "#6B655A"
-primary = "#2B4ACB"
+step_bg = "#F4F6FA"
+border = "#E2E8F0"
+text = "#0F172A"
+muted = "#475569"
+primary = "#2563EB"
 secondary = "#E5553A"
-secondary_text = "#B53A22"
-exact = "#2340B8"
-exact_badge = "#E9EDFF"
-approx = "#3E7C76"
-chip_primary_bg = "#2B4ACB"
+secondary_text = "#B91C1C"
+exact = "#1D4ED8"
+exact_badge = "#EFF6FF"
+approx = "#0F766E"
+chip_primary_bg = "#2563EB"
 chip_primary_text = "#FFFFFF"
 chip_bg = "#FFFFFF"
-chip_border = "#D9D2C3"
-chip_text = "#2A2722"
-chip_done_bg = "#E6F2EE"
-chip_done_text = "#1F6B5C"
-slot = "#EEF1FF"
-slot_active = "#2B4ACB"
-math_var = "#1D1B17"
-math_const = "#2340B8"
-math_unit = "#3E7C76"
-placeholder = "#6B655A"
-error = "#B53A22"
-verdict_proven = "#1F6B5C"
-verdict_refuted = "#B53A22"
-verdict_unknown = "#6B655A"
+chip_border = "#CBD5E1"
+chip_text = "#1E293B"
+chip_done_bg = "#ECFDF5"
+chip_done_text = "#047857"
+slot = "#EFF6FF"
+slot_active = "#2563EB"
+math_var = "#0F172A"
+math_const = "#1D4ED8"
+math_unit = "#0F766E"
+placeholder = "#64748B"
+error = "#B91C1C"
+verdict_proven = "#047857"
+verdict_refuted = "#B91C1C"
+verdict_unknown = "#475569"
 integral_fill_opacity = 0.18
-plot = ["#2B4ACB", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9"]
+plot = ["#2563EB", "#EA580C", "#059669", "#C026D3", "#D97706", "#0284C7"]
 
 [dark]
 name_en = "Night Notebook"

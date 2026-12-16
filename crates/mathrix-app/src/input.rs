@@ -156,6 +156,33 @@ impl ExprInput {
         self.set_text(String::new(), window, cx);
     }
 
+    /// Inserts `snippet` at the current selection/caret, stepping the caret back by
+    /// `caret_back_bytes` so cursor lands cleanly inside template parentheses (e.g. `sqrt(|)`).
+    pub(crate) fn insert_snippet(
+        &mut self,
+        snippet: &str,
+        caret_back_bytes: usize,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let start = clamp_char_boundary(&self.content, self.selected_range.start);
+        let end = clamp_char_boundary(&self.content, self.selected_range.end).max(start);
+        let mut next = String::with_capacity(self.content.len() + snippet.len());
+        next.push_str(&self.content[0..start]);
+        next.push_str(snippet);
+        next.push_str(&self.content[end..]);
+
+        let raw_caret = (start + snippet.len()).saturating_sub(caret_back_bytes);
+        let caret = clamp_char_boundary(&next, raw_caret);
+        self.content = next.into();
+        self.selected_range = caret..caret;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputEvent::Changed(self.content.to_string()));
+        cx.notify();
+    }
+
     fn cursor_offset(&self) -> usize {
         if self.selection_reversed {
             self.selected_range.start
@@ -784,11 +811,12 @@ impl Render for ExprInput {
             .bg(self.palette.bg)
             .border_1()
             .border_color(border)
-            .rounded(px(12.0))
+            .rounded(px(10.0))
             .px(px(14.0))
-            .py(px(10.0))
-            .text_size(px(16.0))
-            .line_height(px(24.0))
+            .py(px(9.0))
+            .font_family(crate::theme_adapter::CODE_FONT_FAMILY)
+            .text_size(px(15.0))
+            .line_height(px(22.0))
             .text_color(self.palette.text)
             .child(InputTextElement { input: cx.entity() })
     }

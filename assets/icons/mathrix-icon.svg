@@ -1,28 +1,54 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="MathRix Porcelain M-Saddle icon">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="mx-tile" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#FBF9F4"/>
-      <stop offset="100%" stop-color="#ECE6DA"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F7F8FC"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
     </linearGradient>
-    <linearGradient id="mx-saddle" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#2B4ACB"/>
-      <stop offset="55%" stop-color="#3C5FE0"/>
-      <stop offset="100%" stop-color="#1E3699"/>
+    <linearGradient id="saddleGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6D4AFF"/>
+      <stop offset="24%" stop-color="#2792D6"/>
+      <stop offset="52%" stop-color="#19B58C"/>
+      <stop offset="76%" stop-color="#EBA314"/>
+      <stop offset="100%" stop-color="#E85A1B"/>
     </linearGradient>
-    <radialGradient id="mx-coral" cx="35%" cy="30%" r="70%">
-      <stop offset="0%" stop-color="#FF8A6B"/>
-      <stop offset="50%" stop-color="#E5553A"/>
-      <stop offset="100%" stop-color="#B53A22"/>
+    <radialGradient id="coralDot" cx="38%" cy="32%" r="65%">
+      <stop offset="0%" stop-color="#FF9776"/>
+      <stop offset="45%" stop-color="#E65235"/>
+      <stop offset="100%" stop-color="#A62A16"/>
     </radialGradient>
+    <clipPath id="saddleClip">
+      <path d="M98 344 C118 228 134 150 162 150 C190 150 212 246 256 246 C300 246 322 150 350 150 C378 150 394 228 414 344 C382 308 352 292 332 324 C306 364 282 396 256 396 C230 396 206 364 180 324 C160 292 130 308 98 344 Z"/>
+    </clipPath>
   </defs>
-  <!-- Rounded Porcelain Tile -->
-  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#mx-tile)" stroke="#D9D2C3" stroke-width="1.5"/>
-  <!-- Hyperbolic Paraboloid M-Saddle Ribbon (z = x^2 - y^2) -->
-  <path d="M13 48 C14 30, 18 19, 23 19 C27.5 19, 29.5 31, 32 31 C34.5 31, 36.5 19, 41 19 C46 19, 50 30, 51 48 L44 48 C43.2 35.5, 41.2 27.5, 39.2 27.5 C37 27.5, 35.2 37.5, 32 37.5 C28.8 37.5, 27 27.5, 24.8 27.5 C22.8 27.5, 20.8 35.5, 20 48 Z" fill="url(#mx-saddle)"/>
-  <!-- Two Crisp Elevation Contour Bands -->
-  <path d="M16.8 42 C18.2 31, 20.6 23.2, 23.6 23.2 C26.6 23.2, 28.8 33.6, 32 33.6 C35.2 33.6, 37.4 23.2, 40.4 23.2 C43.4 23.2, 45.8 31, 47.2 42" fill="none" stroke="#AFC0FF" stroke-width="1.4" stroke-linecap="round" opacity="0.85"/>
-  <path d="M18.6 46.5 C19.8 36.5, 21.8 29.5, 24.4 29.5 C27 29.5, 29 36.2, 32 36.2 C35 36.2, 37 29.5, 39.6 29.5 C42.2 29.5, 44.2 36.5, 45.4 46.5" fill="none" stroke="#DCE4FF" stroke-width="1.1" stroke-linecap="round" opacity="0.65"/>
-  <!-- Coral Solution Sphere at Saddle Point -->
-  <circle cx="32" cy="24.5" r="5.5" fill="url(#mx-coral)" stroke="#FBF9F4" stroke-width="1.2"/>
-  <circle cx="30.2" cy="22.8" r="1.4" fill="#FFF7F4" opacity="0.85"/>
+
+  <!-- Luminous Porcelain Squircle Tile -->
+  <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#bg)" stroke="#E2E8F0" stroke-width="6"/>
+
+  <!-- Soft contact shadow -->
+  <ellipse cx="256" cy="404" rx="164" ry="22" fill="#0F172A" opacity="0.08"/>
+
+  <!-- 5-band Prism Saddle Surface -->
+  <g clip-path="url(#saddleClip)">
+    <rect x="88" y="140" width="336" height="266" fill="url(#saddleGrad)"/>
+    <!-- Crisp contour bands -->
+    <path d="M88 198 Q256 232 424 198" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="3"/>
+    <path d="M88 244 Q256 276 424 244" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="3"/>
+    <path d="M88 294 Q256 326 424 294" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="3"/>
+    <path d="M88 344 Q256 374 424 344" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="3"/>
+  </g>
+
+  <!-- Glossy Porcelain White M-Saddle Rim -->
+  <path d="M98 344 C118 228 134 150 162 150 C190 150 212 246 256 246 C300 246 322 150 350 150 C378 150 394 228 414 344"
+        fill="none" stroke="#F1F3F5" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M98 344 C118 228 134 150 162 150 C190 150 212 246 256 246 C300 246 322 150 350 150 C378 150 394 228 414 344"
+        fill="none" stroke="#FFFFFF" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M98 344 C132 284 166 296 196 346 C220 384 238 396 256 396 C274 396 292 384 316 346 C346 296 380 284 414 344"
+        fill="none" stroke="#E8ECEF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M98 344 C132 284 166 296 196 346 C220 384 238 396 256 396 C274 396 292 384 316 346 C346 296 380 284 414 344"
+        fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Coral Saddle-Point Sphere -->
+  <ellipse cx="256" cy="256" rx="20" ry="6" fill="#0F172A" opacity="0.22"/>
+  <circle cx="256" cy="236" r="24" fill="url(#coralDot)"/>
+  <ellipse cx="249" cy="227" rx="7" ry="4.5" transform="rotate(-28 249 227)" fill="#FFFFFF" opacity="0.55"/>
 </svg>

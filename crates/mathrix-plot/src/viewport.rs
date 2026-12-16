@@ -437,24 +437,99 @@ pub const POLAR_SPOKE_DEGREES: &[f64] = &[
     315.0, 330.0,
 ];
 
-/// Formats a compact numeric tick label (`-2`, `0.5`, `1.2e4`).
+/// Formats a compact numeric tick label (`−2`, `0`, `0.5`, `1.2e4`) using the typographic
+/// minus sign `−` (`U+2212`) for clean mathematical readability.
 pub fn format_tick_label(v: f64) -> String {
-    if !v.is_finite() {
+    if !v.is_finite() || v.abs() < 1e-12 {
         return "0".to_owned();
     }
-    if v.abs() < 1e-12 {
-        return "0".to_owned();
+    let sign = if v < 0.0 { "−" } else { "" };
+    let mag = v.abs();
+    if !(1e-3..1e5).contains(&mag) {
+        return format!("{sign}{mag:.1e}");
     }
-    if v.abs() >= 1e5 || v.abs() < 1e-3 {
-        return format!("{v:.1e}");
-    }
-    let rounded = (v * 1e6).round() / 1e6;
+    let rounded = (mag * 1e6).round() / 1e6;
     if (rounded - rounded.round()).abs() < 1e-9 {
-        format!("{}", rounded.round() as i64)
+        format!("{sign}{}", rounded.round() as i64)
     } else {
-        let s = format!("{rounded:.4}");
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        let s = format!("{rounded:.3}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        format!("{sign}{trimmed}")
     }
+}
+
+/// Liang-Barsky parametric segment clipping against an axis-aligned rectangle
+/// `[min_x, max_x] × [min_y, max_y]`.
+///
+/// Prevents steep curves or vertical asymptotes (`1/(x-1)`, `tan(x)`) from projecting to huge
+/// off-screen coordinates and painting outside the plot canvas over adjacent UI chrome.
+#[allow(clippy::too_many_arguments)]
+pub fn clip_segment_rect(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return None;
+    }
+    let (x0, y0, x1, y1) = (f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
+    let (min_x, min_y, max_x, max_y) = (
+        f64::from(min_x),
+        f64::from(min_y),
+        f64::from(max_x),
+        f64::from(max_y),
+    );
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+
+    let checks = [
+        (-dx, x0 - min_x),
+        (dx, max_x - x0),
+        (-dy, y0 - min_y),
+        (dy, max_y - y0),
+    ];
+
+    for (p, q) in checks {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+
+    if t0 > t1 {
+        return None;
+    }
+    Some((
+        (x0 + t0 * dx) as f32,
+        (y0 + t0 * dy) as f32,
+        (x0 + t1 * dx) as f32,
+        (y0 + t1 * dy) as f32,
+    ))
 }
 
 fn nice_step(raw: f64) -> f64 {
@@ -568,5 +643,22 @@ mod tests {
         assert!(s_rad.contains("rad (90.0°)"));
         let s_deg = vp.format_hover_with_angle(0.0, 2.0, AngleMode::Degree);
         assert!(s_deg.contains("θ = 90.0°"));
+    }
+
+    #[test]
+    fn liang_barsky_clips_steep_asymptote_segments_to_canvas_rect() {
+        // Segment shooting far outside [0, 400] x [0, 300] clips cleanly to borders.
+        let (x0, y0, x1, y1) =
+            clip_segment_rect(200.0, -5000.0, 200.0, 5000.0, 0.0, 0.0, 400.0, 300.0)
+                .expect("vertical line through center must intersect");
+        assert!((x0 - 200.0).abs() < 1e-4);
+        assert!((y0 - 0.0).abs() < 1e-4);
+        assert!((x1 - 200.0).abs() < 1e-4);
+        assert!((y1 - 300.0).abs() < 1e-4);
+
+        // Completely outside segment is rejected.
+        assert!(clip_segment_rect(-100.0, -50.0, -10.0, 400.0, 0.0, 0.0, 400.0, 300.0).is_none());
+        // Non-finite coordinates are rejected safely.
+        assert!(clip_segment_rect(f32::NAN, 0.0, 10.0, 10.0, 0.0, 0.0, 400.0, 300.0).is_none());
     }
 }

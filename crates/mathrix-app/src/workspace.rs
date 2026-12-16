@@ -21,15 +21,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, SharedString,
-    Subscription, Window, actions, div, prelude::*, px,
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding,
+    ScrollHandle, SharedString, Subscription, Window, actions, div, img, prelude::*, px,
 };
 use mathrix_classify::{
     ChipAction, ChipSpec, Classification, InputKind, classify, detect_polar_curve,
 };
 use mathrix_ir::{AngleMode, DomainMode};
 use mathrix_mcp::{LiveGateConfig, LiveServer, default_live_endpoint, generate_session_token};
-use mathrix_plot::{PlotLabels, PlotView, RootMarker};
+use mathrix_plot::{PlotLabels, PlotView, PlotViewEvent, RootMarker};
 use mathrix_proto::{
     AngleDto, CellCacheDto, CellKindDto, DecimalDisplayDto, DomainDto, ErrorDto, ErrorKind,
     EvalOpts, GoalDto, LIVE_PROTOCOL_VERSION, LangDto, LiveAction, LiveCellSummary, LiveResponse,
@@ -42,7 +42,9 @@ use mathrix_theme::{Theme, ThemeId, ThemeMode, ThemeSpec};
 use crate::i18n::{UiLocale, fold_turkish_search};
 use crate::input::{ExprInput, InputEvent, InputPalette};
 use crate::persistence::{default_worksheet_path, load_worksheet, save_worksheet_atomic};
-use crate::theme_adapter::{AppTheme, to_gpui};
+use crate::theme_adapter::{
+    AppTheme, CODE_FONT_FAMILY, MATH_FONT_FAMILY, UI_FONT_FAMILY, card_shadow, to_gpui,
+};
 use crate::worker_bridge::WorkerBridge;
 
 actions!(
@@ -136,12 +138,17 @@ impl DecimalSetting {
 /// Hard cap on queued incoming Live AI IPC actions between 50 ms UI drain ticks.
 const MAX_LIVE_QUEUE: usize = 64;
 
+/// Embedded 128×128 Porcelain Prism M-Saddle + Coral Dot app icon (`assets/icons/mathrix-icon-128.png`).
+const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/mathrix-icon-128.png");
+
 #[derive(Clone, Debug)]
 struct SolutionEntry {
     action_label: String,
     result: Result<ResultDto, ErrorDto>,
     steps_expanded: bool,
     from_cache: bool,
+    domain: DomainDto,
+    angle: AngleDto,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +196,8 @@ struct WorksheetCell {
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct MathrixWorkspace {
     focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    brand_icon: Arc<Image>,
     input: Entity<ExprInput>,
     palette_input: Entity<ExprInput>,
     plot_view: Entity<PlotView>,
@@ -272,15 +281,20 @@ impl MathrixWorkspace {
 
         let sub_input = cx.subscribe_in(&input, window, Self::on_input_event);
         let sub_palette = cx.subscribe_in(&palette_input, window, Self::on_palette_input_event);
+        let sub_plot = cx.subscribe(&plot_view, Self::on_plot_view_event);
+
+        let brand_icon = Arc::new(Image::from_bytes(ImageFormat::Png, BRAND_ICON_PNG.to_vec()));
 
         Self {
             focus_handle: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
+            brand_icon,
             input,
             palette_input,
             plot_view,
             plot_drawer_open: false,
             active_plot_cell_id: None,
-            _subscriptions: vec![sub_input, sub_palette],
+            _subscriptions: vec![sub_input, sub_palette, sub_plot],
             bridge: WorkerBridge::new(),
             cells: Vec::new(),
             next_cell_id: 1,
@@ -318,6 +332,38 @@ impl MathrixWorkspace {
     /// Returns the bottom expression input entity so window startup can focus it immediately.
     pub(crate) fn input_entity(&self) -> Entity<ExprInput> {
         self.input.clone()
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn on_plot_view_event(
+        &mut self,
+        _: Entity<PlotView>,
+        event: &PlotViewEvent,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match event {
+            PlotViewEvent::CloseRequested => {
+                self.plot_drawer_open = false;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Scrolls the worksheet smoothly to the bottom (immediately and once after layout settles)
+    /// whenever a new cell, result, or expanded step drawer is added.
+    fn scroll_to_bottom(&self, cx: &mut Context<'_, Self>) {
+        self.scroll_handle.scroll_to_bottom();
+        let handle = self.scroll_handle.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(24))
+                .await;
+            let _ = this.update(cx, |_, cx| {
+                handle.scroll_to_bottom();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn on_input_event(
@@ -597,6 +643,8 @@ impl MathrixWorkspace {
                                     }),
                                     steps_expanded: false,
                                     from_cache: true,
+                                    domain: ws.domain,
+                                    angle: ws.angle,
                                 });
                             }
                             let stable_id = if cell_dto.id.is_empty() {
@@ -615,7 +663,7 @@ impl MathrixWorkspace {
                                 classification,
                                 solutions,
                                 status: CellStatus::Idle,
-                                stale: is_math,
+                                stale: false,
                                 overflow_open: false,
                                 last_action: is_math.then_some(default_action),
                                 ai_authored: cell_dto.ai_authored,
@@ -919,6 +967,7 @@ impl MathrixWorkspace {
             extra: BTreeMap::new(),
         });
         self.dispatch_cell_action(cell_id, &default_action, cx);
+        self.scroll_to_bottom(cx);
     }
 
     fn refresh_live_snapshot(&self) {
@@ -1032,16 +1081,6 @@ impl MathrixWorkspace {
         });
     }
 
-    fn mark_cells_stale(&mut self) {
-        for cell in &mut self.cells {
-            if cell.kind == CellKindDto::Math
-                && (!cell.solutions.is_empty() || cell.plot_config.is_some())
-            {
-                cell.stale = true;
-            }
-        }
-    }
-
     fn has_stale_cells(&self) -> bool {
         self.cells.iter().any(|c| c.stale)
     }
@@ -1051,7 +1090,6 @@ impl MathrixWorkspace {
             DomainDto::Real => DomainDto::Complex,
             DomainDto::Complex => DomainDto::Real,
         };
-        self.mark_cells_stale();
         cx.notify();
     }
 
@@ -1061,14 +1099,12 @@ impl MathrixWorkspace {
             AngleDto::Rad => AngleDto::Deg,
         };
         self.sync_plot_angle(cx);
-        self.mark_cells_stale();
         cx.notify();
     }
 
     fn switch_to_radians_and_rerun(&mut self, cell_id: u64, cx: &mut Context<'_, Self>) {
         self.angle = AngleDto::Rad;
         self.sync_plot_angle(cx);
-        self.mark_cells_stale();
         let action = self
             .cells
             .iter()
@@ -1153,6 +1189,7 @@ impl MathrixWorkspace {
 
         self.refresh_live_snapshot();
         self.dispatch_cell_action(cell_id, &default_action, cx);
+        self.scroll_to_bottom(cx);
         cx.notify();
     }
 
@@ -1168,7 +1205,6 @@ impl MathrixWorkspace {
         }
         if matches!(action, ChipAction::ComputeInComplex) {
             self.domain = DomainDto::Complex;
-            self.mark_cells_stale();
             let rerun_action = self
                 .cells
                 .iter()
@@ -1269,6 +1305,8 @@ impl MathrixWorkspace {
             },
         };
 
+        let job_domain = self.domain;
+        let job_angle = self.angle;
         let body = match build_request_body(&canonical, action, opts, &stub_msg) {
             Ok(b) => b,
             Err(note) => {
@@ -1281,6 +1319,8 @@ impl MathrixWorkspace {
                     }),
                     steps_expanded: false,
                     from_cache: false,
+                    domain: job_domain,
+                    angle: job_angle,
                 });
                 cell.status = CellStatus::Done;
                 cell.stale = false;
@@ -1354,6 +1394,8 @@ impl MathrixWorkspace {
                             result: resp.result,
                             steps_expanded: false,
                             from_cache: false,
+                            domain: job_domain,
+                            angle: job_angle,
                         });
                         cell.status = CellStatus::Done;
                         let roots = extract_solver_root_markers(cell);
@@ -1369,6 +1411,10 @@ impl MathrixWorkspace {
                             ws.active_plot_cell_id = Some(cell_id);
                             ws.open_plot_config(&cfg, roots, cx);
                         }
+                    }
+                    let is_last = ws.cells.last().is_some_and(|c| c.id == cell_id);
+                    if is_last {
+                        ws.scroll_to_bottom(cx);
                     }
                     ws.refresh_live_snapshot();
                     cx.notify();
@@ -1673,14 +1719,6 @@ impl MathrixWorkspace {
         let is_tr = self.lang == LangDto::Tr;
         let c = theme.colors;
         let palette_label = self.locale.get("topbar.command_palette", "Command Palette");
-        let domain_label = match self.domain {
-            DomainDto::Real => self.locale.get("topbar.domain_real", "ℝ Real"),
-            DomainDto::Complex => self.locale.get("topbar.domain_complex", "ℂ Complex"),
-        };
-        let angle_label = match self.angle {
-            AngleDto::Deg => self.locale.get("topbar.angle_deg", "Deg (°)"),
-            AngleDto::Rad => self.locale.get("topbar.angle_rad", "Rad"),
-        };
         let fmt_label = match self.output_format {
             OutputFormat::Dual => self.locale.get("topbar.format_dual", "Exact + Decimal"),
             OutputFormat::ExactOnly => self.locale.get("topbar.format_exact", "Exact Only"),
@@ -1711,81 +1749,50 @@ impl MathrixWorkspace {
         } else {
             self.locale.get("topbar.view_plot", "Plot").to_owned()
         };
+        let is_real = self.domain == DomainDto::Real;
+        let is_deg = self.angle == AngleDto::Deg;
 
         div()
-            .h(px(42.0))
+            .h(px(48.0))
             .w_full()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
-            .px(px(14.0))
-            .bg(to_gpui(c.sidebar))
+            .gap(px(12.0))
+            .px(px(16.0))
+            .bg(to_gpui(c.card))
             .border_b_1()
             .border_color(to_gpui(c.border))
-            // Left: Porcelain M-Saddle brand badge + MathRix title
+            // Left: Brand icon + MathRix wordmark
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(9.0))
+                    .child(self.render_brand_icon(28.0, false, theme))
                     .child(
                         div()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded(px(6.0))
-                            .bg(to_gpui(c.primary))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .relative()
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(to_gpui(c.chip_primary_text))
-                                    .child("M"),
-                            )
-                            .child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(to_gpui(c.secondary))
-                                    .absolute()
-                                    .top(px(2.0))
-                                    .right(px(2.0)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(14.0))
+                            .text_size(px(15.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(to_gpui(c.text))
                             .child("MathRix"),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(6.0))
-                            .bg(to_gpui(c.bg))
-                            .text_size(px(11.0))
-                            .text_color(to_gpui(c.muted))
-                            .child(self.locale.get("topbar.view_worksheet", "Worksheet").to_owned()),
                     ),
             )
-            // Center: Calm Ctrl+K Command Palette trigger
+            // Center: Sleek Ctrl+K Command Palette trigger
             .child(
                 div()
                     .id("topbar-cmd-palette")
                     .cursor_pointer()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .px(px(12.0))
-                    .py(px(4.0))
-                    .rounded(px(8.0))
-                    .bg(to_gpui(c.card))
+                    .gap(px(10.0))
+                    .px(px(14.0))
+                    .py(px(5.0))
+                    .rounded_full()
+                    .bg(to_gpui(c.bg))
                     .border_1()
                     .border_color(to_gpui(c.border))
                     .text_size(px(12.0))
@@ -1794,21 +1801,26 @@ impl MathrixWorkspace {
                     .child(palette_label.to_owned())
                     .child(
                         div()
-                            .px(px(5.0))
+                            .px(px(6.0))
                             .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(to_gpui(c.bg))
+                            .rounded(px(5.0))
+                            .bg(to_gpui(c.card))
+                            .border_1()
+                            .border_color(to_gpui(c.border))
                             .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(to_gpui(c.muted))
                             .child("Ctrl+K"),
                     ),
             )
-            // Right: Mode toggles (Update all, ℝ/ℂ, Deg/Rad, Exact+Dec, EN/TR, Theme)
+            // Right: Clean segmented mode controls (ℝ|ℂ, Deg|Rad, Plot, Format, EN/TR, Theme)
             .child(
                 div()
+                    .flex_shrink_0()
+                    .min_w(px(0.0))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .when(live_active, |row| {
                         let scope_read = self.live_scope_read;
                         let scope_append = self.live_scope_append;
@@ -1827,6 +1839,8 @@ impl MathrixWorkspace {
                                 .py(px(3.0))
                                 .rounded_full()
                                 .bg(to_gpui(theme.math.exact_badge))
+                                .border_1()
+                                .border_color(to_gpui(c.primary.with_alpha(0.25)))
                                 .child(
                                     div()
                                         .text_size(px(11.0))
@@ -1935,19 +1949,13 @@ impl MathrixWorkspace {
                                 ),
                         )
                     })
-                    .child(top_pill("btn-plot-drawer", plot_toggle_label, &c).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.plot_drawer_open = !this.plot_drawer_open;
-                            cx.notify();
-                        }),
-                    ))
                     .when(show_update_all, |row| {
                         row.child(
                             div()
                                 .id("btn-update-all")
                                 .cursor_pointer()
                                 .px(px(10.0))
-                                .py(px(4.0))
+                                .py(px(5.0))
                                 .rounded(px(8.0))
                                 .bg(to_gpui(c.chip_primary_bg))
                                 .text_size(px(12.0))
@@ -1957,12 +1965,72 @@ impl MathrixWorkspace {
                                 .child(update_all_label),
                         )
                     })
-                    .child(top_pill("btn-domain", domain_label.to_owned(), &c).on_click(
-                        cx.listener(|this, _, _, cx| this.toggle_domain(cx)),
-                    ))
-                    .child(top_pill("btn-angle", angle_label.to_owned(), &c).on_click(
-                        cx.listener(|this, _, _, cx| this.toggle_angle(cx)),
-                    ))
+                    // Segmented Domain Control: ℝ | ℂ
+                    .child(
+                        div()
+                            .id("btn-domain")
+                            .cursor_pointer()
+                            .p(px(2.0))
+                            .rounded(px(9.0))
+                            .bg(to_gpui(c.bg))
+                            .border_1()
+                            .border_color(to_gpui(c.border))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_domain(cx)))
+                            .child(segment_item("ℝ", is_real, &c))
+                            .child(segment_item("ℂ", !is_real, &c)),
+                    )
+                    // Segmented Angle Control: Deg | Rad
+                    .child(
+                        div()
+                            .id("btn-angle")
+                            .cursor_pointer()
+                            .p(px(2.0))
+                            .rounded(px(9.0))
+                            .bg(to_gpui(c.bg))
+                            .border_1()
+                            .border_color(to_gpui(c.border))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_angle(cx)))
+                            .child(segment_item("Deg", is_deg, &c))
+                            .child(segment_item("Rad", !is_deg, &c)),
+                    )
+                    // Plot Drawer Toggle Pill
+                    .child(
+                        div()
+                            .id("btn-plot-drawer")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(to_gpui(if self.plot_drawer_open {
+                                theme.math.exact_badge
+                            } else {
+                                c.bg
+                            }))
+                            .border_1()
+                            .border_color(to_gpui(if self.plot_drawer_open {
+                                c.primary.with_alpha(0.35)
+                            } else {
+                                c.border
+                            }))
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(to_gpui(if self.plot_drawer_open {
+                                theme.math.exact
+                            } else {
+                                c.text
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.plot_drawer_open = !this.plot_drawer_open;
+                                cx.notify();
+                            }))
+                            .child(plot_toggle_label),
+                    )
                     .child(top_pill("btn-format", fmt_label.to_owned(), &c).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.output_format = this.output_format.next();
@@ -1976,6 +2044,34 @@ impl MathrixWorkspace {
                         cx.listener(|this, _, _, cx| this.cycle_theme(cx)),
                     )),
             )
+    }
+
+    fn render_brand_icon(&self, size_px: f32, elevated: bool, theme: &Theme) -> gpui::Div {
+        let icon = img(Arc::clone(&self.brand_icon))
+            .w(px(size_px))
+            .h(px(size_px));
+        if elevated {
+            div()
+                .flex_shrink_0()
+                .w(px(size_px))
+                .h(px(size_px))
+                .rounded(px((size_px * 0.24).round()))
+                .shadow(card_shadow(theme))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon)
+        } else {
+            div()
+                .flex_shrink_0()
+                .w(px(size_px))
+                .h(px(size_px))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon)
+        }
     }
 
     fn render_welcome(&self, theme: &Theme, cx: &mut Context<'_, Self>) -> gpui::Div {
@@ -2038,16 +2134,19 @@ impl MathrixWorkspace {
         };
 
         div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .w_full()
-            .py(px(48.0))
+            .py(px(40.0))
             .px(px(24.0))
             .gap(px(12.0))
+            .child(self.render_brand_icon(68.0, true, theme))
             .child(
                 div()
+                    .mt(px(6.0))
                     .text_size(px(26.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(to_gpui(c.text))
@@ -2055,7 +2154,7 @@ impl MathrixWorkspace {
             )
             .child(
                 div()
-                    .max_w(px(580.0))
+                    .max_w(px(560.0))
                     .text_size(px(14.0))
                     .text_color(to_gpui(c.muted))
                     .child(subtitle),
@@ -2067,6 +2166,7 @@ impl MathrixWorkspace {
                     .max_w(px(740.0))
                     .flex()
                     .flex_wrap()
+                    .justify_center()
                     .gap(px(12.0))
                     .children(
                         starters
@@ -2078,14 +2178,15 @@ impl MathrixWorkspace {
                                     .id(("starter-card", idx))
                                     .cursor_pointer()
                                     .w(px(356.0))
-                                    .p(px(16.0))
+                                    .p(px(18.0))
                                     .rounded(px(theme.radii.card))
                                     .bg(to_gpui(c.card))
                                     .border_1()
                                     .border_color(to_gpui(c.border))
+                                    .shadow(card_shadow(theme))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(6.0))
+                                    .gap(px(8.0))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.submit_expression(&expr_owned, window, cx);
                                     }))
@@ -2094,8 +2195,10 @@ impl MathrixWorkspace {
                                             .flex()
                                             .items_center()
                                             .justify_between()
+                                            .gap(px(8.0))
                                             .child(
                                                 div()
+                                                    .font_family(CODE_FONT_FAMILY)
                                                     .text_size(px(15.0))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(to_gpui(theme.math.exact))
@@ -2108,6 +2211,7 @@ impl MathrixWorkspace {
                                                     .rounded_full()
                                                     .bg(to_gpui(theme.math.exact_badge))
                                                     .text_size(px(11.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(to_gpui(theme.math.exact))
                                                     .child(tag),
                                             ),
@@ -2205,8 +2309,10 @@ impl MathrixWorkspace {
                 .unwrap_or_else(|| cell.input_raw.clone());
             return div()
                 .w_full()
-                .max_w(px(820.0))
-                .p(px(14.0))
+                .max_w(px(760.0))
+                .flex_shrink_0()
+                .px(px(20.0))
+                .py(px(14.0))
                 .rounded(px(theme.radii.card))
                 .bg(to_gpui(c.step_bg))
                 .border_1()
@@ -2216,6 +2322,9 @@ impl MathrixWorkspace {
                 .child(note_text);
         }
 
+        let is_tr = self.lang == LangDto::Tr;
+        let kind_label = input_kind_label(cell.classification.kind, is_tr);
+        let is_last_cell = self.cells.last().is_some_and(|last| last.id == cell_id);
         let computing_worker_label = self
             .locale
             .get("cell.computing_worker", "Computing in isolated worker…")
@@ -2232,22 +2341,28 @@ impl MathrixWorkspace {
             .locale
             .get("solve.no_real_solution", "No real solution")
             .to_owned();
+        let assuming_prefix = if is_tr { "varsayım: " } else { "assuming: " };
+        let has_lower_section = is_running_progress || is_cancelled || !cell.solutions.is_empty();
 
+        // ONE unified, modern elevated card per calculation (zero colliding borders, strict flex_shrink_0)
         div()
             .w_full()
-            .max_w(px(820.0))
+            .max_w(px(760.0))
+            .flex_shrink_0()
+            .rounded(px(theme.radii.card))
+            .bg(to_gpui(c.card))
+            .border_1()
+            .border_color(to_gpui(c.border))
+            .shadow(card_shadow(theme))
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            // Preserved immutable input card + K10 smart chips
+            // Top section: quiet metadata + prominent code expression + contextual smart chips
             .child(
                 div()
                     .w_full()
-                    .p(px(16.0))
-                    .rounded(px(theme.radii.card))
-                    .bg(to_gpui(c.card))
-                    .border_1()
-                    .border_color(to_gpui(c.border))
+                    .px(px(20.0))
+                    .py(px(16.0))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
@@ -2256,22 +2371,23 @@ impl MathrixWorkspace {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
+                                    .gap(px(8.0))
                                     .child(
                                         div()
                                             .text_size(px(11.0))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(to_gpui(c.muted))
-                                            .child(format!("#{cell_id}")),
+                                            .child(format!("#{cell_id} · {kind_label}")),
                                     )
                                     .when(cell.ai_authored, |row| {
                                         row.child(
                                             div()
-                                                .px(px(6.0))
+                                                .px(px(7.0))
                                                 .py(px(1.0))
                                                 .rounded_full()
                                                 .bg(to_gpui(m.exact_badge))
@@ -2280,14 +2396,7 @@ impl MathrixWorkspace {
                                                 .text_color(to_gpui(m.exact))
                                                 .child(ai_badge_label.clone()),
                                         )
-                                    })
-                                    .child(
-                                        div()
-                                            .text_size(px(17.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(to_gpui(c.text))
-                                            .child(cell.input_raw.clone()),
-                                    ),
+                                    }),
                             )
                             .when(cell.stale, |row| {
                                 row.child(
@@ -2297,18 +2406,29 @@ impl MathrixWorkspace {
                                         .rounded_full()
                                         .bg(to_gpui(c.bg))
                                         .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(to_gpui(c.secondary_text))
                                         .child(stale_label),
                                 )
                             }),
                     )
-                    // Contextual smart chips: 1 primary + <=3 secondary + More
+                    // Preserved immutable user expression
+                    .child(
+                        div()
+                            .w_full()
+                            .font_family(CODE_FONT_FAMILY)
+                            .text_size(px(19.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(to_gpui(c.text))
+                            .child(cell.input_raw.clone()),
+                    )
+                    // Contextual smart chips: 1 primary + <=3 secondary + More (single hairline border)
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .children(visible_chips.into_iter().enumerate().map(
                                 |(idx, (chip, label))| {
                                     let action = chip.action.clone();
@@ -2320,8 +2440,8 @@ impl MathrixWorkspace {
                                     div()
                                         .id((SharedString::from(format!("chip-{cell_id}")), idx))
                                         .cursor_pointer()
-                                        .px(px(11.0))
-                                        .py(px(4.0))
+                                        .px(px(12.0))
+                                        .py(px(5.0))
                                         .rounded_full()
                                         .bg(to_gpui(bg))
                                         .border_1()
@@ -2345,7 +2465,7 @@ impl MathrixWorkspace {
                                         .id(SharedString::from(format!("more-{cell_id}")))
                                         .cursor_pointer()
                                         .px(px(10.0))
-                                        .py(px(4.0))
+                                        .py(px(5.0))
                                         .rounded_full()
                                         .bg(to_gpui(c.bg))
                                         .text_size(px(12.0))
@@ -2370,8 +2490,8 @@ impl MathrixWorkspace {
                                             idx,
                                         ))
                                         .cursor_pointer()
-                                        .px(px(10.0))
-                                        .py(px(4.0))
+                                        .px(px(11.0))
+                                        .py(px(5.0))
                                         .rounded_full()
                                         .bg(to_gpui(c.chip_bg))
                                         .border_1()
@@ -2386,17 +2506,18 @@ impl MathrixWorkspace {
                             )),
                     ),
             )
-            // 150 ms delayed progress strip + real Cancel button
+            // Internal hairline separator between input and results/status
+            .when(has_lower_section, |card| {
+                card.child(div().w_full().h(px(1.0)).bg(to_gpui(c.border)))
+            })
+            // 150 ms delayed progress strip + real Cancel button (inside unified card)
             .when(is_running_progress, |col| {
                 col.child(
                     div()
                         .w_full()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .rounded(px(10.0))
-                        .bg(to_gpui(c.card))
-                        .border_1()
-                        .border_color(to_gpui(c.border))
+                        .px(px(20.0))
+                        .py(px(12.0))
+                        .bg(to_gpui(c.step_bg))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -2411,9 +2532,11 @@ impl MathrixWorkspace {
                                 .id(SharedString::from(format!("cancel-{cell_id}")))
                                 .cursor_pointer()
                                 .px(px(10.0))
-                                .py(px(3.0))
+                                .py(px(4.0))
                                 .rounded(px(6.0))
-                                .bg(to_gpui(c.bg))
+                                .bg(to_gpui(c.card))
+                                .border_1()
+                                .border_color(to_gpui(c.border))
                                 .text_size(px(12.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(to_gpui(c.secondary_text))
@@ -2424,20 +2547,20 @@ impl MathrixWorkspace {
                         ),
                 )
             })
-            // Cancelled banner (input preserved untouched!)
+            // Cancelled banner (input preserved untouched)
             .when(is_cancelled, |col| {
                 col.child(
                     div()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .rounded(px(10.0))
+                        .w_full()
+                        .px(px(20.0))
+                        .py(px(10.0))
                         .bg(to_gpui(c.step_bg))
                         .text_size(px(12.0))
                         .text_color(to_gpui(c.muted))
                         .child(cancelled_msg),
                 )
             })
-            // Attached Solution Cards with 3 px primary left stripe
+            // Unified Solution Sections separated by hairline dividers with clean 3 px accent bar
             .children(cell.solutions.iter().enumerate().map(|(sol_idx, sol)| {
                 let exact_badge = exact_badge_label.clone();
                 let show_steps = show_steps_label.clone();
@@ -2446,6 +2569,23 @@ impl MathrixWorkspace {
                 let switch_rad = switch_rad_label.clone();
                 let cached_badge = cached_label.clone();
                 let complex_btn_label = compute_complex_label.clone();
+                let needs_top_divider = sol_idx > 0 || is_running_progress || is_cancelled;
+
+                // Show quiet mode tag when past solution ran in a different mode or in ℂ
+                let show_mode_tag = sol.domain != self.domain
+                    || sol.angle != self.angle
+                    || sol.domain == DomainDto::Complex;
+                let mode_tag = format!(
+                    "{} · {}",
+                    match sol.domain {
+                        DomainDto::Real => "ℝ",
+                        DomainDto::Complex => "ℂ",
+                    },
+                    match sol.angle {
+                        AngleDto::Deg => "Deg",
+                        AngleDto::Rad => "Rad",
+                    }
+                );
 
                 match &sol.result {
                     Ok(dto) => {
@@ -2463,6 +2603,11 @@ impl MathrixWorkspace {
                         let deg_hint = dto.degree_calculus_hint;
                         let size_est = dto.size_estimate.clone();
                         let dec_val = dto.decimal_guaranteed.clone();
+                        let assumptions_text = if dto.assumptions.is_empty() {
+                            None
+                        } else {
+                            Some(format!("{assuming_prefix}{}", dto.assumptions.join(", ")))
+                        };
                         let from_cache = sol.from_cache;
                         let solve_info = dto.solve.clone();
                         let complex_hint = solve_info.as_ref().is_some_and(|s| s.complex_hint);
@@ -2475,317 +2620,461 @@ impl MathrixWorkspace {
                         let extraneous_tpl_card = extraneous_tpl.clone();
                         let no_real_sol_card = no_real_sol_label.clone();
 
-                        // Connected Solution Card with crisp 3 px `c.primary` left accent stripe
                         div()
                             .w_full()
-                            .rounded(px(theme.radii.card))
-                            .bg(to_gpui(c.card))
-                            .border_1()
-                            .border_color(to_gpui(c.border))
-                            .overflow_hidden()
                             .flex()
-                            .flex_row()
-                            .child(div().w(px(3.0)).flex_shrink_0().bg(to_gpui(c.primary)))
+                            .flex_col()
+                            .when(needs_top_divider, |sec| {
+                                sec.child(div().w_full().h(px(1.0)).bg(to_gpui(c.border)))
+                            })
                             .child(
                                 div()
-                                    .flex_1()
-                                    .p(px(16.0))
+                                    .w_full()
+                                    .px(px(20.0))
+                                    .py(px(16.0))
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(8.0))
-                                    // Header pill: action + Exact Result badge
+                                    .flex_row()
+                                    .gap(px(14.0))
+                                    // Crisp 3 px rounded primary vertical accent bar inside result block
                                     .child(
                                         div()
+                                            .w(px(3.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(to_gpui(c.primary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
                                             .flex()
-                                            .items_center()
-                                            .justify_between()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            // Quiet metadata row: Exact pill · action · mode tag · cache · ms
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
+                                                    .justify_between()
                                                     .gap(px(8.0))
                                                     .child(
                                                         div()
-                                                            .px(px(8.0))
-                                                            .py(px(2.0))
-                                                            .rounded_full()
-                                                            .bg(to_gpui(m.exact_badge))
-                                                            .text_size(px(11.0))
-                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                            .text_color(to_gpui(m.exact))
-                                                            .child(exact_badge),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.0))
-                                                            .text_color(to_gpui(c.muted))
-                                                            .child(sol.action_label.clone()),
-                                                    )
-                                                    .when(from_cache, |row| {
-                                                        row.child(
-                                                            div()
-                                                                .px(px(6.0))
-                                                                .py(px(1.0))
-                                                                .rounded_full()
-                                                                .bg(to_gpui(c.bg))
-                                                                .text_size(px(10.0))
-                                                                .text_color(to_gpui(c.muted))
-                                                                .child(cached_badge),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(to_gpui(c.muted))
-                                                    .child(format!("{:.1} ms", dto.meta.timing_ms)),
-                                            ),
-                                    )
-                                    // Primary Exact Unicode Result (24 px — largest thing on screen!)
-                                    .when(show_exact_line, |card| {
-                                        card.child(
-                                            div()
-                                                .text_size(px(24.0))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(to_gpui(m.exact))
-                                                .child(shown_exact),
-                                        )
-                                    })
-                                    // Guaranteed Decimal Approximation (never double-prefix `≈`)
-                                    .when_some(
-                                        if show_dec_line { dec_val } else { None },
-                                        |card, dec| {
-                                            let display_dec = if dec.contains('≈') {
-                                                dec
-                                            } else {
-                                                format!("≈ {dec}")
-                                            };
-                                            card.child(
-                                                div()
-                                                    .text_size(px(15.0))
-                                                    .text_color(to_gpui(m.approx))
-                                                    .child(display_dec),
-                                            )
-                                        },
-                                    )
-                                    // Unmaterialized Huge Power SizeEstimate Card (e.g. 2^(2^30))
-                                    .when_some(size_est, |card, est| {
-                                        let digits_lbl = digits_tpl_card.replace(
-                                            "{digits}",
-                                            &format_grouped_u64(est.digits),
-                                        );
-                                        card.child(
-                                            div()
-                                                .px(px(12.0))
-                                                .py(px(8.0))
-                                                .rounded(px(8.0))
-                                                .bg(to_gpui(c.step_bg))
-                                                .text_size(px(13.0))
-                                                .text_color(to_gpui(m.approx))
-                                                .child(format!(
-                                                    "{digits_lbl} · {}… × 10^{}",
-                                                    est.leading, est.exp10
-                                                )),
-                                        )
-                                    })
-                                    // Calm extraneous-root note when solver rejected invalid candidate roots
-                                    .when(!extraneous_list.is_empty(), |card| {
-                                        card.child(
-                                            div()
-                                                .px(px(10.0))
-                                                .py(px(5.0))
-                                                .rounded(px(8.0))
-                                                .bg(to_gpui(c.step_bg))
-                                                .text_size(px(12.0))
-                                                .text_color(to_gpui(c.muted))
-                                                .child(extraneous_tpl_card.replace(
-                                                    "{roots}",
-                                                    &extraneous_list.join(", "),
-                                                )),
-                                        )
-                                    })
-                                    // Calm `Compute in ℂ` hint chip when Δ < 0 in Real domain
-                                    .when(complex_hint, |card| {
-                                        card.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(8.0))
-                                                .px(px(10.0))
-                                                .py(px(6.0))
-                                                .rounded(px(8.0))
-                                                .bg(to_gpui(c.step_bg))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(to_gpui(c.secondary_text))
-                                                        .child(no_real_sol_card),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "complex-hint-{cell_id}-{sol_idx}"
-                                                        )))
-                                                        .cursor_pointer()
-                                                        .px(px(10.0))
-                                                        .py(px(3.0))
-                                                        .rounded_full()
-                                                        .bg(to_gpui(c.chip_primary_bg))
-                                                        .text_size(px(11.0))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(to_gpui(c.chip_primary_text))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.dispatch_cell_action(
-                                                                    cell_id,
-                                                                    &ChipAction::ComputeInComplex,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(complex_btn_label),
-                                                ),
-                                        )
-                                    })
-                                    // Calm one-line Degree-mode calculus warning + Switch to Radians chip
-                                    .when(deg_hint, |card| {
-                                        card.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(8.0))
-                                                .px(px(10.0))
-                                                .py(px(6.0))
-                                                .rounded(px(8.0))
-                                                .bg(to_gpui(c.step_bg))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(to_gpui(c.secondary_text))
-                                                        .child(deg_warn),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "rad-hint-{cell_id}-{sol_idx}"
-                                                        )))
-                                                        .cursor_pointer()
-                                                        .px(px(10.0))
-                                                        .py(px(3.0))
-                                                        .rounded_full()
-                                                        .bg(to_gpui(c.chip_primary_bg))
-                                                        .text_size(px(11.0))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(to_gpui(c.chip_primary_text))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.switch_to_radians_and_rerun(
-                                                                    cell_id, cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(switch_rad),
-                                                ),
-                                        )
-                                    })
-                                    // Expandable Step-by-Step Pedagogical Drawer (EN / TR)
-                                    .when(step_count > 0, |card| {
-                                        card.child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "steps-btn-{cell_id}-{sol_idx}"
-                                                )))
-                                                .cursor_pointer()
-                                                .text_size(px(12.0))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(to_gpui(c.primary))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(target) = this
-                                                        .cells
-                                                        .iter_mut()
-                                                        .find(|x| x.id == cell_id)
-                                                        && let Some(s) =
-                                                            target.solutions.get_mut(sol_idx)
-                                                    {
-                                                        s.steps_expanded = !s.steps_expanded;
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child(if steps_expanded {
-                                                    format!("{hide_steps} ▴")
-                                                } else {
-                                                    format!("{show_steps} ({step_count}) ▾")
-                                                }),
-                                        )
-                                    })
-                                    .when(steps_expanded && !steps_clone.is_empty(), |card| {
-                                        card.child(
-                                            div()
-                                                .w_full()
-                                                .p(px(12.0))
-                                                .rounded(px(10.0))
-                                                .bg(to_gpui(c.step_bg))
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(8.0))
-                                                .children(steps_clone.into_iter().enumerate().map(
-                                                    |(i, st)| {
-                                                        div()
                                                             .flex()
-                                                            .flex_col()
-                                                            .gap(px(2.0))
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .child(
+                                                                div()
+                                                                    .px(px(8.0))
+                                                                    .py(px(2.0))
+                                                                    .rounded_full()
+                                                                    .bg(to_gpui(m.exact_badge))
+                                                                    .text_size(px(11.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(to_gpui(m.exact))
+                                                                    .child(exact_badge),
+                                                            )
                                                             .child(
                                                                 div()
                                                                     .text_size(px(12.0))
                                                                     .font_weight(
                                                                         gpui::FontWeight::MEDIUM,
                                                                     )
-                                                                    .text_color(to_gpui(c.text))
-                                                                    .child(format!(
-                                                                        "{}. {}  →  {}",
-                                                                        i + 1,
-                                                                        st.before,
-                                                                        st.after
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(11.0))
                                                                     .text_color(to_gpui(c.muted))
-                                                                    .child(st.why),
+                                                                    .child(
+                                                                        sol.action_label.clone(),
+                                                                    ),
                                                             )
-                                                    },
-                                                )),
-                                        )
-                                    }),
+                                                            .when(show_mode_tag, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .px(px(7.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded_full()
+                                                                        .bg(to_gpui(c.bg))
+                                                                        .border_1()
+                                                                        .border_color(to_gpui(
+                                                                            c.border,
+                                                                        ))
+                                                                        .text_size(px(10.0))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(to_gpui(
+                                                                            c.muted,
+                                                                        ))
+                                                                        .child(mode_tag),
+                                                                )
+                                                            })
+                                                            .when(from_cache, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .px(px(7.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded_full()
+                                                                        .bg(to_gpui(c.bg))
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(to_gpui(
+                                                                            c.muted,
+                                                                        ))
+                                                                        .child(cached_badge),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(11.0))
+                                                            .text_color(to_gpui(c.muted))
+                                                            .child(format!(
+                                                                "{:.1} ms",
+                                                                dto.meta.timing_ms
+                                                            )),
+                                                    ),
+                                            )
+                                            // Primary Exact Unicode Result (24 px Cambria Math — hero!)
+                                            .when(show_exact_line, |card| {
+                                                card.child(
+                                                    div()
+                                                        .pt(px(2.0))
+                                                        .font_family(MATH_FONT_FAMILY)
+                                                        .text_size(px(24.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(to_gpui(m.exact))
+                                                        .child(shown_exact),
+                                                )
+                                            })
+                                            // Guaranteed Decimal Approximation (never double-prefix `≈`)
+                                            .when_some(
+                                                if show_dec_line { dec_val } else { None },
+                                                |card, dec| {
+                                                    let display_dec = if dec.contains('≈') {
+                                                        dec
+                                                    } else {
+                                                        format!("≈ {dec}")
+                                                    };
+                                                    card.child(
+                                                        div()
+                                                            .font_family(MATH_FONT_FAMILY)
+                                                            .text_size(px(14.0))
+                                                            .text_color(to_gpui(m.approx))
+                                                            .child(display_dec),
+                                                    )
+                                                },
+                                            )
+                                            // Subtle `assuming:` badge when symbolic domain assumptions apply
+                                            .when_some(assumptions_text, |card, text| {
+                                                card.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .px(px(8.0))
+                                                                .py(px(2.0))
+                                                                .rounded_full()
+                                                                .bg(to_gpui(c.step_bg))
+                                                                .text_size(px(11.0))
+                                                                .text_color(to_gpui(c.muted))
+                                                                .child(text),
+                                                        ),
+                                                )
+                                            })
+                                            // Unmaterialized Huge Power SizeEstimate Card (e.g. 2^(2^30))
+                                            .when_some(size_est, |card, est| {
+                                                let digits_lbl = digits_tpl_card.replace(
+                                                    "{digits}",
+                                                    &format_grouped_u64(est.digits),
+                                                );
+                                                card.child(
+                                                    div()
+                                                        .mt(px(2.0))
+                                                        .px(px(12.0))
+                                                        .py(px(8.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(to_gpui(c.step_bg))
+                                                        .font_family(CODE_FONT_FAMILY)
+                                                        .text_size(px(13.0))
+                                                        .text_color(to_gpui(m.approx))
+                                                        .child(format!(
+                                                            "{digits_lbl} · {}… × 10^{}",
+                                                            est.leading, est.exp10
+                                                        )),
+                                                )
+                                            })
+                                            // Calm extraneous-root note when solver rejected invalid candidate roots
+                                            .when(!extraneous_list.is_empty(), |card| {
+                                                card.child(
+                                                    div()
+                                                        .px(px(10.0))
+                                                        .py(px(6.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(to_gpui(c.step_bg))
+                                                        .text_size(px(12.0))
+                                                        .text_color(to_gpui(c.muted))
+                                                        .child(extraneous_tpl_card.replace(
+                                                            "{roots}",
+                                                            &extraneous_list.join(", "),
+                                                        )),
+                                                )
+                                            })
+                                            // Calm `Compute in ℂ` hint chip when Δ < 0 in Real domain
+                                            .when(complex_hint, |card| {
+                                                card.child(
+                                                    div()
+                                                        .mt(px(2.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(10.0))
+                                                        .px(px(12.0))
+                                                        .py(px(8.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(to_gpui(c.step_bg))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(to_gpui(
+                                                                    c.secondary_text,
+                                                                ))
+                                                                .child(no_real_sol_card),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "complex-hint-{cell_id}-{sol_idx}"
+                                                                )))
+                                                                .cursor_pointer()
+                                                                .flex_shrink_0()
+                                                                .px(px(11.0))
+                                                                .py(px(4.0))
+                                                                .rounded_full()
+                                                                .bg(to_gpui(c.chip_primary_bg))
+                                                                .text_size(px(11.0))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(to_gpui(
+                                                                    c.chip_primary_text,
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.dispatch_cell_action(
+                                                                            cell_id,
+                                                                            &ChipAction::ComputeInComplex,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(complex_btn_label),
+                                                        ),
+                                                )
+                                            })
+                                            // Calm one-line Degree-mode calculus warning + Switch to Radians chip
+                                            .when(deg_hint, |card| {
+                                                card.child(
+                                                    div()
+                                                        .mt(px(2.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(10.0))
+                                                        .px(px(12.0))
+                                                        .py(px(8.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(to_gpui(c.step_bg))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(to_gpui(
+                                                                    c.secondary_text,
+                                                                ))
+                                                                .child(deg_warn),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "rad-hint-{cell_id}-{sol_idx}"
+                                                                )))
+                                                                .cursor_pointer()
+                                                                .flex_shrink_0()
+                                                                .px(px(11.0))
+                                                                .py(px(4.0))
+                                                                .rounded_full()
+                                                                .bg(to_gpui(c.chip_primary_bg))
+                                                                .text_size(px(11.0))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(to_gpui(
+                                                                    c.chip_primary_text,
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.switch_to_radians_and_rerun(
+                                                                            cell_id, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(switch_rad),
+                                                        ),
+                                                )
+                                            })
+                                            // Expandable Step-by-Step Pedagogical Drawer (EN / TR)
+                                            .when(step_count > 0, |card| {
+                                                card.child(
+                                                    div()
+                                                        .pt(px(4.0))
+                                                        .id(SharedString::from(format!(
+                                                            "steps-btn-{cell_id}-{sol_idx}"
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(to_gpui(c.primary))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut expanded_now = false;
+                                                                if let Some(target) = this
+                                                                    .cells
+                                                                    .iter_mut()
+                                                                    .find(|x| x.id == cell_id)
+                                                                    && let Some(s) = target
+                                                                        .solutions
+                                                                        .get_mut(sol_idx)
+                                                                {
+                                                                    s.steps_expanded =
+                                                                        !s.steps_expanded;
+                                                                    expanded_now = s.steps_expanded;
+                                                                    cx.notify();
+                                                                }
+                                                                if expanded_now && is_last_cell {
+                                                                    this.scroll_to_bottom(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(if steps_expanded {
+                                                            format!("{hide_steps} ▴")
+                                                        } else {
+                                                            format!("{show_steps} ({step_count}) ▾")
+                                                        }),
+                                                )
+                                            })
+                                            .when(
+                                                steps_expanded && !steps_clone.is_empty(),
+                                                |card| {
+                                                    card.child(
+                                                        div()
+                                                            .mt(px(4.0))
+                                                            .w_full()
+                                                            .p(px(14.0))
+                                                            .rounded(px(10.0))
+                                                            .bg(to_gpui(c.step_bg))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(10.0))
+                                                            .children(
+                                                                steps_clone
+                                                                    .into_iter()
+                                                                    .enumerate()
+                                                                    .map(|(i, st)| {
+                                                                        div()
+                                                                            .flex()
+                                                                            .flex_col()
+                                                                            .gap(px(2.0))
+                                                                            .child(
+                                                                                div()
+                                                                                    .font_family(
+                                                                                        MATH_FONT_FAMILY,
+                                                                                    )
+                                                                                    .text_size(px(
+                                                                                        13.0,
+                                                                                    ))
+                                                                                    .font_weight(
+                                                                                        gpui::FontWeight::MEDIUM,
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        to_gpui(
+                                                                                            c.text,
+                                                                                        ),
+                                                                                    )
+                                                                                    .child(format!(
+                                                                                        "{}. {}  →  {}",
+                                                                                        i + 1,
+                                                                                        st.before,
+                                                                                        st.after
+                                                                                    )),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_size(px(
+                                                                                        11.5,
+                                                                                    ))
+                                                                                    .text_color(
+                                                                                        to_gpui(
+                                                                                            c.muted,
+                                                                                        ),
+                                                                                    )
+                                                                                    .child(st.why),
+                                                                            )
+                                                                    }),
+                                                            ),
+                                                    )
+                                                },
+                                            ),
+                                    ),
                             )
                     }
                     Err(err) => {
                         let kind_label = self.error_kind_label(err.kind);
                         div()
                             .w_full()
-                            .p(px(14.0))
-                            .rounded(px(theme.radii.card))
-                            .bg(to_gpui(c.card))
-                            .border_1()
-                            .border_color(to_gpui(c.border))
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .when(needs_top_divider, |sec| {
+                                sec.child(div().w_full().h(px(1.0)).bg(to_gpui(c.border)))
+                            })
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui(m.error))
-                                    .child(format!("{} · {kind_label}", sol.action_label)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(to_gpui(c.text))
-                                    .child(err.message.clone()),
+                                    .w_full()
+                                    .px(px(20.0))
+                                    .py(px(14.0))
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(14.0))
+                                    .child(
+                                        div()
+                                            .w(px(3.0))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(to_gpui(m.error)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(to_gpui(m.error))
+                                                    .child(format!(
+                                                        "{} · {kind_label}",
+                                                        sol.action_label
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(to_gpui(c.text))
+                                                    .child(err.message.clone()),
+                                            ),
+                                    ),
                             )
                     }
                 }
@@ -2799,11 +3088,24 @@ impl MathrixWorkspace {
             .localized_label(&self.locale, self.lang);
         let run_label = self.locale.get("chips.evaluate", "Evaluate").to_owned();
 
+        // Compact one-click math helper buttons: (display label, inserted text, caret rewind bytes)
+        let helpers: [(&str, &str, usize); 7] = [
+            ("√( )", "sqrt()", 1),
+            ("x²", "^2", 0),
+            ("π", "pi", 0),
+            ("θ", "theta", 0),
+            ("°", "°", 0),
+            ("diff( , x)", "diff(, x)", 4),
+            ("solve( = 0, x)", "solve( = 0, x)", 8),
+        ];
+
         div()
             .w_full()
-            .px(px(20.0))
-            .py(px(12.0))
-            .bg(to_gpui(c.sidebar))
+            .flex_shrink_0()
+            .px(px(24.0))
+            .pt(px(10.0))
+            .pb(px(14.0))
+            .bg(to_gpui(c.canvas))
             .border_t_1()
             .border_color(to_gpui(c.border))
             .flex()
@@ -2811,45 +3113,95 @@ impl MathrixWorkspace {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(820.0))
+                    .max_w(px(760.0))
                     .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(div().flex_1().child(self.input.clone()))
+                    .flex_col()
+                    .gap(px(8.0))
+                    // Row 1: One-click math symbol & template helper pills
                     .child(
                         div()
-                            .id("btn-decimal-sep")
-                            .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(9.0))
-                            .rounded(px(10.0))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(helpers.into_iter().enumerate().map(
+                                |(idx, (label, snippet, rewind))| {
+                                    div()
+                                        .id(("math-helper-pill", idx))
+                                        .cursor_pointer()
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(px(7.0))
+                                        .bg(to_gpui(c.bg))
+                                        .border_1()
+                                        .border_color(to_gpui(c.border))
+                                        .font_family(CODE_FONT_FAMILY)
+                                        .text_size(px(11.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(to_gpui(c.muted))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.input.update(cx, |inp, cx| {
+                                                inp.insert_snippet(snippet, rewind, window, cx);
+                                            });
+                                            let handle = this.input.focus_handle(cx);
+                                            window.focus(&handle, cx);
+                                        }))
+                                        .child(label)
+                                },
+                            )),
+                    )
+                    // Row 2: Floating elevated input dock
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(6.0))
+                            .rounded(px(14.0))
                             .bg(to_gpui(c.card))
                             .border_1()
                             .border_color(to_gpui(c.border))
-                            .text_size(px(12.0))
-                            .text_color(to_gpui(c.muted))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.decimal_setting = this.decimal_setting.next();
-                                cx.notify();
-                            }))
-                            .child(dec_label),
-                    )
-                    .child(
-                        div()
-                            .id("btn-run-expr")
-                            .cursor_pointer()
-                            .px(px(16.0))
-                            .py(px(9.0))
-                            .rounded(px(10.0))
-                            .bg(to_gpui(c.chip_primary_bg))
-                            .text_size(px(13.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(to_gpui(c.chip_primary_text))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let text = this.input.read(cx).text().to_owned();
-                                this.submit_expression(&text, window, cx);
-                            }))
-                            .child(run_label),
+                            .shadow(card_shadow(theme))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().min_w(px(0.0)).child(self.input.clone()))
+                            .child(
+                                div()
+                                    .id("btn-decimal-sep")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(px(9.0))
+                                    .bg(to_gpui(c.bg))
+                                    .border_1()
+                                    .border_color(to_gpui(c.border))
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(to_gpui(c.muted))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.decimal_setting = this.decimal_setting.next();
+                                        cx.notify();
+                                    }))
+                                    .child(dec_label),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-run-expr")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px(px(16.0))
+                                    .py(px(8.0))
+                                    .rounded(px(9.0))
+                                    .bg(to_gpui(c.chip_primary_bg))
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui(c.chip_primary_text))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let text = this.input.read(cx).text().to_owned();
+                                        this.submit_expression(&text, window, cx);
+                                    }))
+                                    .child(run_label),
+                            ),
                     ),
             )
     }
@@ -2935,6 +3287,7 @@ impl Render for MathrixWorkspace {
 
         div()
             .size_full()
+            .font_family(UI_FONT_FAMILY)
             .flex()
             .flex_col()
             .relative()
@@ -2990,23 +3343,35 @@ impl Render for MathrixWorkspace {
                         div()
                             .id("worksheet-scroll")
                             .flex_1()
+                            .min_h(px(0.0))
                             .h_full()
                             .overflow_y_scroll()
-                            .px(px(24.0))
-                            .py(px(20.0))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(16.0))
-                            .when(is_empty, |area| area.child(self.render_welcome(&theme, cx)))
-                            .children(cell_views),
+                            .track_scroll(&self.scroll_handle)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .px(px(28.0))
+                                    .py(px(24.0))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(16.0))
+                                    .when(is_empty, |area| {
+                                        area.child(self.render_welcome(&theme, cx))
+                                    })
+                                    .children(cell_views)
+                                    .child(div().h(px(12.0)).flex_shrink_0()),
+                            ),
                     )
                     .when(plot_open, |row| {
                         row.child(
                             div()
                                 .w(px(440.0))
                                 .h_full()
+                                .min_h(px(0.0))
                                 .flex_shrink_0()
+                                .overflow_hidden()
                                 .child(self.plot_view.clone()),
                         )
                     }),
@@ -3045,15 +3410,57 @@ fn top_pill(
     div()
         .id(id)
         .cursor_pointer()
-        .px(px(9.0))
-        .py(px(4.0))
+        .px(px(10.0))
+        .py(px(5.0))
         .rounded(px(8.0))
-        .bg(to_gpui(c.card))
+        .bg(to_gpui(c.bg))
         .border_1()
         .border_color(to_gpui(c.border))
         .text_size(px(12.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(to_gpui(c.text))
         .child(label)
+}
+
+fn segment_item(label: &'static str, active: bool, c: &mathrix_theme::ThemeColors) -> gpui::Div {
+    div()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(6.0))
+        .bg(to_gpui(if active { c.chip_primary_bg } else { c.bg }))
+        .text_size(px(12.0))
+        .font_weight(if active {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::MEDIUM
+        })
+        .text_color(to_gpui(if active { c.chip_primary_text } else { c.muted }))
+        .child(label)
+}
+
+const fn input_kind_label(kind: InputKind, is_tr: bool) -> &'static str {
+    match (kind, is_tr) {
+        (InputKind::Integer, true) => "Tam Sayı",
+        (InputKind::Integer, false) => "Integer",
+        (InputKind::Equation, true) => "Denklem",
+        (InputKind::Equation, false) => "Equation",
+        (InputKind::PolarCurve, true) => "Kutupsal Eğri",
+        (InputKind::PolarCurve, false) => "Polar Curve",
+        (InputKind::DerivativeCall, true) => "Türev",
+        (InputKind::DerivativeCall, false) => "Derivative",
+        (InputKind::DefiniteIntegral, true) => "İntegral",
+        (InputKind::DefiniteIntegral, false) => "Integral",
+        (InputKind::Ode, true) => "Diferansiyel Denklem",
+        (InputKind::Ode, false) => "ODE",
+        (InputKind::Point2D, true) => "2D Nokta",
+        (InputKind::Point2D, false) => "2D Point",
+        (InputKind::FunctionExpr, true) => "Fonksiyon",
+        (InputKind::FunctionExpr, false) => "Function",
+        (InputKind::ConstantExpr, true) => "İfade",
+        (InputKind::ConstantExpr, false) => "Expression",
+        (InputKind::Invalid, true) => "Girdi",
+        (InputKind::Invalid, false) => "Input",
+    }
 }
 
 fn make_input_palette(theme: &Theme) -> InputPalette {

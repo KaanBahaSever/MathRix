@@ -9,6 +9,10 @@ pub mod view;
 pub mod viewport;
 
 pub use view::{
-    PlotLabels, PlotView, RootMarker, SampledScene, compile_plot_program, sample_plot_config,
+    PlotLabels, PlotView, PlotViewEvent, RootMarker, SampledScene, compile_plot_program,
+    sample_plot_config,
 };
-pub use viewport::{POLAR_SPOKE_DEGREES, PlotViewport, format_tick_label, nice_ticks, polar_radii};
+pub use viewport::{
+    POLAR_SPOKE_DEGREES, PlotViewport, clip_segment_rect, format_tick_label, nice_ticks,
+    polar_radii,
+};
