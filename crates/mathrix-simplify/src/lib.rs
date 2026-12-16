@@ -266,6 +266,7 @@ pub fn eval_ball_in_domain<S: BuildHasher>(
             }
             (BuiltinFn::Factorial, [x]) => {
                 if let Node::Integer(n) = arena.get(*x)
+                    && !n.is_negative()
                     && let Some(nv) = n.to_u32()
                     && nv <= 10_000
                 {
@@ -274,6 +275,22 @@ pub fn eval_ball_in_domain<S: BuildHasher>(
                         acc = acc * Integer::from(i);
                     }
                     return Some(Ball::from_integer(&acc, prec));
+                }
+                None
+            }
+            (BuiltinFn::Comb, [n_id, k_id]) => {
+                if let (Node::Integer(n), Node::Integer(k)) = (arena.get(*n_id), arena.get(*k_id))
+                    && let Ok(Some(val)) = algebra::eval_exact_comb(n, k, None)
+                {
+                    return Some(Ball::from_integer(&val, prec));
+                }
+                None
+            }
+            (BuiltinFn::Perm, [n_id, k_id]) => {
+                if let (Node::Integer(n), Node::Integer(k)) = (arena.get(*n_id), arena.get(*k_id))
+                    && let Ok(Some(val)) = algebra::eval_exact_perm(n, k, None)
+                {
+                    return Some(Ball::from_integer(&val, prec));
                 }
                 None
             }
@@ -1511,5 +1528,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn exact_comb_and_perm_and_oom_guard() {
+        let mut syms = SymbolTable::new();
+        let mut arena = Arena::default();
+        let ctx = EvalContext::default();
+        let eval_str = |src: &str, arena: &mut Arena, syms: &mut SymbolTable| -> String {
+            let parsed = parse(src, &ParseConfig::default());
+            assert!(!parsed.ast.has_errors(), "parse failed for `{src}`");
+            let id = lower(&parsed.ast, arena, syms, &ctx).unwrap();
+            let cancel = CancelToken::new();
+            let budget = Budget::default();
+            let mut sink = NoopSink;
+            let mut rcx = RewriteCtx::new(arena, syms, &ctx, &budget, &cancel, &mut sink);
+            let out = simplify(&mut rcx, id, SimplifyGoal::Auto).unwrap();
+            print_code(&to_display(arena, syms, out, &DisplayOptions::default()))
+        };
+
+        assert_eq!(eval_str("comb(10, 3)", &mut arena, &mut syms), "120");
+        assert_eq!(eval_str("perm(10, 3)", &mut arena, &mut syms), "720");
+        assert_eq!(
+            eval_str("comb(100, 50)", &mut arena, &mut syms),
+            "100891344545564193334812497256"
+        );
+        assert_eq!(eval_str("comb(5, 0)", &mut arena, &mut syms), "1");
+        assert_eq!(eval_str("comb(5, 5)", &mut arena, &mut syms), "1");
+        assert_eq!(eval_str("comb(5, 7)", &mut arena, &mut syms), "0");
+        assert_eq!(eval_str("comb(5, -1)", &mut arena, &mut syms), "0");
+        assert_eq!(eval_str("perm(5, 0)", &mut arena, &mut syms), "1");
+        assert_eq!(eval_str("perm(5, 7)", &mut arena, &mut syms), "0");
+        assert_eq!(eval_str("comb(-3, 2)", &mut arena, &mut syms), "undefined");
+        assert_eq!(eval_str("perm(-3, 2)", &mut arena, &mut syms), "undefined");
+        assert_eq!(eval_str("comb(5, 1/2)", &mut arena, &mut syms), "undefined");
+        assert_eq!(eval_str("perm(5, 1/2)", &mut arena, &mut syms), "undefined");
+
+        // Huge OOM-bait combinations stay cleanly symbolic without blowing up memory!
+        let huge = eval_str("comb(10^9, 5 * 10^8)", &mut arena, &mut syms);
+        assert!(
+            huge.starts_with("comb("),
+            "huge comb must stay guarded symbolic, got `{huge}`"
+        );
+        let huge_p = eval_str("perm(10^9, 5 * 10^8)", &mut arena, &mut syms);
+        assert!(
+            huge_p.starts_with("perm("),
+            "huge perm must stay guarded symbolic, got `{huge_p}`"
+        );
     }
 }

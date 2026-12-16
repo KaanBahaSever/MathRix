@@ -28,10 +28,15 @@ actions!(
         InputCopy,
         InputSubmit,
         InputCancel,
+        InputNextSlot,
+        InputPrevSlot,
     ]
 );
 
-/// Registers all keyboard shortcuts for [`ExprInput`] (`Enter`, `Esc`, arrows, clipboard).
+/// Fillable template placeholder glyph (`□`, U+25A1) navigated via `Tab` / `Shift+Tab`.
+pub(crate) const SLOT_PLACEHOLDER: &str = "\u{25A1}";
+
+/// Registers all keyboard shortcuts for [`ExprInput`] (`Enter`, `Esc`, `Tab`, arrows, clipboard).
 pub(crate) fn bind_input_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", InputBackspace, Some("MathrixInput")),
@@ -42,6 +47,8 @@ pub(crate) fn bind_input_keys(cx: &mut App) {
         KeyBinding::new("shift-right", InputSelectRight, Some("MathrixInput")),
         KeyBinding::new("home", InputHome, Some("MathrixInput")),
         KeyBinding::new("end", InputEnd, Some("MathrixInput")),
+        KeyBinding::new("tab", InputNextSlot, Some("MathrixInput")),
+        KeyBinding::new("shift-tab", InputPrevSlot, Some("MathrixInput")),
         KeyBinding::new("enter", InputSubmit, Some("MathrixInput")),
         KeyBinding::new("escape", InputCancel, Some("MathrixInput")),
         KeyBinding::new("ctrl-a", InputSelectAll, Some("MathrixInput")),
@@ -156,8 +163,111 @@ impl ExprInput {
         self.set_text(String::new(), window, cx);
     }
 
+    /// Inserts `template` (which may contain one or more `□` placeholder slots) at the current
+    /// caret/selection. If non-placeholder text is selected and `template` contains `□`, the
+    /// selected text fills the first slot and the next `□` (if any) is selected; otherwise the
+    /// first `□` inside the inserted template is selected so typing replaces it immediately.
+    pub(crate) fn insert_template(
+        &mut self,
+        template: &str,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let start = clamp_char_boundary(&self.content, self.selected_range.start);
+        let end = clamp_char_boundary(&self.content, self.selected_range.end).max(start);
+        let selected = &self.content[start..end];
+
+        let (inserted, first_slot_rel) = if !selected.is_empty()
+            && selected != SLOT_PLACEHOLDER
+            && template.contains(SLOT_PLACEHOLDER)
+        {
+            let filled = template.replacen(SLOT_PLACEHOLDER, selected, 1);
+            let next_rel = filled
+                .find(SLOT_PLACEHOLDER)
+                .map(|idx| idx..idx + SLOT_PLACEHOLDER.len());
+            (filled, next_rel)
+        } else {
+            let rel = template
+                .find(SLOT_PLACEHOLDER)
+                .map(|idx| idx..idx + SLOT_PLACEHOLDER.len());
+            (template.to_owned(), rel)
+        };
+
+        let mut next = String::with_capacity(self.content.len() + inserted.len());
+        next.push_str(&self.content[0..start]);
+        next.push_str(&inserted);
+        next.push_str(&self.content[end..]);
+
+        let next_sel = first_slot_rel.map_or_else(
+            || {
+                let caret = start + inserted.len();
+                caret..caret
+            },
+            |rel| (start + rel.start)..(start + rel.end),
+        );
+        self.content = next.into();
+        self.selected_range = next_sel;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputEvent::Changed(self.content.to_string()));
+        cx.notify();
+    }
+
+    /// Replaces the entire input content with `template` and auto-selects its first `□` slot.
+    pub(crate) fn set_template(
+        &mut self,
+        template: &str,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.content = template.to_owned().into();
+        self.selected_range = find_next_slot(template, 0).unwrap_or(template.len()..template.len());
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputEvent::Changed(self.content.to_string()));
+        cx.notify();
+    }
+
+    /// Selects the first `□` placeholder slot in the input (returns `true` if one was found).
+    pub(crate) fn select_first_slot(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if let Some(range) = find_next_slot(&self.content, 0) {
+            self.selected_range = range;
+            self.selection_reversed = false;
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_next_slot(&mut self, _: &InputNextSlot, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if let Some(range) = find_next_slot(&self.content, self.selected_range.end) {
+            self.selected_range = range;
+            self.selection_reversed = false;
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+        }
+    }
+
+    fn on_prev_slot(&mut self, _: &InputPrevSlot, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if let Some(range) = find_prev_slot(&self.content, self.selected_range.start) {
+            self.selected_range = range;
+            self.selection_reversed = false;
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+        }
+    }
+
     /// Inserts `snippet` at the current selection/caret, stepping the caret back by
     /// `caret_back_bytes` so cursor lands cleanly inside template parentheses (e.g. `sqrt(|)`).
+    #[allow(dead_code)]
     pub(crate) fn insert_snippet(
         &mut self,
         snippet: &str,
@@ -804,6 +914,8 @@ impl Render for ExprInput {
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_submit))
             .on_action(cx.listener(Self::on_cancel))
+            .on_action(cx.listener(Self::on_next_slot))
+            .on_action(cx.listener(Self::on_prev_slot))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -828,4 +940,49 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+/// Finds the next `□` placeholder slot at or after `from_byte`, wrapping around to the start.
+pub(crate) fn find_next_slot(text: &str, from_byte: usize) -> Option<Range<usize>> {
+    let start = clamp_char_boundary(text, from_byte);
+    if let Some(rel) = text[start..].find(SLOT_PLACEHOLDER) {
+        let abs = start + rel;
+        return Some(abs..abs + SLOT_PLACEHOLDER.len());
+    }
+    text.find(SLOT_PLACEHOLDER)
+        .map(|abs| abs..abs + SLOT_PLACEHOLDER.len())
+}
+
+/// Finds the previous `□` placeholder slot strictly before `before_byte`, wrapping around to the end.
+pub(crate) fn find_prev_slot(text: &str, before_byte: usize) -> Option<Range<usize>> {
+    let end = clamp_char_boundary(text, before_byte);
+    if let Some(abs) = text[..end].rfind(SLOT_PLACEHOLDER) {
+        return Some(abs..abs + SLOT_PLACEHOLDER.len());
+    }
+    text.rfind(SLOT_PLACEHOLDER)
+        .map(|abs| abs..abs + SLOT_PLACEHOLDER.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_navigation_cycles_forward_and_backward_cleanly() {
+        let s = "(□)/(□) + comb(□, □)";
+        let s1 = find_next_slot(s, 0).expect("slot 1");
+        assert_eq!(&s[s1.clone()], SLOT_PLACEHOLDER);
+        let s2 = find_next_slot(s, s1.end).expect("slot 2");
+        assert!(s2.start > s1.end);
+        let s3 = find_next_slot(s, s2.end).expect("slot 3");
+        let s4 = find_next_slot(s, s3.end).expect("slot 4");
+        // Wrap forward to slot 1
+        assert_eq!(find_next_slot(s, s4.end), Some(s1.clone()));
+        // Shift+Tab backward from slot 1 wraps to slot 4
+        assert_eq!(find_prev_slot(s, s1.start), Some(s4.clone()));
+        assert_eq!(find_prev_slot(s, s4.start), Some(s3));
+        // No slots returns None
+        assert_eq!(find_next_slot("x^2 + 1", 0), None);
+        assert_eq!(find_prev_slot("x^2 + 1", 3), None);
+    }
 }

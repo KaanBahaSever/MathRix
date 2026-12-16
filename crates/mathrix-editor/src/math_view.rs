@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, ContentMask, Context, Font, FontStyle as GpuiFontStyle, FontWeight, Hsla,
-    PathBuilder, Pixels, SharedString, TextAlign, TextRun, Window, canvas, div, fill, hsla, point,
-    prelude::*, px, size,
+    App, Bounds, ContentMask, Context, Corners, Edges, Font, FontStyle as GpuiFontStyle,
+    FontWeight, Hsla, PaintQuad, PathBuilder, Pixels, SharedString, TextAlign, TextRun, Window,
+    canvas, div, fill, hsla, point, prelude::*, px, size,
 };
 use mathrix_ir::{DNode, SId, SNodeKind, Sign, SurfaceAst};
 use mathrix_mathlayout::{
@@ -398,6 +398,32 @@ pub fn paint_math_box(
                     (*stroke_width).max(1.1),
                     resolve_color_role(*role, theme),
                 );
+            }
+            LayoutItem::SlotBox {
+                x,
+                y,
+                width,
+                height,
+                stroke_width,
+                ..
+            } => {
+                if *width <= 0.0 || *height <= 0.0 {
+                    continue;
+                }
+                let rect = Bounds::new(
+                    point(ox + px(*x), oy + px(*y)),
+                    size(px(*width), px(*height)),
+                );
+                let border_px = (*stroke_width).clamp(1.0, 1.8);
+                let radius = (*height * 0.22).clamp(2.5, 4.5);
+                window.paint_quad(PaintQuad {
+                    bounds: rect,
+                    corner_radii: Corners::all(px(radius)),
+                    background: to_gpui(theme.colors.slot).into(),
+                    border_widths: Edges::all(px(border_px)),
+                    border_color: to_gpui(theme.colors.slot_active.with_alpha(0.65)),
+                    border_style: gpui::BorderStyle::default(),
+                });
             }
         }
     }

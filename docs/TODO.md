@@ -60,8 +60,16 @@
 
 ---
 
+## Sprint 5A — Unified `Ctrl+K` 2D Math Reference, Exact `comb`/`perm` & 2D `MathView` Visual Keypad
+- [x] **Single Unified Top-Bar Search (No Duplicate `⋯`):** Removed redundant `⋯` menu from top bar; the spacious center `Ctrl+K` Search/Command bar is the single unified door for commands, file I/O, Live AI, settings, and math reference
+- [x] **Rich Split-Detail 2D Math Reference inside `Ctrl+K`:** Bilingual (EN/TR, Turkish-aware folded search for e.g. `kombinasyon`, `permütasyon`, `türev`, `karekök`, `kutupsal`, `faktöriyel`, `denklem`) showing real 2D `MathView` formula cards, "What it computes", "How to use & syntax", plus 1-click **Insert template** (auto-selecting first `□`) and **Try example** actions
+- [x] **Exact OOM-Guarded `comb(n, k)` & `perm(n, k)`:** Added `BuiltinFn::Comb` (`comb`/`ncr`/`binomial`) and `BuiltinFn::Perm` (`perm`/`npr`) in `mathrix-ir` (MIT) and multiplicative exact arbitrary-precision evaluators with bit-length OOM guard in `mathrix-simplify` + localized EN/TR steps
+- [x] **Collapsible 2D `MathView`-Rendered Visual Math Keypad + `Tab` / `Shift+Tab` Slot Navigation:** 4 categorized tabs (`Basic`, `Algebra & Comb`, `Calculus`, `Trig & Polar`) where every keycap renders real 2D math via `MathView` + accented `□` placeholder slot boxes (`LayoutItem::SlotBox`) and `Tab` / `Shift+Tab` slot jumping in `ExprInput`
+
+---
+
 ## Upcoming Milestones (Tracked in `docs/ROADMAP.md`)
-- [ ] **Sprint 5 (`v0.1`):** Interactive `MathEditor` (full 2D slot-based cursor/selection editor + collapsible modern visual 2D math keypad drawer), full `OpSpec` registry, `mathrix-export` (MIT — LaTeX/Typst/Markdown/HTML+MathML/SVG/PDF via `krilla`/PNG via `tiny-skia`/CSV/JSON) + `mathrix export` CLI, app-local SQLite `state.db`
+- [ ] **Sprint 5B (`v0.1`):** Interactive in-place 2D `MathEditor` slot cursor/selection tree, full `OpSpec` registry, `mathrix-export` (MIT — LaTeX/Typst/Markdown/HTML+MathML/SVG/PDF via `krilla`/PNG via `tiny-skia`/CSV/JSON) + `mathrix export` CLI, app-local SQLite `state.db`
 - [ ] **`v0.2`:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits, `ops-nt` (Number Theory + Cryptography), Rubi Phase 1, Courses drawer (`Ctrl+D`)
 - [ ] **`v0.3` & `v0.3.x`:** `mathrix-linalg` (`faer`), `mathrix-ode`, `mathrix-units`, `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
 - [ ] **`v0.4` & `v0.4.x`:** `mathrix-structures` + `mathrix-proof` Layer 1 (`Proven`/`Refuted`/`Unknown`), Lebesgue measure, Borel/Baire, finite topologies/σ-algebras/groups, Markov, PDE grids, GPU `df64` GEMM + Freivalds

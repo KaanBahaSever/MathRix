@@ -45,11 +45,11 @@ flowchart TB
 
 | Region | Rule |
 | :--- | :--- |
-| **Top bar (42 px)** | No technical indicators. The center holds `Ctrl+K` search with a single `Courses` button next to it (v0.2, `Ctrl+D`). `ℝ/ℂ` and `Degrees/Radians` are two compact switches in the right-hand group (engine decision K7, see [03-core-engine.md](03-core-engine.md) and [ADR-0008](../adr/ADR-0008.md)). The **Live AI connection** is off by default; it is enabled via `Ctrl+K → "Enable Live AI connection"` or Settings. While enabled, a small pill appears in the top bar (status light, connected client name, one-click disconnect). There is no separate status bar. |
-| **Left keypad** | Tabs: `Basic · Calculus · Algebra · Trig`. Keys contain only insertable symbols and templates. In narrow windows the keypad becomes a horizontal strip above the input. Course tabs are **not added**: course templates live in the drawer. |
-| **Worksheet** | Airy cards. Input is never erased; solution cards are attached beneath their input. |
+| **Top bar (52 px)** | Single unified center Search / Command bar (`Ctrl+K`) with **no duplicate `⋯` overflow menu** — commands, file I/O, output mode, Live AI, settings, and rich math reference all live in one spacious search door. Right-hand controls stay consolidated into one `ℝ\|ℂ \| Deg\|Rad` pill, Plot toggle, `EN/TR`, and Theme switcher (engine decision K7, see [03-core-engine.md](03-core-engine.md) and [ADR-0008](../adr/ADR-0008.md)). The **Live AI connection** is off by default; when enabled via `Ctrl+K`, a compact status pill with token copy and one-click disconnect appears. |
+| **Visual 2D keypad** | Collapsible via a dedicated toggle beside the input dock (canvas stays spacious when closed). Four tabs: `Basic · Algebra & Comb · Calculus · Trig & Polar`. Every keycap renders real 2D math through `MathView` (`mathrix-mathlayout::LayoutItem::SlotBox` for fillable `□` slots), auto-selects the first `□` on insertion, and supports `Tab` / `Shift+Tab` slot jumping. |
+| **Worksheet** | Airy unified cards over a whisper-subtle 24 px canvas dot-grid (`theme.grid`). Input is never erased; solutions attach inside the same elevated card beneath an internal hairline divider. |
 | **Right drawer** | Starts closed. Opens when a plot, course scene, steps, or certificate is requested. At most 4 tabs. |
-| **Hybrid input** | Visual 2D by default. `</>` switches to Code mode while the live 2D preview continues. |
+| **Hybrid input** | Live 2D `MathView` preview strip right above the input dock renders stacked fractions, 2D radicals, exponents, and accented `□` placeholder slots as the user types. |
 
 ### 1.2 Progressive disclosure: three doors
 
@@ -57,10 +57,10 @@ flowchart TB
    - Chips are produced by `mathrix-classify` in under 1 ms, looking only at the AST and type information. **No computation is ever triggered to show chips.**
    - Ordering is deterministic: object type → most recently opened course context → local usage frequency.
    - The same input always yields the same chips. Usage frequency only affects the order inside `⋯`.
-2. **`Ctrl+K` command palette:**
-   - All operations (`OpSpec`), properties (`PropSpec`), course templates, and settings in a single fuzzy-search list.
-   - Search uses **Turkish-aware case folding**: `ı/i`, `İ/i`, `ş/s`, `ğ/g`, etc.
-   - Caution: Rust's `"İ".to_lowercase()` produces a combining dot (`i̇`). A dedicated folding table is therefore mandatory.
+2. **Unified `Ctrl+K` search, command palette & 2D math reference:**
+   - Single split-detail modal covering all commands, settings, and a bilingual (EN/TR) **Math Reference** catalog.
+   - Selecting or searching any math concept (e.g. `kombinasyon`, `combination`, `permütasyon`, `türev`, `karekök`, `kutupsal`, `denklem`) opens a live detail pane on the right with its **real 2D `MathView` formula**, *"What it computes"*, *"How to use & syntax"*, and 1-click **Insert template** (auto-selecting the first `□` slot) and **Try example** buttons.
+   - Search uses **Turkish-aware case folding**: `ı/i`, `İ/i`, `ş/s`, `ğ/g`, etc. (Rust's `"İ".to_lowercase()` produces a combining dot `i̇`, so a dedicated folding table is mandatory).
 3. **"Courses" drawer:**
    - A **single `Courses` button** sits next to the `Ctrl+K` search in the top bar; the drawer also opens with `Ctrl+D`. It shows the 5 main branches (Foundations and Algebra; Analysis; Geometry and Differential Equations; Probability and Statistics; Applied Mathematics) as an accordion.
    - Hierarchy: course → topic → template. One click on a template inserts it as a new cell at the cursor, focuses the first empty slot, and **closes the drawer**.

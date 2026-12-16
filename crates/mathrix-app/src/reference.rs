@@ -1,0 +1,608 @@
+//! Bilingual (EN/TR) Math Reference Catalog for the unified `Ctrl+K` Search/Command modal
+//! and categorized 2D `MathView`-rendered Visual Keypad definitions.
+
+use mathrix_proto::LangDto;
+
+use crate::i18n::fold_turkish_search;
+
+/// A single structured mathematical reference card shown inside the unified `Ctrl+K` search modal.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MathReferenceEntry {
+    pub(crate) id: &'static str,
+    pub(crate) title_en: &'static str,
+    pub(crate) title_tr: &'static str,
+    pub(crate) syntax_badge: &'static str,
+    /// Searchable EN + TR keywords (matched with Turkish-aware case folding).
+    pub(crate) keywords: &'static str,
+    /// Expression laid out as a real 2D formula via `MathView`.
+    pub(crate) formula_code: &'static str,
+    pub(crate) what_en: &'static str,
+    pub(crate) what_tr: &'static str,
+    pub(crate) usage_en: &'static str,
+    pub(crate) usage_tr: &'static str,
+    /// Fillable template containing `□` placeholder slots (navigable with `Tab` / `Shift+Tab`).
+    pub(crate) template: &'static str,
+    /// Concrete runnable example evaluated in one click.
+    pub(crate) example: &'static str,
+}
+
+impl MathReferenceEntry {
+    pub(crate) const fn title(&self, lang: LangDto) -> &'static str {
+        match lang {
+            LangDto::En => self.title_en,
+            LangDto::Tr => self.title_tr,
+        }
+    }
+
+    pub(crate) const fn what(&self, lang: LangDto) -> &'static str {
+        match lang {
+            LangDto::En => self.what_en,
+            LangDto::Tr => self.what_tr,
+        }
+    }
+
+    pub(crate) const fn usage(&self, lang: LangDto) -> &'static str {
+        match lang {
+            LangDto::En => self.usage_en,
+            LangDto::Tr => self.usage_tr,
+        }
+    }
+
+    /// Returns `true` if `folded_query` matches this entry's EN/TR title, syntax badge, keywords,
+    /// or description.
+    pub(crate) fn matches_folded(&self, folded_query: &str) -> bool {
+        if folded_query.is_empty() {
+            return true;
+        }
+        fold_turkish_search(self.title_en).contains(folded_query)
+            || fold_turkish_search(self.title_tr).contains(folded_query)
+            || fold_turkish_search(self.syntax_badge).contains(folded_query)
+            || fold_turkish_search(self.keywords).contains(folded_query)
+            || fold_turkish_search(self.what_en).contains(folded_query)
+            || fold_turkish_search(self.what_tr).contains(folded_query)
+    }
+}
+
+/// Complete bilingual Math Reference catalog surfaced in unified `Ctrl+K` Search.
+pub(crate) const MATH_REFERENCE: &[MathReferenceEntry] = &[
+    MathReferenceEntry {
+        id: "comb",
+        title_en: "Combination — C(n, k)",
+        title_tr: "Kombinasyon — C(n, k)",
+        syntax_badge: "comb(n, k)",
+        keywords: "combination kombinasyon ncr binomial binom choose secme seçme alt kume küme olasilik olasılık",
+        formula_code: "n! / (k! * (n - k)!)",
+        what_en: "Counts the number of unordered ways to choose k elements from n distinct items, computed as an exact arbitrary-precision integer.",
+        what_tr: "n farklı eleman arasından sırasız k eleman seçmenin kaç farklı yolu olduğunu tam (sınırsız basamaklı) tamsayı olarak hesaplar.",
+        usage_en: "Type comb(n, k) (aliases: ncr(n, k), binomial(n, k)). Press Tab to jump between □ slots.",
+        usage_tr: "comb(n, k) yazın (alternatif: ncr(n, k), binomial(n, k)). □ kutuları arasında Tab ile geçebilirsiniz.",
+        template: "comb(□, □)",
+        example: "comb(10, 3)",
+    },
+    MathReferenceEntry {
+        id: "perm",
+        title_en: "Permutation — P(n, k)",
+        title_tr: "Permütasyon — P(n, k)",
+        syntax_badge: "perm(n, k)",
+        keywords: "permutation permutasyon permütasyon npr ordered arrangement siralama sıralama dizilis diziliş",
+        formula_code: "n! / (n - k)!",
+        what_en: "Counts the number of ordered arrangements of k elements chosen from n distinct items as an exact integer.",
+        what_tr: "n farklı elemandan seçilen k elemanın kaç farklı şekilde sıralanabileceğini tam tamsayı olarak hesaplar.",
+        usage_en: "Type perm(n, k) (alias: npr(n, k)) with non-negative integers n and k.",
+        usage_tr: "Negatif olmayan tamsayılarla perm(n, k) (veya npr(n, k)) yazın.",
+        template: "perm(□, □)",
+        example: "perm(10, 3)",
+    },
+    MathReferenceEntry {
+        id: "factorial",
+        title_en: "Factorial — n!",
+        title_tr: "Faktöriyel — n!",
+        syntax_badge: "n!",
+        keywords: "factorial faktoriyel faktöriyel bang carpim çarpım n!",
+        formula_code: "n! = n * (n - 1) * 1",
+        what_en: "Computes the exact product 1 · 2 · … · n for non-negative integers with built-in OOM protection.",
+        what_tr: "Negatif olmayan tamsayılar için 1 · 2 · … · n çarpımını bellek korumasıyla tam olarak hesaplar.",
+        usage_en: "Write n! or factorial(n). Example: 10! → 3,628,800.",
+        usage_tr: "n! veya factorial(n) yazın. Örnek: 10! → 3,628,800.",
+        template: "□!",
+        example: "10!",
+    },
+    MathReferenceEntry {
+        id: "derivative",
+        title_en: "Symbolic Derivative — d/dx",
+        title_tr: "Sembolik Türev — d/dx",
+        syntax_badge: "diff(f, x)",
+        keywords: "derivative turev türev diff differentiate calculus analiz egim eğim chain product quotient",
+        formula_code: "(d)/(dx) * f(x)",
+        what_en: "Computes the exact rule-based symbolic derivative with traceable EN/TR step-by-step explanations.",
+        what_tr: "Kural tabanlı tam sembolik türevi adım adım Türkçe/İngilizce açıklamalarla hesaplar.",
+        usage_en: "Type diff(expr, var) or diff(expr, var, n) for the n-th derivative.",
+        usage_tr: "diff(ifade, değişken) veya n. türev için diff(ifade, değişken, n) yazın.",
+        template: "diff(□, x)",
+        example: "diff(x^3 * sin(x), x)",
+    },
+    MathReferenceEntry {
+        id: "second_derivative",
+        title_en: "Higher-Order Derivative — d²/dx²",
+        title_tr: "Yüksek Mertebeden Türev — d²/dx²",
+        syntax_badge: "diff(f, x, n)",
+        keywords: "second derivative ikinci turev türev higher order curvature bukeylik büküm",
+        formula_code: "(d^2)/(dx^2) * f(x)",
+        what_en: "Differentiates an expression n times with respect to a variable, simplifying after each pass.",
+        what_tr: "Bir ifadenin bir değişkene göre n. mertebeden sembolik türevini her adımda sadeleştirerek hesaplar.",
+        usage_en: "Pass the derivative order as the 3rd argument: diff(expr, x, 2).",
+        usage_tr: "Türev mertebesini 3. parametre olarak verin: diff(ifade, x, 2).",
+        template: "diff(□, x, 2)",
+        example: "diff(x^4 + sin(x), x, 2)",
+    },
+    MathReferenceEntry {
+        id: "sqrt",
+        title_en: "Square Root & Radical Simplification",
+        title_tr: "Karekök ve Köklü Sadeleştirme",
+        syntax_badge: "sqrt(x)",
+        keywords: "square root karekok karekök radical koklu köklü sqrt denest rationalize",
+        formula_code: "sqrt(a + b*sqrt(c))",
+        what_en: "Extracts perfect squares, rationalizes denominators, denests nested radicals, and prints 20 guaranteed decimal digits.",
+        what_tr: "Tam kare çarpanları çıkarır, paydayı rasyonelleştirir, iç içe kökleri sadeleştirir ve 20 kesin ondalık basamak üretir.",
+        usage_en: "Type sqrt(x) or √x. Example: sqrt(8) + 2 → 2 + 2√2.",
+        usage_tr: "sqrt(x) veya √x yazın. Örnek: sqrt(8) + 2 → 2 + 2√2.",
+        template: "sqrt(□)",
+        example: "sqrt(8) + 2",
+    },
+    MathReferenceEntry {
+        id: "nthroot",
+        title_en: "Cube Root & n-th Root",
+        title_tr: "Küpkök ve n. Dereceden Kök",
+        syntax_badge: "nthroot(n, x)",
+        keywords: "nthroot cbrt cube root kupkok küpkök n-th root dereceden kok kök",
+        formula_code: "nthroot(n, x)",
+        what_en: "Represents and simplifies general n-th roots (and cube roots via cbrt(x)) in exact form.",
+        what_tr: "Genel n. dereceden kökleri (ve cbrt(x) ile küpkökleri) tam sembolik biçimde gösterir ve sadeleştirir.",
+        usage_en: "Type nthroot(n, x) or cbrt(x). First argument is the root index n.",
+        usage_tr: "nthroot(n, x) veya cbrt(x) yazın. İlk argüman kök derecesi n'dir.",
+        template: "nthroot(□, □)",
+        example: "nthroot(3, 27)",
+    },
+    MathReferenceEntry {
+        id: "solve",
+        title_en: "Solve Equation — Exact Roots",
+        title_tr: "Denklem Çöz — Tam Kökler",
+        syntax_badge: "lhs = rhs",
+        keywords: "solve equation denklem coz çöz quadratic linear kok kök roots discriminant",
+        formula_code: "a*x^2 + b*x + c = 0",
+        what_en: "Finds exact real or complex (ℂ) roots for linear, quadratic, factored, biquadratic, rational, radical, and absolute-value equations with extraneous-root checks.",
+        what_tr: "Doğrusal, ikinci derece, çarpanlı, rasyonel, köklü ve mutlak değerli denklemlerin tam gerçel/kompleks (ℂ) köklerini yabancı kök doğrulamasıyla bulur.",
+        usage_en: "Enter any equation directly (e.g. x^2 - 4*x + 2 = 0) and press Enter — MathRix classifies and solves it automatically.",
+        usage_tr: "Herhangi bir denklemi doğrudan yazın (örn. x^2 - 4*x + 2 = 0) ve Enter'a basın; MathRix otomatik sınıflandırıp çözer.",
+        template: "□ = 0",
+        example: "x^2 - 4*x + 2 = 0",
+    },
+    MathReferenceEntry {
+        id: "expand",
+        title_en: "Expand Polynomial / Binomial",
+        title_tr: "Açılım — Polinom & Binom",
+        syntax_badge: "expand(expr)",
+        keywords: "expand acilim açılım distribute binomial polynomial polinom carpma çarpma",
+        formula_code: "(a + b)^n",
+        what_en: "Distributes products and expands integer powers of sums into descending-degree canonical polynomial form.",
+        what_tr: "Çarpımları dağıtır ve toplamların tamsayı kuvvetlerini azalan dereceli polinom biçimine açar.",
+        usage_en: "Wrap any expression in expand(...) or click the Expand chip on any worksheet card.",
+        usage_tr: "İfadeyi expand(...) içine alın veya herhangi bir kartta 'Aç' çipine tıklayın.",
+        template: "expand(□)",
+        example: "expand((x + 2)^3)",
+    },
+    MathReferenceEntry {
+        id: "abs",
+        title_en: "Absolute Value — |x|",
+        title_tr: "Mutlak Değer — |x|",
+        syntax_badge: "abs(x)",
+        keywords: "absolute value mutlak deger değer modulus norm abs |x|",
+        formula_code: "abs(x)",
+        what_en: "Computes exact magnitude and solves absolute-value equations using verified sign case splits.",
+        what_tr: "Tam mutlak değer hesaplar ve mutlak değerli denklemleri işaret durumlarına ayırarak çözer.",
+        usage_en: "Write abs(expr). Example: abs(2*x - 3) = 5.",
+        usage_tr: "abs(ifade) yazın. Örnek: abs(2*x - 3) = 5.",
+        template: "abs(□)",
+        example: "abs(2*x - 3) = 5",
+    },
+    MathReferenceEntry {
+        id: "log",
+        title_en: "Logarithms — ln(x) & log(b, x)",
+        title_tr: "Logaritma — ln(x) ve log(b, x)",
+        syntax_badge: "log(b, x)",
+        keywords: "logarithm logaritma ln log10 base taban natural dogal doğal exp",
+        formula_code: "log(b, x) = ln(x) / ln(b)",
+        what_en: "Evaluates exact rational powers of logarithms (e.g. log(2, 64) = 6, ln(e^5) = 5) and high-precision ball decimals.",
+        what_tr: "Tam logaritmik kuvvetleri (örn. log(2, 64) = 6, ln(e^5) = 5) ve yüksek hassasiyetli kesin ondalıkları hesaplar.",
+        usage_en: "Use ln(x) for natural log, log(x) for base 10, or log(base, x) for any custom base.",
+        usage_tr: "Doğal logaritma için ln(x), 10 tabanı için log(x), özel taban için log(taban, x) kullanın.",
+        template: "log(□, □)",
+        example: "log(2, 64)",
+    },
+    MathReferenceEntry {
+        id: "polar",
+        title_en: "Polar Curves & Tangent Slope",
+        title_tr: "Kutupsal Eğriler ve Teğet Eğimi",
+        syntax_badge: "r = f(theta)",
+        keywords: "polar kutupsal cardioid kardioid rose theta aci açı slope egim eğim dy/dx plot grafik",
+        formula_code: "r = 1 + cos(theta)",
+        what_en: "Plots 2D polar curves (including negative r(θ) loops) and computes exact parametric tangent slope dy/dx.",
+        what_tr: "Negatif r(θ) kolları dahil 2D kutupsal eğrileri çizer ve tam parametrik teğet eğimini (dy/dx) hesaplar.",
+        usage_en: "Type r = f(theta) to plot immediately, or polar_slope(f(theta), theta) for exact dy/dx.",
+        usage_tr: "Hemen çizmek için r = f(theta), tam eğim için polar_slope(f(theta), theta) yazın.",
+        template: "r = □",
+        example: "r = 1 + cos(theta)",
+    },
+    MathReferenceEntry {
+        id: "trig",
+        title_en: "Exact Trigonometry — Degrees & Radians",
+        title_tr: "Tam Trigonometri — Derece ve Radyan",
+        syntax_badge: "sin(x), cos(x), tan(x)",
+        keywords: "trigonometry trigonometri sin cos tan degree derece radian radyan angle aci açı",
+        formula_code: "sin(x)^2 + cos(x)^2 = 1",
+        what_en: "Returns exact radical forms on the π/12 (15°) grid and respects Deg/Rad mode as well as explicit ° symbols.",
+        what_tr: "π/12 (15°) ızgarasında tam köklü sonuçlar üretir; Deg/Rad modunu ve açık ° işaretini gözetir.",
+        usage_en: "Type sin(30°), cos(pi/4), or tan(60°). Explicit ° works cleanly in both Deg and Rad modes.",
+        usage_tr: "sin(30°), cos(pi/4) veya tan(60°) yazın. Açık ° işareti hem Deg hem Rad modunda doğru çalışır.",
+        template: "sin(□)",
+        example: "sin(15°)",
+    },
+    MathReferenceEntry {
+        id: "huge_pow",
+        title_en: "Large Powers & Zero-OOM Size Guard",
+        title_tr: "Büyük Kuvvetler ve Sıfır Bellek Taşması",
+        syntax_badge: "a^b",
+        keywords: "power us üs exponent large number buyuk sayi büyük sayı oom size estimate",
+        formula_code: "2^(2^30)",
+        what_en: "Computes exact arbitrary-precision powers and automatically switches to an exact digit-count & leading-digits card when a power would exceed safe RAM limits.",
+        what_tr: "Sınırsız basamaklı tam kuvvetleri hesaplar; güvenli bellek sınırını aşacak dev kuvvetlerde çökmeden kesin basamak sayısı ve ilk basamakları gösterir.",
+        usage_en: "Type a^b using ^. Example: 2^(2^30) reports 323,228,497 digits instantaneously.",
+        usage_tr: "^ ile a^b yazın. Örnek: 2^(2^30) anında 323.228.497 basamak bilgisini verir.",
+        template: "(□)^(□)",
+        example: "2^(2^30)",
+    },
+];
+
+/// Searches [`MATH_REFERENCE`] using Turkish-aware case folding.
+pub(crate) fn search_math_reference(query: &str) -> Vec<&'static MathReferenceEntry> {
+    let folded = fold_turkish_search(query.trim());
+    MATH_REFERENCE
+        .iter()
+        .filter(|entry| entry.matches_folded(&folded))
+        .collect()
+}
+
+/// Category tab inside the collapsible 2D `MathView` visual math keypad.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum KeypadTab {
+    #[default]
+    Basic,
+    Algebra,
+    Calculus,
+    TrigPolar,
+}
+
+impl KeypadTab {
+    pub(crate) const ALL: [Self; 4] = [Self::Basic, Self::Algebra, Self::Calculus, Self::TrigPolar];
+
+    pub(crate) const fn label(self, lang: LangDto) -> &'static str {
+        match (self, lang) {
+            (Self::Basic, LangDto::En) => "Basic",
+            (Self::Basic, LangDto::Tr) => "Temel",
+            (Self::Algebra, LangDto::En) => "Algebra & Comb",
+            (Self::Algebra, LangDto::Tr) => "Cebir & Komb",
+            (Self::Calculus, LangDto::En) => "Calculus",
+            (Self::Calculus, LangDto::Tr) => "Analiz",
+            (Self::TrigPolar, LangDto::En) => "Trig & Polar",
+            (Self::TrigPolar, LangDto::Tr) => "Trigo & Kutupsal",
+        }
+    }
+
+    pub(crate) const fn keys(self) -> &'static [KeypadKey] {
+        match self {
+            Self::Basic => BASIC_KEYS,
+            Self::Algebra => ALGEBRA_KEYS,
+            Self::Calculus => CALCULUS_KEYS,
+            Self::TrigPolar => TRIG_POLAR_KEYS,
+        }
+    }
+}
+
+/// A single 2D `MathView`-rendered button in the collapsible visual keypad.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeypadKey {
+    /// Expression parsed and rendered as a real 2D `MathView` on the keycap face.
+    pub(crate) display_code: &'static str,
+    /// Template inserted into `ExprInput` (auto-selecting the first `□` slot!).
+    pub(crate) template: &'static str,
+    pub(crate) caption_en: &'static str,
+    pub(crate) caption_tr: &'static str,
+}
+
+impl KeypadKey {
+    pub(crate) const fn caption(&self, lang: LangDto) -> &'static str {
+        match lang {
+            LangDto::En => self.caption_en,
+            LangDto::Tr => self.caption_tr,
+        }
+    }
+}
+
+const BASIC_KEYS: &[KeypadKey] = &[
+    KeypadKey {
+        display_code: "(□)/(□)",
+        template: "(□)/(□)",
+        caption_en: "Fraction",
+        caption_tr: "Kesir",
+    },
+    KeypadKey {
+        display_code: "sqrt(□)",
+        template: "sqrt(□)",
+        caption_en: "Square root",
+        caption_tr: "Karekök",
+    },
+    KeypadKey {
+        display_code: "cbrt(□)",
+        template: "cbrt(□)",
+        caption_en: "Cube root",
+        caption_tr: "Küpkök",
+    },
+    KeypadKey {
+        display_code: "x^□",
+        template: "□^□",
+        caption_en: "Power",
+        caption_tr: "Üs",
+    },
+    KeypadKey {
+        display_code: "abs(□)",
+        template: "abs(□)",
+        caption_en: "Absolute",
+        caption_tr: "Mutlak",
+    },
+    KeypadKey {
+        display_code: "pi",
+        template: "pi",
+        caption_en: "Pi",
+        caption_tr: "Pi",
+    },
+    KeypadKey {
+        display_code: "e",
+        template: "e",
+        caption_en: "Euler e",
+        caption_tr: "Euler e",
+    },
+    KeypadKey {
+        display_code: "(□)",
+        template: "(□)",
+        caption_en: "Group",
+        caption_tr: "Parantez",
+    },
+];
+
+const ALGEBRA_KEYS: &[KeypadKey] = &[
+    KeypadKey {
+        display_code: "□ = 0",
+        template: "□ = 0",
+        caption_en: "Equation",
+        caption_tr: "Denklem",
+    },
+    KeypadKey {
+        display_code: "expand(□)",
+        template: "expand(□)",
+        caption_en: "Expand",
+        caption_tr: "Açılım",
+    },
+    KeypadKey {
+        display_code: "□!",
+        template: "□!",
+        caption_en: "Factorial",
+        caption_tr: "Faktöriyel",
+    },
+    KeypadKey {
+        display_code: "C(n, k)",
+        template: "comb(□, □)",
+        caption_en: "Comb",
+        caption_tr: "Kombinasyon",
+    },
+    KeypadKey {
+        display_code: "P(n, k)",
+        template: "perm(□, □)",
+        caption_en: "Perm",
+        caption_tr: "Permütasyon",
+    },
+    KeypadKey {
+        display_code: "log(□)",
+        template: "log(□)",
+        caption_en: "Log₁₀",
+        caption_tr: "Log₁₀",
+    },
+    KeypadKey {
+        display_code: "ln(□)",
+        template: "ln(□)",
+        caption_en: "Nat Log",
+        caption_tr: "Doğal Log",
+    },
+    KeypadKey {
+        display_code: "log_b(□)",
+        template: "log(□, □)",
+        caption_en: "Log base",
+        caption_tr: "Tabanlı Log",
+    },
+];
+
+const CALCULUS_KEYS: &[KeypadKey] = &[
+    KeypadKey {
+        display_code: "(d)/(dx)",
+        template: "diff(□, x)",
+        caption_en: "Derivative",
+        caption_tr: "Türev",
+    },
+    KeypadKey {
+        display_code: "(d^2)/(dx^2)",
+        template: "diff(□, x, 2)",
+        caption_en: "2nd Deriv",
+        caption_tr: "2. Türev",
+    },
+    KeypadKey {
+        display_code: "(dy)/(dx)",
+        template: "polar_slope(□, theta)",
+        caption_en: "Polar slope",
+        caption_tr: "Kutupsal eğim",
+    },
+    KeypadKey {
+        display_code: "nthroot(□, □)",
+        template: "nthroot(□, □)",
+        caption_en: "n-th root",
+        caption_tr: "n. Kök",
+    },
+    KeypadKey {
+        display_code: "x^2",
+        template: "^2",
+        caption_en: "Square",
+        caption_tr: "Kare",
+    },
+    KeypadKey {
+        display_code: "e^□",
+        template: "exp(□)",
+        caption_en: "Exp",
+        caption_tr: "Üstel",
+    },
+];
+
+const TRIG_POLAR_KEYS: &[KeypadKey] = &[
+    KeypadKey {
+        display_code: "sin(□)",
+        template: "sin(□)",
+        caption_en: "Sine",
+        caption_tr: "Sinüs",
+    },
+    KeypadKey {
+        display_code: "cos(□)",
+        template: "cos(□)",
+        caption_en: "Cosine",
+        caption_tr: "Kosinüs",
+    },
+    KeypadKey {
+        display_code: "tan(□)",
+        template: "tan(□)",
+        caption_en: "Tangent",
+        caption_tr: "Tanjant",
+    },
+    KeypadKey {
+        display_code: "□°",
+        template: "°",
+        caption_en: "Degrees",
+        caption_tr: "Derece",
+    },
+    KeypadKey {
+        display_code: "theta",
+        template: "theta",
+        caption_en: "Theta",
+        caption_tr: "Teta",
+    },
+    KeypadKey {
+        display_code: "r = f(theta)",
+        template: "r = □",
+        caption_en: "Polar curve",
+        caption_tr: "Kutupsal eğri",
+    },
+    KeypadKey {
+        display_code: "pi/6",
+        template: "pi/6",
+        caption_en: "30° rad",
+        caption_tr: "30° rad",
+    },
+    KeypadKey {
+        display_code: "pi/4",
+        template: "pi/4",
+        caption_en: "45° rad",
+        caption_tr: "45° rad",
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use mathrix_editor::MathViewCache;
+    use mathrix_mathlayout::ColorRole;
+    use mathrix_syntax::ParseConfig;
+
+    use super::*;
+
+    #[test]
+    fn turkish_and_english_reference_queries_hit_expected_entries() {
+        let cases = [
+            ("kombinasyon", "comb"),
+            ("combination", "comb"),
+            ("permütasyon", "perm"),
+            ("permutasyon", "perm"),
+            ("faktöriyel", "factorial"),
+            ("türev", "derivative"),
+            ("karekök", "sqrt"),
+            ("kutupsal", "polar"),
+            ("denklem", "solve"),
+            ("logaritma", "log"),
+        ];
+        for (query, expected_id) in cases {
+            let hits = search_math_reference(query);
+            assert!(
+                hits.iter().any(|e| e.id == expected_id),
+                "query `{query}` should match reference `{expected_id}`, got {:?}",
+                hits.iter().map(|e| e.id).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn all_reference_formulas_and_keypad_keycaps_render_valid_2d_math_boxes() {
+        let mut cache = MathViewCache::new();
+        let cfg = ParseConfig::default();
+
+        for entry in MATH_REFERENCE {
+            let fbox = cache
+                .layout_code(entry.formula_code, &cfg, 22.0, ColorRole::Exact)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "reference `{}` formula `{}` failed 2D layout",
+                        entry.id, entry.formula_code
+                    )
+                });
+            assert!(
+                fbox.is_geometrically_valid(),
+                "invalid formula MathBox for `{}`",
+                entry.id
+            );
+
+            let tbox = cache
+                .layout_code(entry.template, &cfg, 18.0, ColorRole::Ink)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "reference `{}` template `{}` failed 2D layout",
+                        entry.id, entry.template
+                    )
+                });
+            assert!(
+                tbox.is_geometrically_valid(),
+                "invalid template MathBox for `{}`",
+                entry.id
+            );
+        }
+
+        for tab in KeypadTab::ALL {
+            for key in tab.keys() {
+                let kbox = cache
+                    .layout_code(key.display_code, &cfg, 17.0, ColorRole::Ink)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "keypad key `{}` (display `{}`) failed 2D layout",
+                            key.caption_en, key.display_code
+                        )
+                    });
+                assert!(
+                    kbox.is_geometrically_valid(),
+                    "invalid keycap MathBox for `{}`",
+                    key.caption_en
+                );
+            }
+        }
+    }
+}

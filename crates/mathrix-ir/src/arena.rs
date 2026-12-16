@@ -99,6 +99,10 @@ pub enum BuiltinFn {
     LogBase,
     /// Factorial `n!`.
     Factorial,
+    /// Binomial coefficient / combination `comb(n, k) = C(n, k)`.
+    Comb,
+    /// Ordered k-permutation `perm(n, k) = P(n, k)`.
+    Perm,
     /// Symbolic differentiation `diff(expr, var)`.
     Diff,
     /// Explicit expansion request `expand(expr)`.
@@ -120,6 +124,8 @@ impl BuiltinFn {
             Self::Ln => "ln",
             Self::Log10 | Self::LogBase => "log",
             Self::Factorial => "factorial",
+            Self::Comb => "comb",
+            Self::Perm => "perm",
             Self::Diff => "diff",
             Self::Expand => "expand",
             Self::Simplify => "simplify",
@@ -144,6 +150,8 @@ impl BuiltinFn {
             ("log" | "log10", 1) => Some(Self::Log10),
             ("log", 2) => Some(Self::LogBase),
             ("factorial", 1) => Some(Self::Factorial),
+            ("comb" | "ncr" | "binomial", 2) => Some(Self::Comb),
+            ("perm" | "npr", 2) => Some(Self::Perm),
             ("diff", 2 | 3) => Some(Self::Diff),
             ("expand", 1) => Some(Self::Expand),
             ("simplify", 1) => Some(Self::Simplify),

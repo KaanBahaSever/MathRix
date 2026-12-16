@@ -231,6 +231,22 @@ pub fn to_svg(math_box: &MathBox, fg_hex: &str, op_hex: &str) -> String {
                     r#"  <path d="{d}" fill="none" stroke="{color}" stroke-width="{stroke_width:.2}" stroke-linecap="round" stroke-linejoin="round"/>"#
                 );
             }
+            LayoutItem::SlotBox {
+                x,
+                y,
+                width,
+                height,
+                stroke_width,
+                role,
+            } => {
+                let color = resolve_color(*role);
+                let px = x + pad;
+                let py = y + pad;
+                let _ = writeln!(
+                    out,
+                    r#"  <rect x="{px:.2}" y="{py:.2}" width="{width:.2}" height="{height:.2}" rx="2.5" fill="none" stroke="{color}" stroke-width="{stroke_width:.2}" stroke-dasharray="2.2 1.6"/>"#
+                );
+            }
         }
     }
 
@@ -541,6 +557,31 @@ impl LayoutCtx<'_> {
     }
 
     fn layout_symbol_name(&self, name: &str, style: MathStyle) -> MathBox {
+        // Render fillable placeholder slot `□` (U+25A1) as a crisp accented template box so both
+        // live 2D previews and 2D keypad buttons display publication-grade empty slots.
+        if name == "\u{25A1}" {
+            let fs = self.style_fs(style);
+            let box_w = (fs * 0.62).max(7.0);
+            let box_h = (fs * 0.68).max(8.0);
+            let ascent = (box_h * 0.90).max(6.0);
+            let descent = (box_h - ascent).max(0.08 * fs);
+            let pad_x = (fs * 0.08).max(1.0);
+            let stroke_w = (fs * 0.065).max(1.0);
+            return MathBox {
+                width: box_w + pad_x * 2.0,
+                ascent,
+                descent,
+                items: vec![LayoutItem::SlotBox {
+                    x: pad_x,
+                    y: 0.0,
+                    width: box_w,
+                    height: box_h,
+                    stroke_width: stroke_w,
+                    role: ColorRole::Accent,
+                }],
+            };
+        }
+
         // Handle explicit `base_sub` notation (e.g. `x_1`, `v_0`, `theta_2`) as real lowered
         // subscripts, as well as Greek display aliases (`theta` -> `θ`, `alpha` -> `α`, etc.).
         if let Some((base_raw, sub_raw)) = name.split_once('_')
@@ -1020,6 +1061,9 @@ fn is_roman_operator_name(name: &str) -> bool {
             | "expand"
             | "simplify"
             | "factor"
+            | "comb"
+            | "perm"
+            | "polar_slope"
             | "sqrt"
             | "cbrt"
             | "nthroot"

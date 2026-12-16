@@ -868,17 +868,64 @@ impl Rule for BuiltinEvalRule {
                 }
             }
             (mathrix_ir::BuiltinFn::Factorial, [x]) => {
-                if let Node::Integer(n) = cx.arena.get(*x).clone()
-                    && let Some(nv) = n.to_u32()
-                    && nv <= 10_000
-                {
-                    let mut acc = Integer::one();
-                    for i in 2..=nv {
-                        cx.tick()?;
-                        acc = acc * Integer::from(i);
+                if let Node::Integer(n) = cx.arena.get(*x).clone() {
+                    if n.is_negative() {
+                        let u = cx.arena.constant(Constant::Undefined)?;
+                        return Ok(Some(Rewrite::simple(u, "arith.fold_mul")));
                     }
-                    let after = cx.arena.int(acc)?;
-                    return Ok(Some(Rewrite::simple(after, "arith.fold_mul")));
+                    if let Some(nv) = n.to_u32()
+                        && nv <= 10_000
+                    {
+                        let mut acc = Integer::one();
+                        for i in 2..=nv {
+                            cx.tick()?;
+                            acc = acc * Integer::from(i);
+                        }
+                        let after = cx.arena.int(acc)?;
+                        return Ok(Some(Rewrite::simple(after, "arith.fold_mul")));
+                    }
+                }
+            }
+            (mathrix_ir::BuiltinFn::Comb, [n_id, k_id]) => {
+                let n_node = cx.arena.get(*n_id).clone();
+                let k_node = cx.arena.get(*k_id).clone();
+                match (n_node, k_node) {
+                    (Node::Rational(_), _) | (_, Node::Rational(_)) => {
+                        let u = cx.arena.constant(Constant::Undefined)?;
+                        return Ok(Some(Rewrite::simple(u, "arith.comb")));
+                    }
+                    (Node::Integer(n), Node::Integer(_)) if n.is_negative() => {
+                        let u = cx.arena.constant(Constant::Undefined)?;
+                        return Ok(Some(Rewrite::simple(u, "arith.comb")));
+                    }
+                    (Node::Integer(n), Node::Integer(k)) => {
+                        if let Some(val) = eval_exact_comb(&n, &k, Some(cx))? {
+                            let after = cx.arena.int(val)?;
+                            return Ok(Some(Rewrite::simple(after, "arith.comb")));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (mathrix_ir::BuiltinFn::Perm, [n_id, k_id]) => {
+                let n_node = cx.arena.get(*n_id).clone();
+                let k_node = cx.arena.get(*k_id).clone();
+                match (n_node, k_node) {
+                    (Node::Rational(_), _) | (_, Node::Rational(_)) => {
+                        let u = cx.arena.constant(Constant::Undefined)?;
+                        return Ok(Some(Rewrite::simple(u, "arith.perm")));
+                    }
+                    (Node::Integer(n), Node::Integer(_)) if n.is_negative() => {
+                        let u = cx.arena.constant(Constant::Undefined)?;
+                        return Ok(Some(Rewrite::simple(u, "arith.perm")));
+                    }
+                    (Node::Integer(n), Node::Integer(k)) => {
+                        if let Some(val) = eval_exact_perm(&n, &k, Some(cx))? {
+                            let after = cx.arena.int(val)?;
+                            return Ok(Some(Rewrite::simple(after, "arith.perm")));
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -919,4 +966,101 @@ fn exact_log_integer(n: &Integer, base: &Integer) -> Option<i64> {
         }
     }
     if cur.is_one() { Some(k) } else { None }
+}
+
+/// Maximum estimated result bit-length for exact `comb(n, k)` / `perm(n, k)` folding (~300k digits)
+/// so inputs like `comb(10^9, 5*10^8)` never OOM the worker and remain cleanly symbolic.
+const MAX_COMB_PERM_BITS: f64 = 1_000_000.0;
+const MAX_COMB_STEPS: u64 = 100_000;
+const MAX_PERM_STEPS: u64 = 50_000;
+
+/// Evaluates exact `comb(n, k)` for `n >= 0` using the multiplicative recurrence with OOM bit guard.
+/// Returns `Ok(None)` when the exact result would exceed the safe bit/iteration ceiling.
+pub(crate) fn eval_exact_comb(
+    n: &Integer,
+    k: &Integer,
+    mut cx: Option<&mut RewriteCtx<'_>>,
+) -> Result<Option<Integer>, Interrupted> {
+    if n.is_negative() {
+        return Ok(None);
+    }
+    if k.is_negative() || k > n {
+        return Ok(Some(Integer::zero()));
+    }
+    let n_minus_k = n - k;
+    let r = if k <= &n_minus_k { k } else { &n_minus_k };
+    if r.is_zero() {
+        return Ok(Some(Integer::one()));
+    }
+    if r.is_one() {
+        return Ok(Some(n.clone()));
+    }
+    let Some(r_u64) = r.to_u64() else {
+        return Ok(None);
+    };
+    if r_u64 > MAX_COMB_STEPS {
+        return Ok(None);
+    }
+    // Conservative binary-entropy bit-length bound: `log2(C(n, r)) <= r * log2(e * n / r)`.
+    let n_bits = n.bit_len() as f64;
+    let r_f = r_u64 as f64;
+    let est_bits = r_f * (n_bits - r_f.log2() + std::f64::consts::LOG2_E).max(1.0);
+    if !est_bits.is_finite() || est_bits > MAX_COMB_PERM_BITS {
+        return Ok(None);
+    }
+
+    let base_minus_r = n - r;
+    let mut acc = Integer::one();
+    for i in 1..=r_u64 {
+        if let Some(rcx) = cx.as_deref_mut() {
+            rcx.tick()?;
+        }
+        let step_i = Integer::from(i);
+        let num = &base_minus_r + &step_i;
+        let prod = acc * num;
+        acc = &prod / &step_i;
+    }
+    Ok(Some(acc))
+}
+
+/// Evaluates exact `perm(n, k)` for `n >= 0` with OOM bit/step guard.
+/// Returns `Ok(None)` when the exact result would exceed the safe bit/iteration ceiling.
+pub(crate) fn eval_exact_perm(
+    n: &Integer,
+    k: &Integer,
+    mut cx: Option<&mut RewriteCtx<'_>>,
+) -> Result<Option<Integer>, Interrupted> {
+    if n.is_negative() {
+        return Ok(None);
+    }
+    if k.is_negative() || k > n {
+        return Ok(Some(Integer::zero()));
+    }
+    if k.is_zero() {
+        return Ok(Some(Integer::one()));
+    }
+    if k.is_one() {
+        return Ok(Some(n.clone()));
+    }
+    let Some(k_u64) = k.to_u64() else {
+        return Ok(None);
+    };
+    if k_u64 > MAX_PERM_STEPS {
+        return Ok(None);
+    }
+    let est_bits = (k_u64 as f64) * (n.bit_len().max(1) as f64);
+    if !est_bits.is_finite() || est_bits > MAX_COMB_PERM_BITS {
+        return Ok(None);
+    }
+
+    let mut acc = Integer::one();
+    for i in 0..k_u64 {
+        if let Some(rcx) = cx.as_deref_mut() {
+            rcx.tick()?;
+        }
+        let step_i = Integer::from(i);
+        let factor = n - &step_i;
+        acc = acc * factor;
+    }
+    Ok(Some(acc))
 }

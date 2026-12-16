@@ -158,6 +158,21 @@ pub enum LayoutItem {
         /// Semantic color role.
         role: ColorRole,
     },
+    /// Interactive fillable template placeholder box (`□`) painted with subtle accented border.
+    SlotBox {
+        /// Left x-coordinate (pixels).
+        x: f32,
+        /// Top y-coordinate (pixels).
+        y: f32,
+        /// Box width (pixels).
+        width: f32,
+        /// Box height (pixels).
+        height: f32,
+        /// Border stroke thickness (pixels).
+        stroke_width: f32,
+        /// Semantic color role.
+        role: ColorRole,
+    },
 }
 
 impl LayoutItem {
@@ -166,7 +181,8 @@ impl LayoutItem {
         match self {
             Self::GlyphRun { x, y, .. }
             | Self::RuleRect { x, y, .. }
-            | Self::StretchyDelim { x, y, .. } => {
+            | Self::StretchyDelim { x, y, .. }
+            | Self::SlotBox { x, y, .. } => {
                 *x += dx;
                 *y += dy;
             }
@@ -202,6 +218,13 @@ impl LayoutItem {
                 ..
             }
             | Self::StretchyDelim {
+                x,
+                y,
+                width,
+                height,
+                ..
+            }
+            | Self::SlotBox {
                 x,
                 y,
                 width,
@@ -327,6 +350,14 @@ impl MathBox {
                     }
                 }
                 LayoutItem::StretchyDelim {
+                    x,
+                    y,
+                    width,
+                    height,
+                    stroke_width,
+                    ..
+                }
+                | LayoutItem::SlotBox {
                     x,
                     y,
                     width,

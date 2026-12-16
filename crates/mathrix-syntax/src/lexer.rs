@@ -141,6 +141,18 @@ pub(crate) fn lex(src: &str, cfg: ParseConfig) -> Vec<Token> {
             continue;
         }
 
+        // Fillable 2D template placeholder slot `□` (U+25A1) lexes as a standalone identifier
+        // so templates like `(□)/(□)`, `sqrt(□)`, and `comb(□, □)` parse cleanly for live 2D preview.
+        if ch == '\u{25A1}' {
+            i += ch.len_utf8();
+            out.push(Token {
+                kind: TokenKind::Ident("\u{25A1}".to_owned()),
+                span: Span::new(start as u32, i as u32),
+                had_whitespace,
+            });
+            continue;
+        }
+
         // Identifiers (Unicode XID start, including Greek letters; allows `_` and digit/subscript
         // continuation).
         if ch == '_' || is_xid_start(ch) {

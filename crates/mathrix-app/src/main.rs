@@ -11,6 +11,7 @@
 mod i18n;
 mod input;
 mod persistence;
+mod reference;
 mod theme_adapter;
 mod worker_bridge;
 mod workspace;
