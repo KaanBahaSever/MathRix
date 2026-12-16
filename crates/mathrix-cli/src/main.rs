@@ -39,6 +39,7 @@ enum Commands {
     /// Evaluate an expression to exact form, guaranteed decimal digits, and optional steps.
     Eval {
         /// Mathematical expression in canonical MathRix syntax (always `.` decimal mark).
+        #[arg(allow_negative_numbers = true)]
         expr: String,
         #[command(flatten)]
         common: CommonArgs,
@@ -46,8 +47,10 @@ enum Commands {
     /// Verify equivalence of two expressions (`verify <lhs> <rhs>` or `verify "<lhs> == <rhs>"`).
     Verify {
         /// Left-hand side expression, or a single `"lhs == rhs"` claim.
+        #[arg(allow_negative_numbers = true)]
         lhs: String,
         /// Optional right-hand side expression (omit when passing `"lhs == rhs"`).
+        #[arg(allow_negative_numbers = true)]
         rhs: Option<String>,
         #[command(flatten)]
         common: CommonArgs,

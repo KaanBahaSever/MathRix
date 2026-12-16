@@ -5,8 +5,9 @@ use mathrix_steps::{Assume, RuleId, StepLevel, Template};
 use smallvec::SmallVec;
 
 use crate::helpers::{
-    MAX_BINOMIAL_EXP, MAX_FOLD_POW_BITS, as_rational, intern_rational, is_provably_nonnegative,
-    is_provably_nonzero, rebuild_term, split_base_and_exp, split_coeff_and_base,
+    MAX_BINOMIAL_EXP, MAX_FOLD_POW_BITS, as_rational, intern_rational, is_half,
+    is_provably_nonnegative, is_provably_nonzero, rebuild_term, split_base_and_exp,
+    split_coeff_and_base,
 };
 
 /// Folds exact numerical terms inside `Add`, drops `0`, combines like terms (`x + x → 2x`),
@@ -182,7 +183,7 @@ impl Rule for SimplifyMulRule {
             }
         }
 
-        let combined_bases = base_groups.iter().any(|(_, exps)| exps.len() > 1);
+        let mut combined_bases = base_groups.iter().any(|(_, exps)| exps.len() > 1);
         let folded_numeric = num_count > 1 || had_one;
 
         let mut out_factors: Vec<ExprId> = Vec::with_capacity(base_groups.len() + 1);
@@ -225,6 +226,38 @@ impl Rule for SimplifyMulRule {
                     out_factors.push(cx.arena.pow(base, exp_sum)?);
                 }
             }
+        }
+
+        // Combine distinct positive-integer square roots `sqrt(a) * sqrt(b) -> sqrt(a * b)`
+        // (valid in both ℝ and ℂ because `a, b > 0`), guarded by `MAX_FOLD_POW_BITS`.
+        let mut pos_sqrt_indices: Vec<(usize, Integer)> = Vec::new();
+        let mut total_sqrt_bits: u64 = 0;
+        for (idx, &f) in out_factors.iter().enumerate() {
+            if let Node::Pow(b, ex) = cx.arena.get(f)
+                && is_half(cx.arena, *ex)
+                && let Node::Integer(n) = cx.arena.get(*b)
+                && *n > 1i64
+            {
+                total_sqrt_bits = total_sqrt_bits.saturating_add(n.bit_len() as u64);
+                pos_sqrt_indices.push((idx, n.clone()));
+            }
+        }
+        if pos_sqrt_indices.len() >= 2 && total_sqrt_bits <= MAX_FOLD_POW_BITS {
+            let mut rad_prod = Integer::one();
+            for (_, n) in &pos_sqrt_indices {
+                rad_prod = &rad_prod * n;
+            }
+            let mut merged: Vec<ExprId> =
+                Vec::with_capacity(out_factors.len() - pos_sqrt_indices.len() + 1);
+            for (idx, &f) in out_factors.iter().enumerate() {
+                if !pos_sqrt_indices.iter().any(|(i, _)| *i == idx) {
+                    merged.push(f);
+                }
+            }
+            let rad_id = cx.arena.int(rad_prod)?;
+            merged.push(cx.arena.sqrt(rad_id)?);
+            out_factors = merged;
+            combined_bases = true;
         }
 
         out_factors.sort_by(|&a, &b| cx.arena.cmp(cx.syms, a, b));
@@ -283,9 +316,11 @@ impl Rule for SimplifyPowRule {
         // Exponent is 0.
         if let Some(q_exp) = as_rational(cx.arena, exp) {
             if q_exp.is_zero() {
-                let is_indeterminate_base =
-                    matches!(cx.arena.get(base), Node::Constant(Constant::Infinity))
-                        || as_rational(cx.arena, base).is_some_and(|q| q.is_zero());
+                let (_, base_factors) = split_coeff_and_base(cx.arena, base);
+                let is_indeterminate_base = base_factors
+                    .iter()
+                    .any(|&f| matches!(cx.arena.get(f), Node::Constant(Constant::Infinity)))
+                    || as_rational(cx.arena, base).is_some_and(|q| q.is_zero());
                 if is_indeterminate_base {
                     let u = cx.arena.constant(Constant::Undefined)?;
                     return Ok(Some(Rewrite::simple(u, "arith.fold_pow")));
@@ -529,11 +564,45 @@ impl Rule for BuiltinEvalRule {
         let Node::Apply(mathrix_ir::Func::Builtin(bf), args) = cx.arena.get(e).clone() else {
             return Ok(None);
         };
+        // Propagate `Undefined` through every built-in function call (e.g. `sin(1/0) -> undefined`).
+        if args
+            .iter()
+            .any(|&a| matches!(cx.arena.get(a), Node::Constant(Constant::Undefined)))
+        {
+            let u = cx.arena.constant(Constant::Undefined)?;
+            return Ok(Some(Rewrite::simple(u, "arith.fold_pow")));
+        }
         match (bf, args.as_ref()) {
             (mathrix_ir::BuiltinFn::Abs, [x]) => {
                 if let Some(q) = as_rational(cx.arena, *x) {
                     let after = intern_rational(cx.arena, q.abs())?;
                     return Ok(Some(Rewrite::simple(after, "arith.fold_mul")));
+                }
+                // `abs(abs(u)) -> abs(u)` (sound in both ℝ and ℂ).
+                if matches!(
+                    cx.arena.get(*x),
+                    Node::Apply(mathrix_ir::Func::Builtin(mathrix_ir::BuiltinFn::Abs), _)
+                ) {
+                    return Ok(Some(Rewrite::simple(*x, "arith.fold_mul")));
+                }
+                // `abs(-u) -> abs(u)` and `abs(c * u) -> |c| * abs(u)` for negative rational `c`
+                // (sound in both ℝ and ℂ because `|c * z| = |c| * |z|` for real `c`).
+                if matches!(cx.arena.get(*x), Node::Mul(_)) {
+                    let (coeff, base) = split_coeff_and_base(cx.arena, *x);
+                    if coeff.is_negative() && !base.is_empty() {
+                        let inner = rebuild_term(cx.arena, cx.syms, Rational::one(), base)?;
+                        let abs_inner = cx
+                            .arena
+                            .apply_builtin(mathrix_ir::BuiltinFn::Abs, vec![inner])?;
+                        let abs_c = coeff.abs();
+                        let after = if abs_c.is_one() {
+                            abs_inner
+                        } else {
+                            let c_id = intern_rational(cx.arena, abs_c)?;
+                            cx.arena.mul(vec![c_id, abs_inner])?
+                        };
+                        return Ok(Some(Rewrite::simple(after, "arith.fold_mul")));
+                    }
                 }
             }
             (mathrix_ir::BuiltinFn::Exp, [x]) => {
@@ -564,6 +633,13 @@ impl Rule for BuiltinEvalRule {
                     && as_rational(cx.arena, exp).is_some()
                 {
                     return Ok(Some(Rewrite::simple(exp, "arith.fold_pow")));
+                }
+                if let Node::Apply(mathrix_ir::Func::Builtin(mathrix_ir::BuiltinFn::Exp), e_args) =
+                    cx.arena.get(*x).clone()
+                    && e_args.len() == 1
+                    && as_rational(cx.arena, e_args[0]).is_some()
+                {
+                    return Ok(Some(Rewrite::simple(e_args[0], "arith.fold_pow")));
                 }
             }
             (mathrix_ir::BuiltinFn::Log10, [x]) => {

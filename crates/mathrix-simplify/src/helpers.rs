@@ -134,6 +134,7 @@ pub(crate) fn extract_perfect_power_factor(n: &Integer, k: u32) -> (Integer, Int
     }
 
     let mut outer = Integer::one();
+    let mut leftover_prod = Integer::one();
     let mut rem = n.clone();
     let mut p = 2i64;
     let limit = 10_000i64;
@@ -149,25 +150,28 @@ pub(crate) fn extract_perfect_power_factor(n: &Integer, k: u32) -> (Integer, Int
             rem = &rem / &p_int;
             count += 1;
         }
-        let groups = count / k;
-        let leftover = count % k;
-        if groups > 0 {
-            outer = outer * p_int.pow_u32(groups);
-        }
-        if leftover > 0 {
-            rem = rem * p_int.pow_u32(leftover);
-        }
-        // Check if remaining cofactor is itself a perfect k-th power.
-        if count > 0
-            && !rem.is_one()
-            && let Ok((r, true)) = rem.integer_root(k)
-        {
-            outer = outer * r;
-            rem = Integer::one();
-            break;
+        if count > 0 {
+            let groups = count / k;
+            let leftover = count % k;
+            if groups > 0 {
+                outer = outer * p_int.pow_u32(groups);
+            }
+            if leftover > 0 {
+                leftover_prod = leftover_prod * p_int.pow_u32(leftover);
+            }
+            // Check if the unfactored cofactor `rem` is itself a perfect k-th power.
+            // Keeping `leftover_prod` separate ensures e.g. `2 * 10007^2` exposes `rem = 10007^2`
+            // right after dividing out `p = 2`.
+            if !rem.is_one()
+                && let Ok((r, true)) = rem.integer_root(k)
+            {
+                outer = outer * r;
+                rem = Integer::one();
+                break;
+            }
         }
         p = if p == 2 { 3 } else { p + 2 };
     }
 
-    (outer, rem)
+    (outer, leftover_prod * rem)
 }
