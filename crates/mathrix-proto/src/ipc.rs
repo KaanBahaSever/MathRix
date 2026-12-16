@@ -172,6 +172,12 @@ pub enum RequestBody {
     Replay {
         log: SessionLogDto,
     },
+    /// Differentiate `input` symbolically with respect to `var` (Sprint 2, append-only).
+    Diff {
+        input: String,
+        var: String,
+        opts: EvalOpts,
+    },
 }
 
 /// Internal worker response envelope.
@@ -282,4 +288,7 @@ pub struct ResultDto {
     pub verification: Option<VerificationDto>,
     pub meta: MetaDto,
     pub diagnostics: Vec<DiagnosticDto>,
+    /// Set to `true` when calculus encountered degree-mode trig (`sin(x)` with `AngleMode::Degree`)
+    /// so the UI can surface the calm one-line "Switch to radians" chip (ADR-0008).
+    pub degree_calculus_hint: bool,
 }

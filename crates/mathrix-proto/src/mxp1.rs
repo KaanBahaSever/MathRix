@@ -447,8 +447,8 @@ mod tests {
     }
 
     #[test]
-    fn scene_kind_has_all_20_canonical_variants() {
-        assert_eq!(SceneKind::ALL.len(), 20);
+    fn scene_kind_has_all_21_canonical_variants() {
+        assert_eq!(SceneKind::ALL.len(), 21);
         let serialized = serde_json::to_string(&SceneKind::Frenet3D).unwrap();
         assert_eq!(serialized, "\"frenet_3d\"");
         let back: SceneKind = serde_json::from_str(&serialized).unwrap();
@@ -460,6 +460,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&SceneKind::ModularEC).unwrap(),
             "\"modular_ec\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SceneKind::Polar2D).unwrap(),
+            "\"polar_2d\""
         );
     }
 }

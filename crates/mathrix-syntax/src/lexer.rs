@@ -5,7 +5,7 @@ use unicode_ident::{is_xid_continue, is_xid_start};
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DecimalMark {
     /// `.` is the decimal mark and `,` separates function arguments.
-    /// Mandatory for Code Mode, CLI, MCP, and `.mxw` worksheets.
+    /// Mandatory for Code Mode, CLI, MCP, and `.mathrix` worksheets.
     #[default]
     Dot,
     /// `,` is the decimal mark and `;` separates function arguments (GUI linear input only).

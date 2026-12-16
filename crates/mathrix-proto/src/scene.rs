@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Canonical 20-variant visualization scene catalog shared by `mathrix-plot`,
+/// Canonical 21-variant visualization scene catalog shared by `mathrix-plot`,
 /// `mathrix-scenes`, `mathrix-mcp` (`render_plot_scene`), and the curriculum map.
 ///
 /// Postcard append-only rule: only append new variants at the end.
@@ -32,11 +32,13 @@ pub enum SceneKind {
     PdeGridAnim,
     LpPolytope,
     ConvexEpigraph,
+    #[serde(rename = "polar_2d")]
+    Polar2D,
 }
 
 impl SceneKind {
-    /// Returns all 20 canonical scene kinds in contract order.
-    pub const ALL: [Self; 20] = [
+    /// Returns all 21 canonical scene kinds in contract order.
+    pub const ALL: [Self; 21] = [
         Self::Curve2D,
         Self::Implicit2D,
         Self::Surface3D,
@@ -57,5 +59,6 @@ impl SceneKind {
         Self::PdeGridAnim,
         Self::LpPolytope,
         Self::ConvexEpigraph,
+        Self::Polar2D,
     ];
 }

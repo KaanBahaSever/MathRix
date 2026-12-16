@@ -7,10 +7,13 @@
 
 use std::time::Instant;
 
+use mathrix_calculus::{
+    diff, eval_diff_calls, has_trig_of_var, polar_slope, used_degree_trig_in_calculus,
+};
 use mathrix_ir::{
-    AngleMode, Arena, Assumptions, Budget, CancelToken, Constant, DisplayOptions, DomainMode,
-    EvalContext, ExprId, Func, Interrupted, LowerError, Node, SymbolId, SymbolTable, lower,
-    to_display,
+    AngleMode, Arena, Assumptions, Budget, BuiltinFn, CancelToken, Constant, DisplayOptions,
+    DomainMode, EvalContext, ExprId, Func, Interrupted, LowerError, Node, SymbolId, SymbolTable,
+    lower, to_display,
 };
 use mathrix_num::{Ball, Precision, Rational};
 use mathrix_proto::{
@@ -99,7 +102,7 @@ pub fn run_eval(
 ) -> Result<ResultDto, ErrorDto> {
     let start = Instant::now();
     let parsed = parse(input, &ParseConfig::default());
-    let diagnostics = convert_diagnostics(&parsed.diagnostics);
+    let mut diagnostics = convert_diagnostics(&parsed.diagnostics);
 
     if parsed.ast.has_errors()
         || parsed
@@ -122,6 +125,18 @@ pub fn run_eval(
         expr,
     )?;
 
+    let degree_calculus_hint = eval_ctx.angle == AngleMode::Degree
+        && contains_calculus_directive(&arena, &state.syms, expr)
+        && used_degree_trig_in_calculus(&arena, expr);
+    if degree_calculus_hint {
+        diagnostics.push(DiagnosticDto {
+            code: "DegreeCalculusHint".to_owned(),
+            message: "Degree mode active: calculus operations include the pi/180 chain factor."
+                .to_owned(),
+            span: None,
+        });
+    }
+
     let goal = to_simplify_goal(opts.goal);
     let budget = Budget::default();
 
@@ -136,7 +151,8 @@ pub fn run_eval(
             cancel,
             &mut sink,
         );
-        let out = simplify(&mut rcx, expr, goal).map_err(map_interrupted)?;
+        let expanded_calc = eval_calculus_directives(&mut rcx, expr).map_err(map_interrupted)?;
+        let out = simplify(&mut rcx, expanded_calc, goal).map_err(map_interrupted)?;
         let raw_assumptions: Vec<_> = rcx.assumptions().to_vec();
         let fmt_expr = |id| format_expr_code(&arena, &state.syms, id);
         let localizer = Localizer::load(Lang::from(opts.lang));
@@ -153,7 +169,8 @@ pub fn run_eval(
             cancel,
             &mut sink,
         );
-        let out = simplify(&mut rcx, expr, goal).map_err(map_interrupted)?;
+        let expanded_calc = eval_calculus_directives(&mut rcx, expr).map_err(map_interrupted)?;
+        let out = simplify(&mut rcx, expanded_calc, goal).map_err(map_interrupted)?;
         let raw_assumptions: Vec<_> = rcx.assumptions().to_vec();
         let fmt_expr = |id| format_expr_code(&arena, &state.syms, id);
         let assumption_strs = format_assumptions(&raw_assumptions, &fmt_expr);
@@ -210,7 +227,196 @@ pub fn run_eval(
             timing_ms,
         },
         diagnostics,
+        degree_calculus_hint,
     })
+}
+
+/// Executes an explicit `Diff { input, var, opts }` request using `mathrix-calculus::diff`.
+pub fn run_diff(
+    state: &mut SessionState,
+    input: &str,
+    var: &str,
+    opts: &EvalOpts,
+    cancel: &CancelToken,
+) -> Result<ResultDto, ErrorDto> {
+    let start = Instant::now();
+    let parsed = parse(input, &ParseConfig::default());
+    let mut diagnostics = convert_diagnostics(&parsed.diagnostics);
+
+    if parsed.ast.has_errors()
+        || parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error)
+    {
+        return Err(first_syntax_error(&parsed.diagnostics));
+    }
+
+    let var_trimmed = var.trim();
+    if var_trimmed.is_empty() {
+        return Err(ErrorDto {
+            kind: ErrorKind::Syntax,
+            message: "differentiation variable name cannot be empty".to_owned(),
+            span: None,
+        });
+    }
+
+    let eval_ctx = to_eval_ctx(opts);
+    let mut arena = Arena::default();
+    let mut expr =
+        lower(&parsed.ast, &mut arena, &mut state.syms, &eval_ctx).map_err(map_lower_error)?;
+    expr = apply_definitions(
+        &state.definitions,
+        &mut arena,
+        &mut state.syms,
+        eval_ctx,
+        expr,
+    )?;
+
+    let var_sym = state.syms.intern(var_trimmed);
+    let degree_calculus_hint = eval_ctx.angle == AngleMode::Degree
+        && (used_degree_trig_in_calculus(&arena, expr) || has_trig_of_var(&arena, expr, var_sym));
+    if degree_calculus_hint {
+        diagnostics.push(DiagnosticDto {
+            code: "DegreeCalculusHint".to_owned(),
+            message: "Degree mode active: calculus operations include the pi/180 chain factor."
+                .to_owned(),
+            span: None,
+        });
+    }
+
+    let budget = Budget::default();
+    let (simplified, steps, assumptions) = if let Some(min_level) = StepLevel::from_dto(opts.steps)
+    {
+        let mut sink = TraceSink::new(min_level);
+        let mut rcx = RewriteCtx::new(
+            &mut arena,
+            &state.syms,
+            &eval_ctx,
+            &budget,
+            cancel,
+            &mut sink,
+        );
+        let pre = eval_calculus_directives(&mut rcx, expr).map_err(map_interrupted)?;
+        let out = diff(&mut rcx, pre, var_sym).map_err(map_interrupted)?;
+        let raw_assumptions: Vec<_> = rcx.assumptions().to_vec();
+        let fmt_expr = |id| format_expr_code(&arena, &state.syms, id);
+        let localizer = Localizer::load(Lang::from(opts.lang));
+        let step_dtos = sink.to_dtos(&localizer, &fmt_expr);
+        let assumption_strs = format_assumptions(&raw_assumptions, &fmt_expr);
+        (out, step_dtos, assumption_strs)
+    } else {
+        let mut sink = NoopSink;
+        let mut rcx = RewriteCtx::new(
+            &mut arena,
+            &state.syms,
+            &eval_ctx,
+            &budget,
+            cancel,
+            &mut sink,
+        );
+        let pre = eval_calculus_directives(&mut rcx, expr).map_err(map_interrupted)?;
+        let out = diff(&mut rcx, pre, var_sym).map_err(map_interrupted)?;
+        let raw_assumptions: Vec<_> = rcx.assumptions().to_vec();
+        let fmt_expr = |id| format_expr_code(&arena, &state.syms, id);
+        let assumption_strs = format_assumptions(&raw_assumptions, &fmt_expr);
+        (out, Vec::new(), assumption_strs)
+    };
+
+    if cancel.is_cancelled() {
+        return Err(map_interrupted(Interrupted::Cancelled));
+    }
+
+    let display = to_display(&arena, &state.syms, simplified, &DisplayOptions::default());
+    let exact_code = print_code(&display);
+    let exact_latex = print_latex(&display);
+    let exact_unicode = print_unicode(&display, &NumberFormat::default());
+
+    let (decimal_guaranteed, error_bound) = if !contains_huge_power(&arena, simplified)
+        && collect_free_symbols(&arena, simplified).is_empty()
+    {
+        match eval_guaranteed_decimal(&arena, simplified, opts.digits) {
+            Some((dec, bound)) => (Some(dec), Some(bound)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    Ok(ResultDto {
+        exact_code,
+        exact_latex,
+        exact_unicode,
+        decimal_guaranteed,
+        error_bound,
+        size_estimate: None,
+        zero_equiv: None,
+        verdict: None,
+        counterexample: None,
+        assumptions,
+        steps,
+        verification: None,
+        meta: MetaDto {
+            precision_tag: PrecisionTagDto::Exact,
+            backend_used: "pure_rust".to_owned(),
+            hardware_used: "cpu_worker".to_owned(),
+            timing_ms: start.elapsed().as_secs_f64() * 1000.0,
+        },
+        diagnostics,
+        degree_calculus_hint,
+    })
+}
+
+/// Evaluates embedded `diff(...)` calls and top-level `polar_slope(r, theta)` directives.
+fn eval_calculus_directives(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId, Interrupted> {
+    if let Node::Apply(Func::User(fn_sym), args) = rcx.arena.get(expr).clone()
+        && rcx.syms.name(fn_sym) == "polar_slope"
+        && args.len() == 2
+        && let Node::Symbol(theta_sym) = rcx.arena.get(args[1]).clone()
+    {
+        let r_expr = eval_diff_calls(rcx, args[0])?;
+        return polar_slope(rcx, r_expr, theta_sym);
+    }
+    eval_diff_calls(rcx, expr)
+}
+
+/// Returns `true` if `root` contains a calculus directive (`diff(...)` or `polar_slope(...)`)
+/// so plain degree-mode trigonometry (`sin(x)`) never triggers a false calculus warning.
+fn contains_calculus_directive(arena: &Arena, syms: &SymbolTable, root: ExprId) -> bool {
+    let mut visited: FxHashSet<ExprId> = FxHashSet::default();
+    contains_calculus_directive_rec(arena, syms, root, &mut visited)
+}
+
+fn contains_calculus_directive_rec(
+    arena: &Arena,
+    syms: &SymbolTable,
+    id: ExprId,
+    visited: &mut FxHashSet<ExprId>,
+) -> bool {
+    if !visited.insert(id) {
+        return false;
+    }
+    match arena.get(id) {
+        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => false,
+        Node::Add(xs) | Node::Mul(xs) => xs
+            .iter()
+            .any(|&c| contains_calculus_directive_rec(arena, syms, c, visited)),
+        Node::Pow(a, b) | Node::Rel(_, a, b) => {
+            contains_calculus_directive_rec(arena, syms, *a, visited)
+                || contains_calculus_directive_rec(arena, syms, *b, visited)
+        }
+        Node::Apply(func, args) => {
+            let is_calc = match func {
+                Func::Builtin(BuiltinFn::Diff) => true,
+                Func::User(s) => syms.name(*s) == "polar_slope",
+                Func::Builtin(_) => false,
+            };
+            is_calc
+                || args
+                    .iter()
+                    .any(|&a| contains_calculus_directive_rec(arena, syms, a, visited))
+        }
+    }
 }
 
 /// Executes the Sprint 1 four-step zero-equivalence ladder for `verify <lhs> <rhs>`:
@@ -278,7 +484,7 @@ pub fn run_verify(
     let mut trace_sink = min_level.map(TraceSink::new);
     let mut collected_assumptions = Vec::new();
 
-    // Step 1a: Minimal ASF simplification of `lhs - rhs`.
+    // Step 1a: Evaluate embedded `diff(...)` / `polar_slope(...)` and minimal ASF simplification.
     let diff_auto = {
         let mut noop = NoopSink;
         let sink: &mut dyn StepSink = match &mut trace_sink {
@@ -286,7 +492,8 @@ pub fn run_verify(
             None => &mut noop,
         };
         let mut rcx = RewriteCtx::new(&mut arena, &state.syms, &eval_ctx, &budget, cancel, sink);
-        let out = simplify(&mut rcx, diff_raw, SimplifyGoal::Auto).map_err(map_interrupted)?;
+        let diff_calc = eval_calculus_directives(&mut rcx, diff_raw).map_err(map_interrupted)?;
+        let out = simplify(&mut rcx, diff_calc, SimplifyGoal::Auto).map_err(map_interrupted)?;
         collected_assumptions.extend_from_slice(rcx.assumptions());
         out
     };
@@ -614,6 +821,7 @@ fn build_verify_result(
             timing_ms: start.elapsed().as_secs_f64() * 1000.0,
         },
         diagnostics,
+        degree_calculus_hint: false,
     }
 }
 

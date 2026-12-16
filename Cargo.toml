@@ -13,11 +13,15 @@ members = [
     "crates/mathrix-ir",
     "crates/mathrix-syntax",
     "crates/mathrix-proto",
+    "crates/mathrix-theme",
     "crates/mathrix-steps",
     "crates/mathrix-rules",
     "crates/mathrix-simplify",
+    "crates/mathrix-classify",
+    "crates/mathrix-calculus",
     "crates/mathrix-worker",
     "crates/mathrix-cli",
+    "crates/mathrix-app",
 ]
 
 [workspace.package]
@@ -59,9 +63,12 @@ mathrix-num = { version = "0.1.0-alpha.0", path = "crates/mathrix-num" }
 mathrix-ir = { version = "0.1.0-alpha.0", path = "crates/mathrix-ir" }
 mathrix-syntax = { version = "0.1.0-alpha.0", path = "crates/mathrix-syntax" }
 mathrix-proto = { version = "0.1.0-alpha.0", path = "crates/mathrix-proto" }
+mathrix-theme = { version = "0.1.0-alpha.0", path = "crates/mathrix-theme" }
 mathrix-steps = { version = "0.1.0-alpha.0", path = "crates/mathrix-steps" }
 mathrix-rules = { version = "0.1.0-alpha.0", path = "crates/mathrix-rules" }
 mathrix-simplify = { version = "0.1.0-alpha.0", path = "crates/mathrix-simplify" }
+mathrix-classify = { version = "0.1.0-alpha.0", path = "crates/mathrix-classify" }
+mathrix-calculus = { version = "0.1.0-alpha.0", path = "crates/mathrix-calculus" }
 mathrix-worker = { version = "0.1.0-alpha.0", path = "crates/mathrix-worker" }
 
 # Sprint 1 approved third-party dependencies (all MIT / Apache-2.0 / BSD / ISC / Unicode)
@@ -85,4 +92,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ProcessStatus",
 ] }
 libc = "0.2"
+gpui = "0.3"
+gpui_platform = "0.3"
 proptest = "1.6"

@@ -18,7 +18,7 @@ use mathrix_proto::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::eval::{SessionState, run_eval, run_verify};
+use crate::eval::{SessionState, run_diff, run_eval, run_verify};
 
 enum WorkerCmd {
     Request(Request, CancelToken),
@@ -139,6 +139,9 @@ pub fn run_stdio_worker() -> Result<(), ProtoError> {
                     }
                     RequestBody::Verify { lhs, rhs, opts } => {
                         run_verify(&mut state, &lhs, &rhs, &opts, &cancel)
+                    }
+                    RequestBody::Diff { input, var, opts } => {
+                        run_diff(&mut state, &input, &var, &opts, &cancel)
                     }
                 };
                 if let Ok(mut map) = cancel_map.lock() {

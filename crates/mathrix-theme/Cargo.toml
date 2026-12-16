@@ -1,0 +1,19 @@
+[package]
+name = "mathrix-theme"
+description = "Pure-data design tokens, WCAG contrast helpers, and 6 embedded palettes for MathRix (GPUI-free)"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true

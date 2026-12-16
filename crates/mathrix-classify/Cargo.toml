@@ -1,0 +1,21 @@
+[package]
+name = "mathrix-classify"
+description = "Sub-millisecond deterministic SurfaceAst input classifier and contextual smart-chip generator for MathRix (ADR-0009)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-ir.workspace = true
+
+[dev-dependencies]
+mathrix-syntax.workspace = true

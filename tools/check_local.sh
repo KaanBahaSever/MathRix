@@ -20,6 +20,7 @@ MIT_CRATES=(
     "mathrix-proto"
     "mathrix-mathlayout"
     "mathrix-theme"
+    "mathrix-export"
     "mathrix-eval-vm"
     "mathrix-linalg"
     "mathrix-ode"

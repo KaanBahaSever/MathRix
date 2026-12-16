@@ -37,6 +37,7 @@ cast_precision_loss = "allow"
 cast_possible_wrap = "allow"
 
 [dependencies]
+mathrix-calculus.workspace = true
 mathrix-ir.workspace = true
 mathrix-num.workspace = true
 mathrix-proto.workspace = true

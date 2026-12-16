@@ -191,7 +191,7 @@ When an external agent verifies a derivation or explores a dynamical system, it 
 - **Three Granular Permission Scopes:**
   1. `read_worksheet` — Read-only inspection of worksheet cells and results (identical canonical model to `.mathrix`).
   2. `append_cell` — Accepts canonical `input_code` (identical to `.mathrix`) and appends a new cell at the end of the worksheet tagged with an **`AI`** badge; the new cell generates contextual chips like any user cell. **Deleting, editing, or overwriting existing user cells does not exist in the protocol.**
-  3. `render_plot_scene` — Sends a typed scene to the right plot drawer using the shared **20-variant `mathrix-proto::SceneKind` (MIT)** enum: `Curve2D`, `Implicit2D`, `Surface3D`, `VectorField`, `PhasePortrait`, `Frenet3D`, `Isometry`, `SurfaceCurvature`, `ConicQuadric`, `DomainColoring`, `NumericIterPlot`, `RealLineSet`, `FiniteStructure`, `ModularEC`, `MarkovChain`, `RiemannSum`, `DistPlot`, `PdeGridAnim`, `LpPolytope`, `ConvexEpigraph`. Users can revert to the previous scene with one click.
+  3. `render_plot_scene` — Sends a typed scene to the right plot drawer using the shared **21-variant `mathrix-proto::SceneKind` (MIT)** enum: `Curve2D`, `Implicit2D`, `Surface3D`, `VectorField`, `PhasePortrait`, `Frenet3D`, `Isometry`, `SurfaceCurvature`, `ConicQuadric`, `DomainColoring`, `NumericIterPlot`, `RealLineSet`, `FiniteStructure`, `ModularEC`, `MarkovChain`, `RiemannSum`, `DistPlot`, `PdeGridAnim`, `LpPolytope`, `ConvexEpigraph`, `Polar2D`. Users can revert to the previous scene with one click.
 - **Zero Filesystem and Zero Shell Surface:** Neither `mathrix-mcp` nor the Live IPC protocol exposes arbitrary file read/write, outbound networking, or shell command execution.
 
 ```mermaid

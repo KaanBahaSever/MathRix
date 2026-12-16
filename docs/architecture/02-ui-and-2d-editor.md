@@ -334,10 +334,10 @@ Every scene implements a `Scene` trait: parameters, timeline, render path, linke
 | **Modular / elliptic curve** (`ModularEC`) | Cryptography, number theory | `ℤₙ` clock face, elliptic-curve point lattice over 𝔽ₚ, point addition animation, RSA/DH step cards | GPUI 2D |
 | **Markov chain** (`MarkovChain`) | Probability, stochastic processes | State diagram (force-directed layout), transition matrix, stationary distribution bar, simulation path | GPUI 2D + GPU Monte Carlo |
 | **Riemann sum / area** (`RiemannSum`) | Analysis 1 | Left/right/midpoint/trapezoid rectangles, n slider, error plot | GPUI 2D |
-| **Standard plots** (`Curve2D`, `Implicit2D`, `Surface3D`, `PhasePortrait`) | All courses | §4.2 | GPUI 2D / wgpu |
+| **Standard plots** (`Curve2D`, `Polar2D`, `Implicit2D`, `Surface3D`, `PhasePortrait`) | All courses | §4.2 (including polar curves `r = f(θ)`, polar grid, area & slope) | GPUI 2D / wgpu |
 | **Additional scenes** (from the curriculum map): `VectorField`, `DistPlot`, `PdeGridAnim`, `LpPolytope`, `ConvexEpigraph` | Linear algebra / Analysis 4 / Integral Calculus; Probability / Statistics / Finance; PDE; Linear Programming; Convex Analysis | Arrow field and streamlines; PDF/CDF and critical region; heat/wave grid animation; feasible region and simplex vertex walk; epigraph and supporting hyperplane | wgpu / GPUI 2D |
 
-In total there are **20 canonical `SceneKind`s**. All 34 courses are covered by this list (see [05-curriculum-map.md](05-curriculum-map.md)).
+In total there are **21 canonical `SceneKind`s**. All 34 courses are covered by this list (see [05-curriculum-map.md](05-curriculum-map.md)).
 
 The scene list is kept in one-to-one alignment with the curriculum map (§8). Any scene that appears in the map but is missing here is added to this table.
 
@@ -449,7 +449,7 @@ See [ROADMAP.md](../ROADMAP.md) for how these items fit the overall release plan
 
 ## 8. Cross-Alignment Checklist
 
-- [x] **Curriculum map** ([05-curriculum-map.md](05-curriculum-map.md)): 34 courses, 5 main branches. Chips follow the 1 primary + at most 3 secondary rule. Visualizations map to the 20 canonical `SceneKind`s. The drawer opens via `Ctrl+D` and the single top-bar button. Release targets are aligned with the v0.3/v0.3.x and v0.4/v0.4.x split.
+- [x] **Curriculum map** ([05-curriculum-map.md](05-curriculum-map.md)): 34 courses, 5 main branches. Chips follow the 1 primary + at most 3 secondary rule. Visualizations map to the 21 canonical `SceneKind`s (including `Polar2D`). The drawer opens via `Ctrl+D` and the single top-bar button. Release targets are aligned with the v0.3/v0.3.x and v0.4/v0.4.x split.
 - [x] **External AI and workspace** ([04-external-ai-mcp-ipc.md](04-external-ai-mcp-ipc.md), [ROADMAP.md](../ROADMAP.md)): the workspace contains `mathrix-mathlayout`, `mathrix-theme`, `mathrix-export` (MIT) and `mathrix-editor`, `mathrix-scenes` (GPL). `SceneKind` and `.mathrix` document DTOs live in `mathrix-proto`. `append_cell` uses the same `input_code` as `.mathrix`. The Live AI pill is in the top bar. Themes are TOML. GPUI on Windows = DX11. `ops-structures` was removed.
 - [x] **Core engine** ([03-core-engine.md](03-core-engine.md)): the placement of mode switches, the 3D composition cost, and the release table (v0.3.x/v0.4.x) are updated to match this document.
 

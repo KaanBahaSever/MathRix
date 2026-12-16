@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="MathRix Tray Icon">
+  <!-- Open-bottom monochrome M-saddle ribbon (2px stroke at 16px, macOS/Windows template safe) -->
+  <path d="M2.5 13.5 L3.8 4.2 C4.1 2.8, 5.5 2.8, 6.2 4.2 L8 8.2 L9.8 4.2 C10.5 2.8, 11.9 2.8, 12.2 4.2 L13.5 13.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="8" cy="3.2" r="1.35" fill="currentColor"/>
+</svg>

@@ -1,0 +1,30 @@
+[package]
+name = "mathrix-app"
+description = "120 FPS GPUI desktop workstation for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "mathrix-app"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+mathrix-classify.workspace = true
+mathrix-ir.workspace = true
+mathrix-proto.workspace = true
+mathrix-syntax.workspace = true
+mathrix-theme.workspace = true
+mathrix-worker.workspace = true
+toml.workspace = true

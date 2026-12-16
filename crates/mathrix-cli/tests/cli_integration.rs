@@ -261,3 +261,71 @@ fn worker_memory_limit_maps_to_memory_limit_error_and_exit_4() {
     assert_eq!(json["ok"], false);
     assert_eq!(json["error"]["kind"], "memory_limit");
 }
+
+#[test]
+fn sprint2_calculus_diff_verify_degree_hint_and_polar_slope() {
+    // Symbolic differentiation with Turkish pedagogical steps.
+    let (code, json, _) = run_cli(&[
+        "eval",
+        "diff(x^3 * sin(x), x)",
+        "--steps",
+        "student",
+        "--lang",
+        "tr",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "json={json}");
+    let exact = json["result"]["exact_code"].as_str().unwrap_or_default();
+    assert!(
+        exact.contains("cos(x)") && exact.contains("sin(x)") && exact.contains("x^2"),
+        "unexpected derivative of x^3*sin(x): `{exact}`"
+    );
+    let steps = json["steps"].as_array().expect("steps array");
+    assert!(
+        !steps.is_empty(),
+        "expected non-empty Turkish calculus steps"
+    );
+
+    // Verify symbolic differentiation identities directly -> exit 0 (Proven).
+    let (v1, j1, _) = run_cli(&["verify", "diff(x^3, x)", "3*x^2", "--json"]);
+    assert_eq!(v1, 0, "json={j1}");
+    assert_eq!(j1["result"]["verdict"], "proven");
+
+    let (v2, j2, _) = run_cli(&["verify", "diff(sin(x^2), x)", "2*x*cos(x^2)", "--json"]);
+    assert_eq!(v2, 0, "json={j2}");
+    assert_eq!(j2["result"]["verdict"], "proven");
+
+    // Degree mode calculus includes pi/180 chain factor and emits calm DegreeCalculusHint.
+    let (cd, jd, _) = run_cli(&["eval", "diff(sin(x), x)", "--angle", "deg", "--json"]);
+    assert_eq!(cd, 0, "json={jd}");
+    let deg_exact = jd["result"]["exact_code"].as_str().unwrap_or_default();
+    assert!(
+        deg_exact.contains("180") && deg_exact.contains("pi"),
+        "expected pi/180 factor in degree mode diff(sin(x), x), got `{deg_exact}`"
+    );
+    let diags = jd["diagnostics"].as_array().expect("diagnostics array");
+    assert!(
+        diags.iter().any(|d| d["code"] == "DegreeCalculusHint"),
+        "expected DegreeCalculusHint diagnostic, got {diags:?}"
+    );
+
+    // Plain degree-mode trig (non-calculus) must NOT emit DegreeCalculusHint!
+    let (cp_trig, jp_trig, _) = run_cli(&["eval", "sin(x)", "--angle", "deg", "--json"]);
+    assert_eq!(cp_trig, 0, "json={jp_trig}");
+    let trig_diags = jp_trig["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert!(
+        !trig_diags.iter().any(|d| d["code"] == "DegreeCalculusHint"),
+        "plain sin(x) in degree mode must not emit DegreeCalculusHint: {trig_diags:?}"
+    );
+
+    // Polar tangent slope `dy/dx` for cardioid `r = 1 + cos(theta)`.
+    let (cp, jp, _) = run_cli(&["eval", "polar_slope(1 + cos(theta), theta)", "--json"]);
+    assert_eq!(cp, 0, "json={jp}");
+    let slope = jp["result"]["exact_code"].as_str().unwrap_or_default();
+    assert!(
+        slope.contains("sin(theta)") && slope.contains("cos(theta)"),
+        "unexpected polar slope for cardioid: `{slope}`"
+    );
+}

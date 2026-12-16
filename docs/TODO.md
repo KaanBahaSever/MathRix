@@ -32,10 +32,10 @@
 ---
 
 ## Sprint 2 — 120 FPS GPUI Window Shell, Worksheet, Cancel & Differentiation (Weeks 3–4)
-- [ ] **`mathrix-theme` (MIT/Apache):** Pure-data TOML loader (`HslaColor`, `ThemePalette`) + automated WCAG AA ≥ 4.5:1 contrast test suite across all 6 palettes
-- [ ] **`mathrix-classify` (GPL-3.0+):** `<1 ms` deterministic AST chip classifier (`1 primary + <=3 secondary + More`) with zero speculative computation
-- [ ] **`mathrix-calculus` (GPL-3.0+):** 100% rule-based symbolic differentiation with step traces and TI-Nspire `π/180` degree-mode chain factor
-- [ ] **`mathrix-app` (GPL-3.0+):** GPUI desktop shell (Windows DX11 + DirectWrite), top bar (`ℝ/ℂ`, `Deg/Rad`, theme switcher, `Update all`), virtualized non-reactive worksheet, interim Unicode linear result cards, async worker client with 150 ms progress threshold and real hard-kill `Cancel` (`Esc`), `locales/{en,tr}.toml` loader
+- [x] **`mathrix-theme` (MIT/Apache):** Pure-data TOML loader (`HslaColor`, `RgbColor`, `Theme`, 6 palettes) + automated WCAG AA ≥ 4.5:1 (and light `secondary_text` ≥ 5.4:1) contrast test suite across all 6 palettes
+- [x] **`mathrix-classify` (GPL-3.0+):** `<1 ms` deterministic AST chip classifier (`1 primary + <=3 secondary + More`) with Polar Coordinates (`PolarCurve` / `Polar2D`) and zero speculative computation
+- [x] **`mathrix-calculus` (GPL-3.0+):** 100% rule-based symbolic differentiation (`diff`, `diff_nth`, `eval_diff_calls`, `polar_slope`) with EN/TR step traces and TI-Nspire `π/180` degree-mode chain factor + `DegreeCalculusHint`
+- [x] **`mathrix-app` (GPL-3.0+):** GPUI 0.3 desktop shell (Windows DX11 + DirectWrite), 42 px top bar (`ℝ/ℂ`, `Deg/Rad`, `Exact+Dec`, `EN/TR`, 6-palette theme switcher, `Ctrl+K` Command Palette with Turkish-aware folding, `Update all`), warm 4-starter welcome screen, non-reactive worksheet stream, IME `ExprInput` + decimal separator toggle, async isolated worker bridge with 150 ms progress threshold and real hard-kill `Cancel` (`Esc`), `locales/{en,tr}.toml` loader, and brand SVG icons (`assets/icons/mathrix-{icon,tray}.svg`)
 
 ---
 
