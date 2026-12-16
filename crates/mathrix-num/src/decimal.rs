@@ -110,14 +110,20 @@ pub(crate) fn round_positive_dyadic_to_decimal(
     exp2: i64,
     sig_digits: u32,
 ) -> Option<DecimalRepr> {
+    // Guard against astronomical exponents that would blow up 5^|k| materialization.
+    const MAX_DEC_EXP10: i64 = 100_000;
+
     if num.is_zero() || sig_digits == 0 {
         return None;
     }
 
     // Step 1: Compute exact k = floor(log10(num * 2^exp2)).
-    // Initial estimate: floor((bit_len - 1 + exp2) * log10(2)).
     let msb_log2 = i128::from(num.bit_len() as i64 - 1) + i128::from(exp2);
-    let mut k = ((msb_log2 * 301_029_995) / 1_000_000_000) as i64;
+    let est_k = (msb_log2 * 301_029_995) / 1_000_000_000;
+    if est_k.abs() > i128::from(MAX_DEC_EXP10) {
+        return None;
+    }
+    let mut k = est_k as i64;
 
     // Refine k using exact comparison of `num * 2^exp2` against `10^k`.
     while cmp_dyadic_pow10(num, exp2, k) == Ordering::Less {

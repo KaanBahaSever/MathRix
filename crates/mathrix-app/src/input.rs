@@ -455,13 +455,16 @@ impl EntityInputHandler for ExprInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
+        let start = clamp_char_boundary(&self.content, range.start);
+        let end = clamp_char_boundary(&self.content, range.end).max(start);
+
         let mut next = String::with_capacity(self.content.len() + new_text.len());
-        next.push_str(&self.content[0..range.start]);
+        next.push_str(&self.content[0..start]);
         next.push_str(new_text);
-        next.push_str(&self.content[range.end..]);
+        next.push_str(&self.content[end..]);
 
         self.content = next.into();
-        let caret = range.start + new_text.len();
+        let caret = start + new_text.len();
         self.selected_range = caret..caret;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -484,22 +487,25 @@ impl EntityInputHandler for ExprInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
+        let start = clamp_char_boundary(&self.content, range.start);
+        let end = clamp_char_boundary(&self.content, range.end).max(start);
+
         let mut next = String::with_capacity(self.content.len() + new_text.len());
-        next.push_str(&self.content[0..range.start]);
+        next.push_str(&self.content[0..start]);
         next.push_str(new_text);
-        next.push_str(&self.content[range.end..]);
+        next.push_str(&self.content[end..]);
         self.content = next.into();
 
         if new_text.is_empty() {
             self.marked_range = None;
         } else {
-            self.marked_range = Some(range.start..range.start + new_text.len());
+            self.marked_range = Some(start..start + new_text.len());
         }
 
-        let start_u16 = self.offset_to_utf16(range.start);
+        let start_u16 = self.offset_to_utf16(start);
         let len_u16 = new_text.encode_utf16().count();
         self.selected_range = new_selected_range_utf16.map_or_else(
-            || range.start + new_text.len()..range.start + new_text.len(),
+            || start + new_text.len()..start + new_text.len(),
             |sel| {
                 self.range_from_utf16(
                     &(start_u16 + sel.start.min(len_u16)..start_u16 + sel.end.min(len_u16)),

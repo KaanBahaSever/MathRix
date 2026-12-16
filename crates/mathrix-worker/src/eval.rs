@@ -382,41 +382,36 @@ fn eval_calculus_directives(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<Ex
 
 /// Returns `true` if `root` contains a calculus directive (`diff(...)` or `polar_slope(...)`)
 /// so plain degree-mode trigonometry (`sin(x)`) never triggers a false calculus warning.
+///
+/// Uses an explicit worklist so arbitrarily deep DAGs can never overflow the Rust call stack.
 fn contains_calculus_directive(arena: &Arena, syms: &SymbolTable, root: ExprId) -> bool {
     let mut visited: FxHashSet<ExprId> = FxHashSet::default();
-    contains_calculus_directive_rec(arena, syms, root, &mut visited)
-}
-
-fn contains_calculus_directive_rec(
-    arena: &Arena,
-    syms: &SymbolTable,
-    id: ExprId,
-    visited: &mut FxHashSet<ExprId>,
-) -> bool {
-    if !visited.insert(id) {
-        return false;
-    }
-    match arena.get(id) {
-        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => false,
-        Node::Add(xs) | Node::Mul(xs) => xs
-            .iter()
-            .any(|&c| contains_calculus_directive_rec(arena, syms, c, visited)),
-        Node::Pow(a, b) | Node::Rel(_, a, b) => {
-            contains_calculus_directive_rec(arena, syms, *a, visited)
-                || contains_calculus_directive_rec(arena, syms, *b, visited)
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
         }
-        Node::Apply(func, args) => {
-            let is_calc = match func {
-                Func::Builtin(BuiltinFn::Diff) => true,
-                Func::User(s) => syms.name(*s) == "polar_slope",
-                Func::Builtin(_) => false,
-            };
-            is_calc
-                || args
-                    .iter()
-                    .any(|&a| contains_calculus_directive_rec(arena, syms, a, visited))
+        match arena.get(id) {
+            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+            Node::Add(xs) | Node::Mul(xs) => stack.extend_from_slice(xs),
+            Node::Pow(a, b) | Node::Rel(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Node::Apply(func, args) => {
+                let is_calc = match func {
+                    Func::Builtin(BuiltinFn::Diff) => true,
+                    Func::User(s) => syms.name(*s) == "polar_slope",
+                    Func::Builtin(_) => false,
+                };
+                if is_calc {
+                    return true;
+                }
+                stack.extend_from_slice(args);
+            }
         }
     }
+    false
 }
 
 /// Executes the Sprint 1 four-step zero-equivalence ladder for `verify <lhs> <rhs>`:
@@ -517,6 +512,28 @@ pub fn run_verify(
             Err(other) => return Err(map_interrupted(other)),
         }
     };
+
+    // Undefined expressions (e.g. `1/0 == 0` or `0^0 == 1`) are NEVER proven equal.
+    if contains_undefined(&arena, diff_best) {
+        return Ok(build_verify_result(
+            &arena,
+            &state.syms,
+            diff_best,
+            ZeroEquivDto::Unknown,
+            VerdictDto::Unknown,
+            None,
+            VerificationDto {
+                status: VerificationStatusDto::Unknown,
+                method: "expression_undefined".to_owned(),
+                digits: None,
+            },
+            &collected_assumptions,
+            trace_sink.as_ref(),
+            opts,
+            diagnostics,
+            start,
+        ));
+    }
 
     // Step 1 verdict: `lhs - rhs` simplified to exact `0`.
     if is_exact_zero(&arena, diff_best) {
@@ -924,76 +941,82 @@ fn is_exact_zero(arena: &Arena, id: ExprId) -> bool {
 fn collect_free_symbols(arena: &Arena, root: ExprId) -> Vec<SymbolId> {
     let mut visited: FxHashSet<ExprId> = FxHashSet::default();
     let mut syms: FxHashSet<SymbolId> = FxHashSet::default();
-    collect_free_symbols_rec(arena, root, &mut visited, &mut syms);
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match arena.get(id) {
+            Node::Symbol(s) => {
+                syms.insert(*s);
+            }
+            Node::Integer(_) | Node::Rational(_) | Node::Constant(_) => {}
+            Node::Add(xs) | Node::Mul(xs) => stack.extend_from_slice(xs),
+            Node::Pow(a, b) | Node::Rel(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Node::Apply(func, args) => {
+                if let Func::User(s) = func {
+                    syms.insert(*s);
+                }
+                stack.extend_from_slice(args);
+            }
+        }
+    }
     syms.into_iter().collect()
 }
 
-fn collect_free_symbols_rec(
-    arena: &Arena,
-    id: ExprId,
-    visited: &mut FxHashSet<ExprId>,
-    out: &mut FxHashSet<SymbolId>,
-) {
-    if !visited.insert(id) {
-        return;
-    }
-    match arena.get(id) {
-        Node::Symbol(s) => {
-            out.insert(*s);
+fn contains_undefined(arena: &Arena, root: ExprId) -> bool {
+    let mut visited: FxHashSet<ExprId> = FxHashSet::default();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
         }
-        Node::Integer(_) | Node::Rational(_) | Node::Constant(_) => {}
-        Node::Add(xs) | Node::Mul(xs) => {
-            for &c in xs {
-                collect_free_symbols_rec(arena, c, visited, out);
-            }
-        }
-        Node::Pow(a, b) | Node::Rel(_, a, b) => {
-            collect_free_symbols_rec(arena, *a, visited, out);
-            collect_free_symbols_rec(arena, *b, visited, out);
-        }
-        Node::Apply(func, args) => {
-            if let Func::User(s) = func {
-                out.insert(*s);
-            }
-            for &a in args {
-                collect_free_symbols_rec(arena, a, visited, out);
+        match arena.get(id) {
+            Node::Constant(Constant::Undefined) => return true,
+            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+            Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => stack.extend_from_slice(xs),
+            Node::Pow(a, b) | Node::Rel(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
             }
         }
     }
+    false
 }
 
 fn contains_huge_power(arena: &Arena, root: ExprId) -> bool {
     let mut visited: FxHashSet<ExprId> = FxHashSet::default();
-    contains_huge_power_rec(arena, root, &mut visited)
-}
-
-fn contains_huge_power_rec(arena: &Arena, id: ExprId, visited: &mut FxHashSet<ExprId>) -> bool {
-    if !visited.insert(id) {
-        return false;
-    }
-    if detect_huge_power(arena, id).is_some() {
-        return true;
-    }
-    match arena.get(id) {
-        Node::Integer(_)
-        | Node::Rational(_)
-        | Node::Symbol(_)
-        | Node::Constant(
-            Constant::Pi
-            | Constant::E
-            | Constant::I
-            | Constant::EulerGamma
-            | Constant::Infinity
-            | Constant::Undefined,
-        ) => false,
-        Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => xs
-            .iter()
-            .any(|&c| contains_huge_power_rec(arena, c, visited)),
-        Node::Pow(a, b) | Node::Rel(_, a, b) => {
-            contains_huge_power_rec(arena, *a, visited)
-                || contains_huge_power_rec(arena, *b, visited)
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if detect_huge_power(arena, id).is_some() {
+            return true;
+        }
+        match arena.get(id) {
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Constant(
+                Constant::Pi
+                | Constant::E
+                | Constant::I
+                | Constant::EulerGamma
+                | Constant::Infinity
+                | Constant::Undefined,
+            ) => {}
+            Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => stack.extend_from_slice(xs),
+            Node::Pow(a, b) | Node::Rel(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
         }
     }
+    false
 }
 
 fn to_eval_ctx(opts: &EvalOpts) -> EvalContext {

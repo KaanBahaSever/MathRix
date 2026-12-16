@@ -1873,3 +1873,80 @@ fn format_grouped_u64(n: u64) -> String {
 
 // Keep unused imports clean for helper checks on AngleMode / DomainMode.
 const _: (AngleMode, DomainMode) = (AngleMode::Degree, DomainMode::Real);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_cycles_all_six_palettes_and_returns_to_default() {
+        let mut app_theme = AppTheme::default_theme();
+        let start = app_theme.theme.spec();
+        let mut visited = vec![start];
+        for _ in 0..6 {
+            app_theme.cycle_next();
+            visited.push(app_theme.theme.spec());
+        }
+        assert_eq!(visited[0], visited[6]);
+        let unique: std::collections::HashSet<_> = visited[..6].iter().copied().collect();
+        assert_eq!(unique.len(), 6);
+    }
+
+    #[test]
+    fn decimal_separator_normalization_handles_comma_mode_and_semicolon_args() {
+        assert_eq!(
+            DecimalSetting::Auto.resolved_mark(LangDto::En),
+            DecimalMark::Dot
+        );
+        assert_eq!(
+            DecimalSetting::Auto.resolved_mark(LangDto::Tr),
+            DecimalMark::Comma
+        );
+        assert_eq!(
+            DecimalSetting::Dot.resolved_mark(LangDto::Tr),
+            DecimalMark::Dot
+        );
+        assert_eq!(
+            DecimalSetting::Comma.resolved_mark(LangDto::En),
+            DecimalMark::Comma
+        );
+
+        assert_eq!(
+            normalize_input_to_dot("1,5 + max(2,5; 3,75)", DecimalMark::Comma),
+            "1.5 + max(2.5, 3.75)"
+        );
+        assert_eq!(
+            normalize_input_to_dot("diff(x^2, x)", DecimalMark::Comma),
+            "diff(x^2, x)"
+        );
+        assert_eq!(
+            normalize_input_to_dot("1.5 + 2.5", DecimalMark::Dot),
+            "1.5 + 2.5"
+        );
+    }
+
+    #[test]
+    fn grouped_digits_and_polar_rhs_extraction_work_cleanly() {
+        assert_eq!(format_grouped_u64(0), "0");
+        assert_eq!(format_grouped_u64(999), "999");
+        assert_eq!(format_grouped_u64(1_000), "1,000");
+        assert_eq!(format_grouped_u64(323_228_497), "323,228,497");
+
+        assert_eq!(
+            extract_polar_rhs("r = 1 + cos(theta)").as_deref(),
+            Some("1 + cos(theta)")
+        );
+        assert!(extract_polar_rhs("y = x^2 + 1").is_none());
+    }
+
+    #[test]
+    fn turkish_folding_covers_all_turkish_letters() {
+        assert_eq!(fold_turkish_search("İIıiĞğŞşÇçÖöÜü"), "iiiiggssccoouu");
+        let tr = UiLocale::load(LangDto::Tr);
+        let en = UiLocale::load(LangDto::En);
+        assert_ne!(
+            tr.get("topbar.angle_deg", ""),
+            en.get("topbar.angle_deg", "")
+        );
+    }
+}

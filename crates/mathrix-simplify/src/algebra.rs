@@ -1,12 +1,12 @@
-use mathrix_ir::{Constant, ExprId, Interrupted, Node};
+use mathrix_ir::{Constant, DomainMode, ExprId, Interrupted, Node};
 use mathrix_num::{Integer, Rational, pow_result_bits};
 use mathrix_rules::{Rewrite, RewriteCtx, Rule};
 use mathrix_steps::{Assume, RuleId, StepLevel, Template};
 use smallvec::SmallVec;
 
 use crate::helpers::{
-    MAX_BINOMIAL_EXP, MAX_FOLD_POW_BITS, as_rational, intern_rational, is_provably_nonzero,
-    rebuild_term, split_base_and_exp, split_coeff_and_base,
+    MAX_BINOMIAL_EXP, MAX_FOLD_POW_BITS, as_rational, intern_rational, is_provably_nonnegative,
+    is_provably_nonzero, rebuild_term, split_base_and_exp, split_coeff_and_base,
 };
 
 /// Folds exact numerical terms inside `Add`, drops `0`, combines like terms (`x + x → 2x`),
@@ -42,6 +42,8 @@ impl Rule for SimplifyAddRule {
         let mut const_sum = Rational::zero();
         let mut const_count = 0usize;
         let mut had_zero = false;
+        let mut had_pos_inf = false;
+        let mut had_neg_inf = false;
         let mut groups: Vec<(Vec<ExprId>, Rational, usize)> = Vec::new();
 
         for &t in &terms {
@@ -56,12 +58,27 @@ impl Rule for SimplifyAddRule {
             }
             let (coeff, mut base) = split_coeff_and_base(cx.arena, t);
             base.sort_by(|&a, &b| cx.arena.cmp(cx.syms, a, b));
+            if base.len() == 1
+                && matches!(cx.arena.get(base[0]), Node::Constant(Constant::Infinity))
+            {
+                if coeff.is_positive() {
+                    had_pos_inf = true;
+                } else if coeff.is_negative() {
+                    had_neg_inf = true;
+                }
+            }
             if let Some(existing) = groups.iter_mut().find(|(b, _, _)| *b == base) {
                 existing.1 = &existing.1 + &coeff;
                 existing.2 += 1;
             } else {
                 groups.push((base, coeff, 1));
             }
+        }
+
+        // Indeterminate form `∞ - ∞` must yield `Undefined`, never `0`.
+        if had_pos_inf && had_neg_inf {
+            let u = cx.arena.constant(Constant::Undefined)?;
+            return Ok(Some(Rewrite::simple(u, "arith.fold_add")));
         }
 
         let combined_symbolic = groups.iter().any(|(_, _, cnt)| *cnt > 1);
@@ -124,6 +141,10 @@ impl Rule for SimplifyMulRule {
             return Ok(Some(Rewrite::simple(u, "arith.fold_mul")));
         }
 
+        let has_infinity = factors
+            .iter()
+            .any(|&f| matches!(cx.arena.get(f), Node::Constant(Constant::Infinity)));
+
         let mut num_prod = Rational::one();
         let mut num_count = 0usize;
         let mut had_one = false;
@@ -133,8 +154,13 @@ impl Rule for SimplifyMulRule {
         for &f in &factors {
             if let Some(q) = as_rational(cx.arena, f) {
                 if q.is_zero() {
-                    let z = cx.arena.int(0i64)?;
-                    return Ok(Some(Rewrite::simple(z, "arith.fold_mul")));
+                    // Indeterminate `0 * ∞` must yield `Undefined`, never `0`.
+                    let out = if has_infinity {
+                        cx.arena.constant(Constant::Undefined)?
+                    } else {
+                        cx.arena.int(0i64)?
+                    };
+                    return Ok(Some(Rewrite::simple(out, "arith.fold_mul")));
                 }
                 if q.is_one() {
                     had_one = true;
@@ -181,6 +207,11 @@ impl Rule for SimplifyMulRule {
                         sum = sum + r;
                     }
                     if sum.is_zero() {
+                        // Indeterminate `∞ / ∞` (`∞^1 * ∞^-1`) must yield `Undefined`, never `1`.
+                        if matches!(cx.arena.get(base), Node::Constant(Constant::Infinity)) {
+                            let u = cx.arena.constant(Constant::Undefined)?;
+                            return Ok(Some(Rewrite::simple(u, "arith.fold_mul")));
+                        }
                         if had_neg && !is_provably_nonzero(cx.arena, cx.syms, base) {
                             assumptions.push(Assume::NonZero(base));
                         }
@@ -252,9 +283,10 @@ impl Rule for SimplifyPowRule {
         // Exponent is 0.
         if let Some(q_exp) = as_rational(cx.arena, exp) {
             if q_exp.is_zero() {
-                if let Some(q_base) = as_rational(cx.arena, base)
-                    && q_base.is_zero()
-                {
+                let is_indeterminate_base =
+                    matches!(cx.arena.get(base), Node::Constant(Constant::Infinity))
+                        || as_rational(cx.arena, base).is_some_and(|q| q.is_zero());
+                if is_indeterminate_base {
                     let u = cx.arena.constant(Constant::Undefined)?;
                     return Ok(Some(Rewrite::simple(u, "arith.fold_pow")));
                 }
@@ -287,6 +319,15 @@ impl Rule for SimplifyPowRule {
                 return Ok(Some(Rewrite::simple(after, "arith.fold_pow")));
             }
             if q_base.is_one() {
+                // Indeterminate `1^∞` / `1^(-∞)` must yield `Undefined`, never `1`.
+                let (_, exp_base) = split_coeff_and_base(cx.arena, exp);
+                if exp_base
+                    .iter()
+                    .any(|&f| matches!(cx.arena.get(f), Node::Constant(Constant::Infinity)))
+                {
+                    let u = cx.arena.constant(Constant::Undefined)?;
+                    return Ok(Some(Rewrite::simple(u, "arith.fold_pow")));
+                }
                 let one = cx.arena.int(1i64)?;
                 return Ok(Some(Rewrite::simple(one, "arith.fold_pow")));
             }
@@ -315,13 +356,26 @@ impl Rule for SimplifyPowRule {
             return Ok(None);
         }
 
-        // `(a^b)^k -> a^(b*k)` for exact integer `k`.
+        // `(a^b)^k -> a^(b*k)` for exact integer `k`, ONLY when mathematically sound:
+        // - `b` is an exact integer (e.g. `(x^2)^3 = x^6`), OR
+        // - `a` is provably non-negative (e.g. `(sqrt(2))^2 = 2`), OR
+        // - `b` is an odd-denominator rational in `DomainMode::Real` (e.g. `(cbrt(x))^3 = x`).
+        // Never silently collapse `(sqrt(x))^2 -> x` when `x` could be negative in `ℝ`.
         if let (Node::Pow(inner_base, inner_exp), Node::Integer(_)) =
             (cx.arena.get(base).clone(), cx.arena.get(exp).clone())
         {
-            let new_exp = cx.arena.mul(vec![inner_exp, exp])?;
-            let after = cx.arena.pow(inner_base, new_exp)?;
-            return Ok(Some(Rewrite::simple(after, "alg.combine_like_bases")));
+            let sound = matches!(cx.arena.get(inner_exp), Node::Integer(_))
+                || is_provably_nonnegative(cx.arena, cx.syms, inner_base)
+                || (cx.ctx.domain == DomainMode::Real
+                    && matches!(
+                        cx.arena.get(inner_exp),
+                        Node::Rational(r) if !(&r.denom() % &Integer::from(2i64)).is_zero()
+                    ));
+            if sound {
+                let new_exp = cx.arena.mul(vec![inner_exp, exp])?;
+                let after = cx.arena.pow(inner_base, new_exp)?;
+                return Ok(Some(Rewrite::simple(after, "alg.combine_like_bases")));
+            }
         }
 
         // `(a * b)^k -> a^k * b^k` for small integer `k` (keeps monomials normalized).
@@ -491,26 +545,58 @@ impl Rule for BuiltinEvalRule {
                 }
             }
             (mathrix_ir::BuiltinFn::Ln, [x]) => {
-                if let Some(q) = as_rational(cx.arena, *x)
-                    && q.is_one()
-                {
-                    let z = cx.arena.int(0i64)?;
-                    return Ok(Some(Rewrite::simple(z, "arith.fold_pow")));
+                if let Some(q) = as_rational(cx.arena, *x) {
+                    if !q.is_positive() && cx.ctx.domain == DomainMode::Real {
+                        let u = cx.arena.constant(Constant::Undefined)?;
+                        return Ok(Some(Rewrite::simple(u, "arith.fold_pow")));
+                    }
+                    if q.is_one() {
+                        let z = cx.arena.int(0i64)?;
+                        return Ok(Some(Rewrite::simple(z, "arith.fold_pow")));
+                    }
                 }
                 if matches!(cx.arena.get(*x), Node::Constant(Constant::E)) {
                     let one = cx.arena.int(1i64)?;
                     return Ok(Some(Rewrite::simple(one, "arith.fold_pow")));
                 }
+                if let Node::Pow(base, exp) = cx.arena.get(*x).clone()
+                    && matches!(cx.arena.get(base), Node::Constant(Constant::E))
+                    && as_rational(cx.arena, exp).is_some()
+                {
+                    return Ok(Some(Rewrite::simple(exp, "arith.fold_pow")));
+                }
             }
             (mathrix_ir::BuiltinFn::Log10, [x]) => {
                 if let Some(q) = as_rational(cx.arena, *x) {
-                    if q.is_one() {
+                    if !q.is_positive() && cx.ctx.domain == DomainMode::Real {
+                        let u = cx.arena.constant(Constant::Undefined)?;
+                        return Ok(Some(Rewrite::simple(u, "arith.fold_pow")));
+                    }
+                    if let Some(k) = exact_log_rational(&q, &Integer::from(10i64)) {
+                        let out = cx.arena.int(k)?;
+                        return Ok(Some(Rewrite::simple(out, "arith.fold_pow")));
+                    }
+                }
+            }
+            (mathrix_ir::BuiltinFn::LogBase, [b, x]) => {
+                if let (Some(qb), Some(qx)) = (as_rational(cx.arena, *b), as_rational(cx.arena, *x))
+                {
+                    if cx.ctx.domain == DomainMode::Real
+                        && (!qb.is_positive() || qb.is_one() || !qx.is_positive())
+                    {
+                        let u = cx.arena.constant(Constant::Undefined)?;
+                        return Ok(Some(Rewrite::simple(u, "arith.fold_pow")));
+                    }
+                    if qx.is_one() && qb.is_positive() && !qb.is_one() {
                         let z = cx.arena.int(0i64)?;
                         return Ok(Some(Rewrite::simple(z, "arith.fold_pow")));
                     }
-                    if q.is_integer() && q.numer() == 10i64 {
-                        let one = cx.arena.int(1i64)?;
-                        return Ok(Some(Rewrite::simple(one, "arith.fold_pow")));
+                    if qb.is_integer() && qb.numer() > Integer::one() {
+                        let base_int = qb.numer();
+                        if let Some(k) = exact_log_rational(&qx, &base_int) {
+                            let out = cx.arena.int(k)?;
+                            return Ok(Some(Rewrite::simple(out, "arith.fold_pow")));
+                        }
                     }
                 }
             }
@@ -532,4 +618,38 @@ impl Rule for BuiltinEvalRule {
         }
         Ok(None)
     }
+}
+
+/// If positive rational `q` equals `base^k` for an exact integer `k` (`base >= 2`), returns
+/// `Some(k)`. Handles both integer powers (`100 = 10^2`) and reciprocals (`1/100 = 10^-2`).
+fn exact_log_rational(q: &Rational, base: &Integer) -> Option<i64> {
+    if !q.is_positive() || base <= &Integer::one() {
+        return None;
+    }
+    if q.is_one() {
+        return Some(0);
+    }
+    if q.is_integer() {
+        exact_log_integer(&q.numer(), base)
+    } else if q.numer().is_one() {
+        exact_log_integer(&q.denom(), base).map(|k| -k)
+    } else {
+        None
+    }
+}
+
+fn exact_log_integer(n: &Integer, base: &Integer) -> Option<i64> {
+    let mut cur = n.clone();
+    let mut k = 0i64;
+    while cur > Integer::one() {
+        if !(&cur % base).is_zero() {
+            return None;
+        }
+        cur = &cur / base;
+        k = k.checked_add(1)?;
+        if k > 10_000 {
+            return None;
+        }
+    }
+    if cur.is_one() { Some(k) } else { None }
 }

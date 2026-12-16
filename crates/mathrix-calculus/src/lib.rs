@@ -132,6 +132,7 @@ pub fn eval_diff_calls(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId,
             };
             let order = if args.len() == 3 {
                 match rcx.arena.get(args[2]) {
+                    Node::Integer(k) if k.is_negative() => return Ok(expr),
                     Node::Integer(k) => {
                         let Some(n) = k.to_u32() else {
                             return Err(Interrupted::BudgetExceeded);
@@ -1154,7 +1155,92 @@ mod tests {
                 let rendered = loc.render(&Template::simple(rule.as_str()), &fmt_expr);
                 assert!(!rendered.is_empty());
                 assert_ne!(rendered, rule.as_str());
+                assert!(
+                    !rendered.contains('{') && !rendered.contains('}'),
+                    "unresolved placeholder in `{}` ({lang:?}): {rendered}",
+                    rule.as_str()
+                );
             }
         }
+    }
+
+    #[test]
+    fn adversarial_calculus_soundness_matrix() {
+        let code_of = |src: &str, var: &str, angle: AngleMode| -> String {
+            let (arena, syms, _, out, _) = diff_expr(src, var, angle);
+            print_code(&to_display(&arena, &syms, out, &DisplayOptions::default()))
+        };
+
+        // Base-10 log(x) MUST differentiate to 1/(x*ln(10)), NEVER 1/x!
+        let d_log = code_of("log(x)", "x", AngleMode::Radian);
+        assert!(
+            d_log.contains("ln(10)"),
+            "diff(log(x), x) MUST contain ln(10), got `{d_log}`"
+        );
+        assert_ne!(d_log, "1/x");
+
+        assert_eq!(code_of("42", "x", AngleMode::Radian), "0");
+        assert_eq!(code_of("y", "x", AngleMode::Radian), "0");
+        assert_eq!(code_of("x", "x", AngleMode::Radian), "1");
+        assert_eq!(code_of("1/x", "x", AngleMode::Radian), "-(1/x^2)");
+        assert_eq!(code_of("sqrt(x)", "x", AngleMode::Radian), "1/(2*sqrt(x))");
+        assert_eq!(code_of("sin(30°)", "x", AngleMode::Radian), "0");
+        assert_eq!(code_of("sin(30°)", "x", AngleMode::Degree), "0");
+
+        // diff(abs(x), x) MUST NOT simplify to bogus `1`!
+        let d_abs = code_of("abs(x)", "x", AngleMode::Radian);
+        assert_eq!(d_abs, "x/abs(x)");
+
+        // Degree-mode sin(x) derivative numerically verified at both x = 30 and x = 45.
+        let (a_deg, s_deg, f_deg, df_deg, _) = diff_expr("sin(x)", "x", AngleMode::Degree);
+        assert_matches_central_diff(&a_deg, &s_deg, f_deg, df_deg, "x", &Rational::from(30i64));
+        assert_matches_central_diff(&a_deg, &s_deg, f_deg, df_deg, "x", &Rational::from(45i64));
+
+        // Nested and higher-order derivatives: diff(diff(x^4, x), x), order 0, order 5, negative order.
+        let run_eval_diff = |src: &str| -> String {
+            let mut syms = SymbolTable::new();
+            let mut arena = Arena::default();
+            let ctx = EvalContext::default();
+            let budget = Budget::default();
+            let cancel = CancelToken::new();
+            let mut sink = NoopSink;
+            let p = parse(src, &ParseConfig::default());
+            let id = lower(&p.ast, &mut arena, &mut syms, &ctx).unwrap();
+            let out = {
+                let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+                eval_diff_calls(&mut rcx, id).unwrap()
+            };
+            print_code(&to_display(&arena, &syms, out, &DisplayOptions::default()))
+        };
+        assert_eq!(run_eval_diff("diff(diff(x^4, x), x)"), "12*x^2");
+        assert_eq!(run_eval_diff("diff(x^4, x, 2)"), "12*x^2");
+        assert_eq!(run_eval_diff("diff(x^4, x, 0)"), "x^4");
+        assert_eq!(run_eval_diff("diff(x^4, x, 5)"), "0");
+        assert_eq!(run_eval_diff("diff(x^4, x, -1)"), "diff(x^4, x, -1)");
+
+        // Circle `r = 2` polar slope at theta = pi/4 must equal -1.
+        let mut syms = SymbolTable::new();
+        let mut arena = Arena::default();
+        let ctx = EvalContext::default();
+        let two = arena.int(2i64).unwrap();
+        let theta = syms.intern("theta");
+        let budget = Budget::default();
+        let cancel = CancelToken::new();
+        let mut sink = NoopSink;
+        let slope_id = {
+            let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+            polar_slope(&mut rcx, two, theta).unwrap()
+        };
+        let prec = Precision::clamped(128);
+        let pi_over_4 = Ball::pi(prec)
+            .div(&Ball::from_i64(4), prec)
+            .expect("div by 4");
+        let mut env = FxHashMap::default();
+        env.insert(theta, pi_over_4);
+        let val = eval_ball(&arena, slope_id, &env, prec).unwrap();
+        assert!(
+            val.add(&Ball::one(), prec).contains_zero(),
+            "circle polar slope at pi/4 must equal -1, got {val:?}"
+        );
     }
 }

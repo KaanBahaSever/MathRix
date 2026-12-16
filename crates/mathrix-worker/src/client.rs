@@ -323,10 +323,27 @@ impl WorkerHandle {
             // Wall-clock timeout enforcement.
             if start.elapsed() >= self.limits.timeout {
                 let _ = self.send_cancel(job_id);
-                // Give brief polite window, then hard kill.
-                if let Ok(Ok(Some(Frame::Response(resp)))) =
+                // Give brief polite window; if worker cancelled cleanly, keep it alive
+                // but still report `ErrorKind::Timeout` to the caller!
+                if let Ok(Ok(Some(Frame::Response(mut resp)))) =
                     self.rx.recv_timeout(CANCEL_GRACE_PERIOD)
                 {
+                    if matches!(
+                        &resp.result,
+                        Err(ErrorDto {
+                            kind: ErrorKind::Cancelled,
+                            ..
+                        })
+                    ) {
+                        resp.result = Err(ErrorDto {
+                            kind: ErrorKind::Timeout,
+                            message: format!(
+                                "computation exceeded timeout of {} ms",
+                                self.limits.timeout.as_millis()
+                            ),
+                            span: None,
+                        });
+                    }
                     return *resp;
                 }
                 self.kill();

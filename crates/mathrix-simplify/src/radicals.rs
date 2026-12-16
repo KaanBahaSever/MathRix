@@ -1,10 +1,10 @@
-use mathrix_ir::{BuiltinFn, DomainMode, ExprId, Interrupted, Node};
+use mathrix_ir::{BuiltinFn, Constant, DomainMode, ExprId, Interrupted, Node};
 use mathrix_num::{Integer, Rational};
 use mathrix_rules::{Rewrite, RewriteCtx, Rule};
 use mathrix_steps::{RuleId, StepLevel};
 
 use crate::helpers::{
-    as_rational, extract_perfect_power_factor, is_half, is_provably_nonnegative,
+    as_rational, extract_perfect_power_factor, intern_rational, is_half, is_provably_nonnegative,
     split_coeff_and_base,
 };
 
@@ -71,6 +71,11 @@ impl Rule for ExtractRadicalRule {
                         };
                         return Ok(Some(Rewrite::simple(after, rule_key)));
                     }
+                } else if cx.ctx.domain == DomainMode::Real {
+                    // Even root of a negative real constant is undefined in ℝ (ADR-0008).
+                    // Prevents `sqrt(-1)*sqrt(-1)` from combining into real values in ℝ mode.
+                    let u = cx.arena.constant(Constant::Undefined)?;
+                    return Ok(Some(Rewrite::simple(u, rule_key)));
                 }
                 return Ok(None);
             }
@@ -90,45 +95,51 @@ impl Rule for ExtractRadicalRule {
             return Ok(Some(Rewrite::simple(after, rule_key)));
         }
 
-        // Case 2: Positive rational radicand `(p/q)^(1/2) = sqrt(p*q)/q` (simplifies & rationalizes).
-        if k == 2
-            && let Node::Rational(q) = cx.arena.get(base).clone()
-            && q.is_positive()
-        {
-            let num = q.numer();
-            let den = q.denom();
-            let prod = &num * &den;
-            let (outer, inner) = extract_perfect_power_factor(&prod, 2);
-            let Ok(coeff) = Rational::new(outer, den) else {
-                return Ok(None);
-            };
-            let coeff_id = cx.arena.rat(coeff)?;
-            let after = if inner.is_one() {
-                coeff_id
-            } else {
-                let inner_id = cx.arena.int(inner)?;
-                let rad = cx.arena.pow(inner_id, exp)?;
-                cx.arena.mul(vec![coeff_id, rad])?
-            };
-            return Ok(Some(Rewrite::simple(after, "radical.rationalize")));
+        // Case 2: Rational radicand `(p/q)^(1/k)`.
+        if let Node::Rational(q) = cx.arena.get(base).clone() {
+            if q.is_negative() && k % 2 == 0 && cx.ctx.domain == DomainMode::Real {
+                let u = cx.arena.constant(Constant::Undefined)?;
+                return Ok(Some(Rewrite::simple(u, rule_key)));
+            }
+            if k == 2 && q.is_positive() {
+                let num = q.numer();
+                let den = q.denom();
+                let prod = &num * &den;
+                let (outer, inner) = extract_perfect_power_factor(&prod, 2);
+                let Ok(coeff) = Rational::new(outer, den) else {
+                    return Ok(None);
+                };
+                let coeff_id = cx.arena.rat(coeff)?;
+                let after = if inner.is_one() {
+                    coeff_id
+                } else {
+                    let inner_id = cx.arena.int(inner)?;
+                    let rad = cx.arena.pow(inner_id, exp)?;
+                    cx.arena.mul(vec![coeff_id, rad])?
+                };
+                return Ok(Some(Rewrite::simple(after, "radical.rationalize")));
+            }
         }
 
         // Case 3: `sqrt(a^2) -> |a|` (or `a` when `a >= 0`).
+        // Valid in `DomainMode::Real` (in `ℂ`, `sqrt(i^2) = i != |i| = 1`).
         if k == 2
             && let Node::Pow(inner_base, inner_exp) = cx.arena.get(base).clone()
             && let Node::Integer(p) = cx.arena.get(inner_exp).clone()
             && p == 2i64
         {
-            let after = if is_provably_nonnegative(cx.arena, cx.syms, inner_base) {
-                inner_base
-            } else {
-                cx.arena.apply_builtin(BuiltinFn::Abs, vec![inner_base])?
-            };
-            return Ok(Some(Rewrite::simple(after, "radical.extract_square")));
+            if is_provably_nonnegative(cx.arena, cx.syms, inner_base) {
+                return Ok(Some(Rewrite::simple(inner_base, "radical.extract_square")));
+            }
+            if cx.ctx.domain == DomainMode::Real {
+                let after = cx.arena.apply_builtin(BuiltinFn::Abs, vec![inner_base])?;
+                return Ok(Some(Rewrite::simple(after, "radical.extract_square")));
+            }
         }
 
-        // Case 4: `sqrt(a^2 * b * ...)` — extract squared factors from a product.
+        // Case 4: `sqrt(a^2 * b * ...)` — extract squared factors from a product (Real domain).
         if k == 2
+            && cx.ctx.domain == DomainMode::Real
             && let Node::Mul(factors) = cx.arena.get(base).clone()
         {
             let mut extracted: Vec<ExprId> = Vec::new();
@@ -182,6 +193,37 @@ impl Rule for RationalizeRule {
         let Node::Pow(base, exp) = cx.arena.get(e).clone() else {
             return Ok(None);
         };
+
+        // Case A: Binomial square-root conjugate denominator `1 / (c1*sqrt(d1) + c2*sqrt(d2))`
+        // (e.g. `1 / (sqrt(2) - 1) -> 1 + sqrt(2)`, `1 / (sqrt(3) - sqrt(2)) -> sqrt(3) + sqrt(2)`).
+        if let Node::Integer(k) = cx.arena.get(exp)
+            && k.is_neg_one()
+            && let Node::Add(terms) = cx.arena.get(base).clone()
+            && terms.len() == 2
+            && let (Some((c1, d1)), Some((c2, d2))) = (
+                extract_rational_or_sqrt(cx.arena, terms[0]),
+                extract_rational_or_sqrt(cx.arena, terms[1]),
+            )
+            && d1.is_positive()
+            && d2.is_positive()
+            && (!d1.is_one() || !d2.is_one())
+        {
+            // (c1*sqrt(d1) + c2*sqrt(d2)) * (c1*sqrt(d1) - c2*sqrt(d2)) = c1^2*d1 - c2^2*d2
+            let denom = (&(&c1 * &c1) * &d1) - (&(&c2 * &c2) * &d2);
+            if !denom.is_zero() {
+                let Ok(inv_denom) = Rational::new(denom.denom(), denom.numer()) else {
+                    return Ok(None);
+                };
+                let k1 = &c1 * &inv_denom;
+                let k2 = -(&c2 * &inv_denom);
+                let t1 = build_rat_times_sqrt(cx.arena, k1, d1)?;
+                let t2 = build_rat_times_sqrt(cx.arena, k2, d2)?;
+                let after = cx.arena.add(vec![t1, t2])?;
+                return Ok(Some(Rewrite::simple(after, "radical.rationalize")));
+            }
+        }
+
+        // Case B: Single square-root denominator `n^(-1/2) -> (1/n) * sqrt(n)`.
         let Node::Rational(r) = cx.arena.get(exp).clone() else {
             return Ok(None);
         };
@@ -201,6 +243,35 @@ impl Rule for RationalizeRule {
         let root_id = cx.arena.sqrt(base)?;
         let after = cx.arena.mul(vec![inv_id, root_id])?;
         Ok(Some(Rewrite::simple(after, "radical.rationalize")))
+    }
+}
+
+/// Extracts `(c, d)` from either a pure rational `c` (returning `(c, 1)`) or `c * sqrt(d)`.
+fn extract_rational_or_sqrt(arena: &mathrix_ir::Arena, id: ExprId) -> Option<(Rational, Rational)> {
+    if let Some(q) = as_rational(arena, id) {
+        return Some((q, Rational::one()));
+    }
+    extract_rational_times_sqrt(arena, id)
+}
+
+fn build_rat_times_sqrt(
+    arena: &mut mathrix_ir::Arena,
+    coeff: Rational,
+    radicand: Rational,
+) -> Result<ExprId, Interrupted> {
+    if coeff.is_zero() {
+        return arena.int(0i64);
+    }
+    if radicand.is_one() {
+        return intern_rational(arena, coeff);
+    }
+    let rad_id = intern_rational(arena, radicand)?;
+    let root = arena.sqrt(rad_id)?;
+    if coeff.is_one() {
+        Ok(root)
+    } else {
+        let c_id = intern_rational(arena, coeff)?;
+        arena.mul(vec![c_id, root])
     }
 }
 

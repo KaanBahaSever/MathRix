@@ -253,4 +253,146 @@ mod tests {
             prop_assert_eq!(code1, code2);
         }
     }
+
+    #[test]
+    fn adversarial_precedence_unicode_and_comma_decimal() {
+        let eval_code = |src: &str, cfg: ParseConfig, angle: AngleMode| -> String {
+            let p = parse(src, &cfg);
+            assert!(
+                !p.ast.has_errors(),
+                "parse failed for `{src}`: {:?}",
+                p.diagnostics
+            );
+            let mut arena = Arena::default();
+            let mut syms = SymbolTable::new();
+            let ctx = EvalContext {
+                angle,
+                ..EvalContext::default()
+            };
+            let id = lower(&p.ast, &mut arena, &mut syms, &ctx).unwrap();
+            print_code(&to_display(&arena, &syms, id, &DisplayOptions::default()))
+        };
+
+        let dot = ParseConfig::default();
+        let comma = ParseConfig {
+            decimal: DecimalMark::Comma,
+        };
+
+        // Right-associative power & unary precedence.
+        assert_eq!(eval_code("-x^2", dot, AngleMode::Radian), "-x^2");
+        assert_eq!(eval_code("2^3^2", dot, AngleMode::Radian), "2^(3^2)");
+        assert_eq!(eval_code("-2^2", dot, AngleMode::Radian), "-2^2");
+        assert_eq!(eval_code("(-2)^2", dot, AngleMode::Radian), "(-2)^2");
+        assert_eq!(eval_code("2^-3", dot, AngleMode::Radian), "1/2^3");
+        assert_eq!(eval_code("1/2*x", dot, AngleMode::Radian), "1*x/2");
+        assert_eq!(eval_code("1/2x", dot, AngleMode::Radian), "1*x/2");
+        assert_eq!(eval_code("--x", dot, AngleMode::Radian), "x");
+        assert_eq!(eval_code("+x", dot, AngleMode::Radian), "x");
+
+        // Unicode operators, Greek letters, and superscripts `²`, `³`, `⁻²`.
+        assert_eq!(
+            eval_code("x² + 2×x − 3÷2", dot, AngleMode::Radian),
+            "x^2 + 2*x - 3/2"
+        );
+        assert_eq!(eval_code("-x²", dot, AngleMode::Radian), "-x^2");
+        assert_eq!(eval_code("x³ + x⁻²", dot, AngleMode::Radian), "x^3 + 1/x^2");
+        assert_eq!(
+            eval_code("r = 1 + cos(θ)", dot, AngleMode::Radian),
+            "r = 1 + cos(θ)"
+        );
+        assert_eq!(eval_code("2π", dot, AngleMode::Radian), "2*pi");
+
+        // Comma decimal mode (`1,5 + 2,5`, `max(1,5; 2,5)`).
+        assert_eq!(
+            eval_code("1,5 + 2,5", comma, AngleMode::Radian),
+            "3/2 + 5/2"
+        );
+        assert_eq!(
+            eval_code("max(1,5; 2,5)", comma, AngleMode::Radian),
+            "max(3/2, 5/2)"
+        );
+
+        // `sin(30° + 60°)` lowers identically in both Radian and Degree modes (no double-scaling!).
+        let s_rad = eval_code("sin(30° + 60°)", dot, AngleMode::Radian);
+        let s_deg = eval_code("sin(30° + 60°)", dot, AngleMode::Degree);
+        assert_eq!(s_rad, s_deg);
+    }
+
+    #[test]
+    fn adversarial_deep_nesting_and_unclosed_delimiters_never_overflow() {
+        let dot = ParseConfig::default();
+
+        // 2000 nested parentheses must hit RecursionLimit gracefully without stack overflow.
+        let deep_parens = format!("{}1{}", "(".repeat(2000), ")".repeat(2000));
+        let out_p = parse(&deep_parens, &dot);
+        assert!(out_p.ast.has_errors());
+        assert!(out_p.diagnostics.iter().any(|d| d.code == "RecursionLimit"));
+
+        // 1000 nested right-associative powers `x^x^x^...`.
+        let deep_pow = vec!["x"; 1000].join("^");
+        let out_pow = parse(&deep_pow, &dot);
+        assert!(out_pow.ast.has_errors());
+        assert!(
+            out_pow
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "RecursionLimit")
+        );
+
+        // 1000 nested unary minuses `---...x`.
+        let deep_neg = format!("{}x", "-".repeat(1000));
+        let out_neg = parse(&deep_neg, &dot);
+        assert!(out_neg.ast.has_errors());
+
+        // 2000 left-associative additions `1 + 1 + ...` parse & lower cleanly without stack overflow!
+        let long_sum = vec!["1"; 2000].join("+");
+        let out_sum = parse(&long_sum, &dot);
+        assert!(!out_sum.ast.has_errors());
+        let mut arena = Arena::default();
+        let mut syms = SymbolTable::new();
+        let lowered = lower(&out_sum.ast, &mut arena, &mut syms, &EvalContext::default()).unwrap();
+        assert!(matches!(arena.get(lowered), mathrix_ir::Node::Add(xs) if xs.len() == 2000));
+
+        // Unclosed paren & call MUST set `ast.has_errors() == true`!
+        for broken in ["(1 + 2", "sin(x", "log(2, 8"] {
+            let out = parse(broken, &dot);
+            assert!(out.ast.has_errors(), "`{broken}` must set ast.has_errors()");
+            let mut a = Arena::default();
+            let mut s = SymbolTable::new();
+            assert!(lower(&out.ast, &mut a, &mut s, &EvalContext::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn adversarial_print_code_roundtrips() {
+        let cases = [
+            "(-2)^x",
+            "(a + b)/(c + d)",
+            "r = 1 + cos(theta)",
+            "-x^2",
+            "2^(3^4)",
+            "--x",
+            "(-2)^(-3)",
+        ];
+        for src in cases {
+            let mut syms = SymbolTable::new();
+            let mut arena = Arena::default();
+            let ctx = EvalContext::default();
+
+            let p1 = parse_dot(src);
+            assert!(!p1.ast.has_errors(), "failed parsing `{src}`");
+            let id1 = lower(&p1.ast, &mut arena, &mut syms, &ctx).unwrap();
+            let code1 = print_code(&to_display(&arena, &syms, id1, &DisplayOptions::default()));
+
+            let p2 = parse_dot(&code1);
+            assert!(
+                !p2.ast.has_errors(),
+                "failed reparsing `{code1}` from `{src}`: {:?}",
+                p2.diagnostics
+            );
+            let id2 = lower(&p2.ast, &mut arena, &mut syms, &ctx).unwrap();
+            let code2 = print_code(&to_display(&arena, &syms, id2, &DisplayOptions::default()));
+            assert_eq!(code1, code2, "non-idempotent print_code for `{src}`");
+        }
+    }
 }

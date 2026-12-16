@@ -167,7 +167,7 @@ fn fmt_code(node: &DNode, parent_prec: u8, out: &mut String) {
         DNode::Sym(name) => out.push_str(name),
         DNode::Const(c) => out.push_str(c.code_name()),
         DNode::Neg(inner) => {
-            let need_paren = parent_prec >= P_POW;
+            let need_paren = parent_prec > P_UNARY;
             if need_paren {
                 out.push('(');
             }
@@ -221,7 +221,12 @@ fn fmt_code(node: &DNode, parent_prec: u8, out: &mut String) {
                 if idx > 0 {
                     out.push('*');
                 }
-                fmt_code(f, P_PROD, out);
+                let factor_prec = if idx > 0 && matches!(f, DNode::Neg(_)) {
+                    P_UNARY + 1
+                } else {
+                    P_PROD
+                };
+                fmt_code(f, factor_prec, out);
             }
             if need_paren {
                 out.push(')');

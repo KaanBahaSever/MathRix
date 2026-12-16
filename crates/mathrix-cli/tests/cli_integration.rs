@@ -329,3 +329,132 @@ fn sprint2_calculus_diff_verify_degree_hint_and_polar_slope() {
         "unexpected polar slope for cardioid: `{slope}`"
     );
 }
+
+#[test]
+fn qa_verify_soundness_traps() {
+    // 1. sqrt(x^2) == x MUST be False (exit 1) with a negative counterexample!
+    let (c, j, _) = run_cli(&["verify", "sqrt(x^2)", "x", "--json"]);
+    assert_eq!(c, 1, "sqrt(x^2) == x must be refuted: {j}");
+    assert_eq!(j["result"]["verdict"], "refuted");
+
+    // 2. diff(log(x), x) == 1/x MUST be False (log is base 10!); diff(ln(x), x) == 1/x MUST be True!
+    let (c_log, j_log, _) = run_cli(&["verify", "diff(log(x), x)", "1/x", "--json"]);
+    assert_eq!(c_log, 1, "diff(log(x), x) == 1/x must be refuted: {j_log}");
+    let (c_ln, j_ln, _) = run_cli(&["verify", "diff(ln(x), x)", "1/x", "--json"]);
+    assert_eq!(c_ln, 0, "diff(ln(x), x) == 1/x must be proven: {j_ln}");
+
+    // 3. Radical denesting sign correctness: sqrt(3 - 2*sqrt(2)) == sqrt(2) - 1 (POSITIVE!), NOT 1 - sqrt(2)!
+    let (c_den_ok, j_den_ok, _) =
+        run_cli(&["verify", "sqrt(3 - 2*sqrt(2))", "sqrt(2) - 1", "--json"]);
+    assert_eq!(c_den_ok, 0, "positive denest must be proven: {j_den_ok}");
+    let (c_den_bad, j_den_bad, _) =
+        run_cli(&["verify", "sqrt(3 - 2*sqrt(2))", "1 - sqrt(2)", "--json"]);
+    assert_eq!(c_den_bad, 1, "negative denest must be refuted: {j_den_bad}");
+
+    // 4. Undefined expressions: `1/0 == 0` MUST NEVER be Proven (exit 0)!
+    let (c_undef, j_undef, _) = run_cli(&["verify", "1/0", "0", "--json"]);
+    assert_ne!(c_undef, 0, "1/0 == 0 must never be proven: {j_undef}");
+
+    // 5. Angle modes: sin(30) == 1/2 is True in deg, False in rad; sin(30°) == 1/2 is True in both!
+    let (c_deg, j_deg, _) = run_cli(&["verify", "sin(30)", "1/2", "--angle", "deg", "--json"]);
+    assert_eq!(c_deg, 0, "sin(30) deg must be proven: {j_deg}");
+    let (c_rad, j_rad, _) = run_cli(&["verify", "sin(30)", "1/2", "--angle", "rad", "--json"]);
+    assert_eq!(c_rad, 1, "sin(30) rad must be refuted: {j_rad}");
+    let (c_exp_rad, j_exp_rad, _) =
+        run_cli(&["verify", "sin(30°)", "1/2", "--angle", "rad", "--json"]);
+    assert_eq!(c_exp_rad, 0, "sin(30°) rad must be proven: {j_exp_rad}");
+    let (c_exp_deg, j_exp_deg, _) =
+        run_cli(&["verify", "sin(30°)", "1/2", "--angle", "deg", "--json"]);
+    assert_eq!(c_exp_deg, 0, "sin(30°) deg must be proven: {j_exp_deg}");
+}
+
+#[test]
+fn qa_five_rapid_cancel_cycles_on_supervisor_preserve_session_replay() {
+    let limits = Limits {
+        mem_mib: 512,
+        timeout: Duration::from_secs(10),
+    };
+    let mut sup = Supervisor::start_exe(mathrix_bin(), WorkerKind::Interactive, limits, true)
+        .expect("start supervisor");
+    sup.set_session(SessionLogDto {
+        session_rev: 1,
+        definitions: vec![("m".to_owned(), "7".to_owned())],
+        assumptions: vec!["x > 0".to_owned()],
+        ..SessionLogDto::default()
+    })
+    .expect("set session");
+
+    for cycle in 0..5_u32 {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel_flag);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            trigger.store(true, Ordering::Release);
+        });
+        let resp = sup.run(
+            RequestBody::Eval {
+                input: "(a+b+c+d+e+f)^8".to_owned(),
+                opts: EvalOpts {
+                    goal: GoalDto::Expand,
+                    ..EvalOpts::default()
+                },
+            },
+            Some(&cancel_flag),
+        );
+        t.join().unwrap();
+        let err = match resp.result {
+            Err(e) => e,
+            Ok(r) => panic!("cycle {cycle} heavy expand should cancel, got {r:?}"),
+        };
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+
+        // Immediately verify warm standby recovered cleanly and replayed `m = 7`!
+        let check = sup
+            .run(
+                RequestBody::Eval {
+                    input: "6 * m".to_owned(),
+                    opts: EvalOpts::default(),
+                },
+                None,
+            )
+            .result
+            .unwrap_or_else(|e| panic!("cycle {cycle} recovery eval failed: {e:?}"));
+        assert_eq!(check.exact_code, "42");
+    }
+}
+
+#[test]
+fn qa_timeout_ms_and_cli_error_resilience() {
+    // Hard timeout enforcement maps cleanly to ErrorKind::Timeout and exit code 4.
+    let (c_to, j_to, _) = run_cli(&[
+        "eval",
+        "(a+b+c+d+e+f)^8",
+        "--goal",
+        "expand",
+        "--timeout-ms",
+        "40",
+        "--json",
+    ]);
+    assert_eq!(c_to, 4, "expected timeout exit 4: {j_to}");
+    assert_eq!(j_to["error"]["kind"], "timeout");
+
+    // Empty input -> syntax error exit 3 (zero panic).
+    let (c_empty, j_empty, _) = run_cli(&["eval", "", "--json"]);
+    assert_eq!(c_empty, 3, "empty input must be exit 3: {j_empty}");
+    assert_eq!(j_empty["error"]["kind"], "syntax");
+
+    // Unknown flag -> non-zero clap error (never panics).
+    let bad_flag = Command::new(mathrix_bin())
+        .args(["eval", "1+1", "--nonexistent-flag"])
+        .output()
+        .expect("spawn mathrix");
+    assert!(!bad_flag.status.success());
+
+    // Deeply nested input (600 parens) -> clean result or clean exit 3, NEVER stack overflow!
+    let deep = format!("{}1{}", "(".repeat(600), ")".repeat(600));
+    let (c_deep, j_deep, _) = run_cli(&["eval", &deep, "--json"]);
+    assert!(
+        c_deep == 0 || c_deep == 3,
+        "deeply nested input must not crash/abort (exit={c_deep}): {j_deep}"
+    );
+}

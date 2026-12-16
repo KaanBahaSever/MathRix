@@ -90,10 +90,18 @@ impl WorkerBridge {
                 }
             }
 
-            guard
-                .as_mut()
-                .expect("supervisor initialized")
-                .run(body, Some(cancel_flag.as_ref()))
+            match guard.as_mut() {
+                Some(sup) => sup.run(body, Some(cancel_flag.as_ref())),
+                None => Response {
+                    job_id: 0,
+                    session_rev: 0,
+                    result: Err(ErrorDto {
+                        kind: ErrorKind::Internal,
+                        message: "worker supervisor unavailable".to_owned(),
+                        span: None,
+                    }),
+                },
+            }
         };
 
         if let Ok(mut slot) = self.active_cancel.lock()

@@ -325,4 +325,55 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn arena_cmp_total_order_across_all_node_variants() {
+        let mut syms = SymbolTable::new();
+        let x_s = syms.intern("x");
+        let y_s = syms.intern("y");
+        let f_s = syms.intern("f");
+        let mut arena = Arena::default();
+
+        let n_neg = arena.int(-5i64).unwrap();
+        let n_rat = arena.rat(Rational::from_i64_pair(1, 2).unwrap()).unwrap();
+        let n_int = arena.int(2i64).unwrap();
+        let c_pi = arena.constant(Constant::Pi).unwrap();
+        let c_inf = arena.constant(Constant::Infinity).unwrap();
+        let c_undef = arena.constant(Constant::Undefined).unwrap();
+        let s_x = arena.sym(x_s).unwrap();
+        let s_y = arena.sym(y_s).unwrap();
+        let pow_xy = arena.pow(s_x, n_int).unwrap();
+        let mul_xy = arena.mul(vec![s_x, s_y]).unwrap();
+        let add_xy = arena.add(vec![s_x, s_y]).unwrap();
+        let fn_log10 = arena.apply_builtin(BuiltinFn::Log10, vec![s_x]).unwrap();
+        let fn_logb = arena
+            .apply_builtin(BuiltinFn::LogBase, vec![n_int, s_x])
+            .unwrap();
+        let fn_sin = arena.apply_builtin(BuiltinFn::Sin, vec![s_x]).unwrap();
+        let fn_user = arena.apply_user(f_s, vec![s_x]).unwrap();
+        let rel_eq = arena.rel(RelOp::Eq, s_x, s_y).unwrap();
+        let rel_lt = arena.rel(RelOp::Lt, s_x, s_y).unwrap();
+
+        let all = [
+            n_neg, n_rat, n_int, c_pi, c_inf, c_undef, s_x, s_y, pow_xy, mul_xy, add_xy, fn_log10,
+            fn_logb, fn_sin, fn_user, rel_eq, rel_lt,
+        ];
+
+        for &a in &all {
+            assert_eq!(arena.cmp(&syms, a, a), Ordering::Equal);
+            for &b in &all {
+                let ab = arena.cmp(&syms, a, b);
+                let ba = arena.cmp(&syms, b, a);
+                assert_eq!(ab, ba.reverse());
+                assert_eq!(ab == Ordering::Equal, a == b);
+                for &c in &all {
+                    let bc = arena.cmp(&syms, b, c);
+                    let ac = arena.cmp(&syms, a, c);
+                    if ab != Ordering::Greater && bc != Ordering::Greater {
+                        assert_ne!(ac, Ordering::Greater);
+                    }
+                }
+            }
+        }
+    }
 }

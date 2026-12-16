@@ -186,9 +186,12 @@ impl Rational {
         Ok(Self(&self.0 / &rhs.0))
     }
 
-    /// Exact integer power (`exp` may be negative for non-zero base).
+    /// Exact integer power (`exp` may be negative for non-zero base; `0^0` returns `DomainError`).
     pub fn pow_i32(&self, exp: i32) -> Result<Self, NumError> {
         if exp == 0 {
+            if self.is_zero() {
+                return Err(NumError::DomainError("0^0 is undefined"));
+            }
             return Ok(Self::one());
         }
         if exp < 0 {

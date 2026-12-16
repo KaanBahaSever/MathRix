@@ -28,6 +28,11 @@ pub enum LowerError {
     },
 }
 
+/// Maximum non-chain recursion depth permitted during `SurfaceAst → CoreIR` lowering.
+/// Long left-associative `+`/`-`/`*` chains are flattened iteratively so expressions like
+/// `1 + 1 + ... + 1` (thousands of terms) never overflow the call stack.
+const MAX_LOWER_DEPTH: u32 = 256;
+
 /// Lowers a parsed [`SurfaceAst`] into canonical `CoreIR` inside `arena`.
 ///
 /// Key invariants (ADR-0003, ADR-0008, Contract v1.1):
@@ -44,7 +49,7 @@ pub fn lower(
     syms: &mut SymbolTable,
     ctx: &EvalContext,
 ) -> Result<ExprId, LowerError> {
-    lower_node(ast, ast.root, arena, syms, *ctx)
+    lower_node(ast, ast.root, arena, syms, *ctx, 0)
 }
 
 fn lower_node(
@@ -53,7 +58,12 @@ fn lower_node(
     arena: &mut Arena,
     syms: &mut SymbolTable,
     ctx: EvalContext,
+    depth: u32,
 ) -> Result<ExprId, LowerError> {
+    if depth >= MAX_LOWER_DEPTH {
+        return Err(LowerError::Interrupted(Interrupted::BudgetExceeded));
+    }
+    let next_depth = depth + 1;
     match &ast.get(id).kind {
         SNodeKind::IntLit(s) => {
             let val = Integer::parse_decimal(s)?;
@@ -69,7 +79,7 @@ fn lower_node(
         }
         SNodeKind::Const(c) => Ok(arena.constant(*c)?),
         SNodeKind::Paren(inner) | SNodeKind::Pos(inner) => {
-            lower_node(ast, *inner, arena, syms, ctx)
+            lower_node(ast, *inner, arena, syms, ctx, next_depth)
         }
         SNodeKind::Neg(inner) => {
             // Preserve exact negative literals directly when negating an integer/decimal literal
@@ -84,48 +94,76 @@ fn lower_node(
                     Ok(arena.rat(r)?)
                 }
                 _ => {
-                    let x = lower_node(ast, *inner, arena, syms, ctx)?;
+                    let x = lower_node(ast, *inner, arena, syms, ctx, next_depth)?;
                     Ok(arena.neg(x)?)
                 }
             }
         }
-        SNodeKind::Add(a, b) => {
-            let la = lower_node(ast, *a, arena, syms, ctx)?;
-            let lb = lower_node(ast, *b, arena, syms, ctx)?;
-            Ok(arena.add(vec![la, lb])?)
+        SNodeKind::Add(_, _) | SNodeKind::Sub(_, _) => {
+            // Iteratively flatten arbitrary-length left/right additive chains without recursing.
+            let mut work: Vec<(SId, bool)> = vec![(id, false)];
+            let mut terms: Vec<ExprId> = Vec::new();
+            while let Some((cur, negated)) = work.pop() {
+                match &ast.get(cur).kind {
+                    SNodeKind::Add(a, b) => {
+                        work.push((*b, negated));
+                        work.push((*a, negated));
+                    }
+                    SNodeKind::Sub(a, b) => {
+                        work.push((*b, !negated));
+                        work.push((*a, negated));
+                    }
+                    _ => {
+                        let lowered = lower_node(ast, cur, arena, syms, ctx, next_depth)?;
+                        if negated {
+                            terms.push(arena.neg(lowered)?);
+                        } else {
+                            terms.push(lowered);
+                        }
+                    }
+                }
+            }
+            Ok(arena.add(terms)?)
         }
-        SNodeKind::Sub(a, b) => {
-            let la = lower_node(ast, *a, arena, syms, ctx)?;
-            let lb = lower_node(ast, *b, arena, syms, ctx)?;
-            Ok(arena.sub(la, lb)?)
-        }
-        SNodeKind::Mul(a, b) | SNodeKind::ImplicitMul(a, b) => {
-            let la = lower_node(ast, *a, arena, syms, ctx)?;
-            let lb = lower_node(ast, *b, arena, syms, ctx)?;
-            Ok(arena.mul(vec![la, lb])?)
+        SNodeKind::Mul(_, _) | SNodeKind::ImplicitMul(_, _) => {
+            // Iteratively flatten arbitrary-length multiplicative chains without recursing.
+            let mut work: Vec<SId> = vec![id];
+            let mut factors: Vec<ExprId> = Vec::new();
+            while let Some(cur) = work.pop() {
+                match &ast.get(cur).kind {
+                    SNodeKind::Mul(a, b) | SNodeKind::ImplicitMul(a, b) => {
+                        work.push(*b);
+                        work.push(*a);
+                    }
+                    _ => {
+                        factors.push(lower_node(ast, cur, arena, syms, ctx, next_depth)?);
+                    }
+                }
+            }
+            Ok(arena.mul(factors)?)
         }
         SNodeKind::Div(a, b) => {
-            let la = lower_node(ast, *a, arena, syms, ctx)?;
-            let lb = lower_node(ast, *b, arena, syms, ctx)?;
+            let la = lower_node(ast, *a, arena, syms, ctx, next_depth)?;
+            let lb = lower_node(ast, *b, arena, syms, ctx, next_depth)?;
             Ok(arena.div(la, lb)?)
         }
         SNodeKind::Pow(a, b) => {
-            let la = lower_node(ast, *a, arena, syms, ctx)?;
-            let lb = lower_node(ast, *b, arena, syms, ctx)?;
+            let la = lower_node(ast, *a, arena, syms, ctx, next_depth)?;
+            let lb = lower_node(ast, *b, arena, syms, ctx, next_depth)?;
             Ok(arena.pow(la, lb)?)
         }
         SNodeKind::Factorial(inner) => {
-            let x = lower_node(ast, *inner, arena, syms, ctx)?;
+            let x = lower_node(ast, *inner, arena, syms, ctx, next_depth)?;
             Ok(arena.apply_builtin(BuiltinFn::Factorial, vec![x])?)
         }
         SNodeKind::Degree(inner) => {
-            let x = lower_node(ast, *inner, arena, syms, ctx)?;
+            let x = lower_node(ast, *inner, arena, syms, ctx, next_depth)?;
             scale_by_deg_to_rad(arena, x)
         }
         SNodeKind::Sqrt { index, radicand } => {
-            let rad = lower_node(ast, *radicand, arena, syms, ctx)?;
+            let rad = lower_node(ast, *radicand, arena, syms, ctx, next_depth)?;
             if let Some(idx_id) = index {
-                let idx = lower_node(ast, *idx_id, arena, syms, ctx)?;
+                let idx = lower_node(ast, *idx_id, arena, syms, ctx, next_depth)?;
                 let neg_one = arena.int(-1i64)?;
                 let inv_idx = arena.pow(idx, neg_one)?;
                 Ok(arena.pow(rad, inv_idx)?)
@@ -133,10 +171,10 @@ fn lower_node(
                 Ok(arena.sqrt(rad)?)
             }
         }
-        SNodeKind::Call { name, args } => lower_call(ast, name, args, arena, syms, ctx),
+        SNodeKind::Call { name, args } => lower_call(ast, name, args, arena, syms, ctx, next_depth),
         SNodeKind::Rel { op, lhs, rhs } => {
-            let l = lower_node(ast, *lhs, arena, syms, ctx)?;
-            let r = lower_node(ast, *rhs, arena, syms, ctx)?;
+            let l = lower_node(ast, *lhs, arena, syms, ctx, next_depth)?;
+            let r = lower_node(ast, *rhs, arena, syms, ctx, next_depth)?;
             Ok(arena.rel(*op, l, r)?)
         }
         SNodeKind::Error(raw) => Err(LowerError::SyntaxError(raw.clone())),
@@ -150,6 +188,7 @@ fn lower_call(
     arena: &mut Arena,
     syms: &mut SymbolTable,
     ctx: EvalContext,
+    depth: u32,
 ) -> Result<ExprId, LowerError> {
     let lower_name = name.to_ascii_lowercase();
     if lower_name == "sqrt" {
@@ -159,7 +198,7 @@ fn lower_call(
                 reason: "sqrt expects exactly 1 argument",
             });
         }
-        let rad = lower_node(ast, args[0], arena, syms, ctx)?;
+        let rad = lower_node(ast, args[0], arena, syms, ctx, depth)?;
         return Ok(arena.sqrt(rad)?);
     }
     if lower_name == "cbrt" {
@@ -169,7 +208,7 @@ fn lower_call(
                 reason: "cbrt expects exactly 1 argument",
             });
         }
-        let rad = lower_node(ast, args[0], arena, syms, ctx)?;
+        let rad = lower_node(ast, args[0], arena, syms, ctx, depth)?;
         let third = arena.rat(Rational::from_i64_pair(1, 3).expect("1/3 is valid"))?;
         return Ok(arena.pow(rad, third)?);
     }
@@ -180,8 +219,8 @@ fn lower_call(
                 reason: "nthroot expects (n, x)",
             });
         }
-        let n = lower_node(ast, args[0], arena, syms, ctx)?;
-        let x = lower_node(ast, args[1], arena, syms, ctx)?;
+        let n = lower_node(ast, args[0], arena, syms, ctx, depth)?;
+        let x = lower_node(ast, args[1], arena, syms, ctx, depth)?;
         let neg_one = arena.int(-1i64)?;
         let inv_n = arena.pow(n, neg_one)?;
         return Ok(arena.pow(x, inv_n)?);
@@ -190,7 +229,7 @@ fn lower_call(
     if let Some(builtin) = BuiltinFn::from_name_and_arity(&lower_name, args.len()) {
         let mut lowered_args = Vec::with_capacity(args.len());
         for (i, &arg_id) in args.iter().enumerate() {
-            let mut val = lower_node(ast, arg_id, arena, syms, ctx)?;
+            let mut val = lower_node(ast, arg_id, arena, syms, ctx, depth)?;
             if i == 0
                 && builtin.is_forward_trig()
                 && ctx.angle == AngleMode::Degree
@@ -205,7 +244,7 @@ fn lower_call(
 
     let mut lowered_args = Vec::with_capacity(args.len());
     for &arg_id in args {
-        lowered_args.push(lower_node(ast, arg_id, arena, syms, ctx)?);
+        lowered_args.push(lower_node(ast, arg_id, arena, syms, ctx, depth)?);
     }
     let fn_sym = syms.intern(name);
     Ok(arena.apply_user(fn_sym, lowered_args)?)
@@ -217,33 +256,41 @@ fn scale_by_deg_to_rad(arena: &mut Arena, expr: ExprId) -> Result<ExprId, LowerE
     Ok(arena.mul(vec![expr, factor, pi])?)
 }
 
-/// Checks whether a surface subtree contains an explicit `°` suffix (Contract v1.1 §2.2 / §3).
+/// Checks iteratively whether a surface subtree contains an explicit `°` suffix (Contract v1.1).
 /// Prevents double-multiplying by `π/180` when `AngleMode::Degree` is active and the user writes
-/// `sin(30°)` or `sin(-45°)`.
-fn contains_explicit_degree(ast: &SurfaceAst, id: SId) -> bool {
-    match &ast.get(id).kind {
-        SNodeKind::Degree(_) => true,
-        SNodeKind::Paren(a) | SNodeKind::Neg(a) | SNodeKind::Pos(a) | SNodeKind::Factorial(a) => {
-            contains_explicit_degree(ast, *a)
+/// `sin(30°)` or `sin(30° + 60°)`.
+fn contains_explicit_degree(ast: &SurfaceAst, root: SId) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        match &ast.get(id).kind {
+            SNodeKind::Degree(_) => return true,
+            SNodeKind::Paren(a)
+            | SNodeKind::Neg(a)
+            | SNodeKind::Pos(a)
+            | SNodeKind::Factorial(a) => stack.push(*a),
+            SNodeKind::Add(a, b)
+            | SNodeKind::Sub(a, b)
+            | SNodeKind::Mul(a, b)
+            | SNodeKind::ImplicitMul(a, b)
+            | SNodeKind::Div(a, b)
+            | SNodeKind::Pow(a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            SNodeKind::Sqrt { index, radicand } => {
+                if let Some(i) = index {
+                    stack.push(*i);
+                }
+                stack.push(*radicand);
+            }
+            SNodeKind::IntLit(_)
+            | SNodeKind::DecimalLit(_)
+            | SNodeKind::Ident(_)
+            | SNodeKind::Const(_)
+            | SNodeKind::Call { .. }
+            | SNodeKind::Rel { .. }
+            | SNodeKind::Error(_) => {}
         }
-        SNodeKind::Add(a, b)
-        | SNodeKind::Sub(a, b)
-        | SNodeKind::Mul(a, b)
-        | SNodeKind::ImplicitMul(a, b)
-        | SNodeKind::Div(a, b)
-        | SNodeKind::Pow(a, b) => {
-            contains_explicit_degree(ast, *a) || contains_explicit_degree(ast, *b)
-        }
-        SNodeKind::Sqrt { index, radicand } => {
-            index.is_some_and(|i| contains_explicit_degree(ast, i))
-                || contains_explicit_degree(ast, *radicand)
-        }
-        SNodeKind::IntLit(_)
-        | SNodeKind::DecimalLit(_)
-        | SNodeKind::Ident(_)
-        | SNodeKind::Const(_)
-        | SNodeKind::Call { .. }
-        | SNodeKind::Rel { .. }
-        | SNodeKind::Error(_) => false,
     }
+    false
 }

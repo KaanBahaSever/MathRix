@@ -534,4 +534,272 @@ mod tests {
             prop_assert!(b_orig.overlaps(&b_simp));
         }
     }
+
+    fn run_simplify_domain(
+        src: &str,
+        goal: SimplifyGoal,
+        angle: AngleMode,
+        domain: mathrix_ir::DomainMode,
+    ) -> String {
+        let mut syms = SymbolTable::new();
+        let mut arena = Arena::default();
+        let ctx = EvalContext {
+            angle,
+            domain,
+            ..EvalContext::default()
+        };
+        let parsed = parse(src, &ParseConfig::default());
+        assert!(!parsed.ast.has_errors(), "parse error on `{src}`");
+        let id = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+        let budget = Budget::default();
+        let cancel = CancelToken::new();
+        let mut sink = NoopSink;
+        let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+        let res = simplify(&mut rcx, id, goal).unwrap();
+        print_code(&to_display(&arena, &syms, res, &DisplayOptions::default()))
+    }
+
+    #[test]
+    fn adversarial_undefined_and_indeterminate_forms() {
+        let r = mathrix_ir::DomainMode::Real;
+        for expr in [
+            "0 * (1/0)",
+            "0 * undefined",
+            "0 * inf",
+            "inf - inf",
+            "inf / inf",
+            "1^inf",
+            "inf^0",
+            "0^0",
+            "0^(-1)",
+            "1/0",
+            "tan(pi/2)",
+            "ln(0)",
+            "ln(-1)",
+            "log(0)",
+            "log(-5)",
+        ] {
+            assert_eq!(
+                run_simplify_domain(expr, SimplifyGoal::Auto, AngleMode::Radian, r),
+                "undefined",
+                "expected `undefined` for `{expr}`"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_domain_radicals_and_power_soundness() {
+        let real = mathrix_ir::DomainMode::Real;
+        let complex = mathrix_ir::DomainMode::Complex;
+
+        // `sqrt(x^2)` and `(x^2)^(1/2)` MUST be `abs(x)` in Real mode, NEVER `x`!
+        assert_eq!(
+            run_simplify_domain("sqrt(x^2)", SimplifyGoal::Auto, AngleMode::Radian, real),
+            "abs(x)"
+        );
+        assert_eq!(
+            run_simplify_domain("(x^2)^(1/2)", SimplifyGoal::Auto, AngleMode::Radian, real),
+            "abs(x)"
+        );
+        // In Complex mode, `sqrt(x^2)` MUST NOT wrongly become `abs(x)`.
+        assert_ne!(
+            run_simplify_domain("sqrt(x^2)", SimplifyGoal::Auto, AngleMode::Radian, complex),
+            "abs(x)"
+        );
+        // `(sqrt(x))^2` MUST NOT silently drop `x >= 0` in Real mode.
+        assert_ne!(
+            run_simplify_domain("(sqrt(x))^2", SimplifyGoal::Auto, AngleMode::Radian, real),
+            "x"
+        );
+        // `(x^a)^b` MUST NOT combine for non-integer `b`.
+        assert_eq!(
+            run_simplify_domain("(x^a)^b", SimplifyGoal::Auto, AngleMode::Radian, real),
+            "(x^a)^b"
+        );
+
+        // Numeric roots in Real vs Complex.
+        assert_eq!(
+            run_simplify_domain("sqrt((-3)^2)", SimplifyGoal::Auto, AngleMode::Radian, real),
+            "3"
+        );
+        assert_eq!(
+            run_simplify_domain("cbrt(-8)", SimplifyGoal::Auto, AngleMode::Radian, real),
+            "-2"
+        );
+        assert_eq!(
+            run_simplify_domain("(-8)^(1/3)", SimplifyGoal::Auto, AngleMode::Radian, real),
+            "-2"
+        );
+        assert_ne!(
+            run_simplify_domain("(-8)^(1/3)", SimplifyGoal::Auto, AngleMode::Radian, complex),
+            "-2"
+        );
+        assert_eq!(
+            run_simplify_domain("sqrt(-4)", SimplifyGoal::Auto, AngleMode::Radian, real),
+            "undefined"
+        );
+        // `sqrt(-1)*sqrt(-1)` MUST NOT become `1` in either mode!
+        assert_eq!(
+            run_simplify_domain(
+                "sqrt(-1) * sqrt(-1)",
+                SimplifyGoal::Auto,
+                AngleMode::Radian,
+                real
+            ),
+            "undefined"
+        );
+        assert_eq!(
+            run_simplify_domain(
+                "sqrt(-1) * sqrt(-1)",
+                SimplifyGoal::Auto,
+                AngleMode::Radian,
+                complex
+            ),
+            "-1"
+        );
+    }
+
+    #[test]
+    fn adversarial_radical_denesting_sign_and_conjugate_rationalization() {
+        let real = mathrix_ir::DomainMode::Real;
+
+        // `sqrt(3 - 2*sqrt(2))` MUST be `sqrt(2) - 1` (positive!), NEVER `1 - sqrt(2)`!
+        let denest_neg = run_simplify_domain(
+            "sqrt(3 - 2*sqrt(2))",
+            SimplifyGoal::Radicals,
+            AngleMode::Radian,
+            real,
+        );
+        assert_eq!(denest_neg, "-1 + sqrt(2)");
+        // Verify positive sign numerically via guaranteed decimal!
+        {
+            let mut syms = SymbolTable::new();
+            let mut arena = Arena::default();
+            let id = lower(
+                &parse(&denest_neg, &ParseConfig::default()).ast,
+                &mut arena,
+                &mut syms,
+                &EvalContext::default(),
+            )
+            .unwrap();
+            let (dec, _) = eval_guaranteed_decimal(&arena, id, 10).unwrap();
+            assert!(dec.starts_with("0.41421356"), "got {dec}");
+        }
+
+        assert_eq!(
+            run_simplify_domain(
+                "sqrt(5 + 2*sqrt(6))",
+                SimplifyGoal::Radicals,
+                AngleMode::Radian,
+                real
+            ),
+            "sqrt(2) + sqrt(3)"
+        );
+        assert_eq!(
+            run_simplify_domain(
+                "sqrt(5 - 2*sqrt(6))",
+                SimplifyGoal::Radicals,
+                AngleMode::Radian,
+                real
+            ),
+            "sqrt(3) - sqrt(2)"
+        );
+        assert_eq!(
+            run_simplify_domain(
+                "sqrt(12) + sqrt(27)",
+                SimplifyGoal::Auto,
+                AngleMode::Radian,
+                real
+            ),
+            "5*sqrt(3)"
+        );
+        assert_eq!(
+            run_simplify_domain(
+                "1 / (sqrt(2) - 1)",
+                SimplifyGoal::Auto,
+                AngleMode::Radian,
+                real
+            ),
+            "1 + sqrt(2)"
+        );
+        assert_eq!(
+            run_simplify_domain(
+                "1 / (sqrt(3) - sqrt(2))",
+                SimplifyGoal::Auto,
+                AngleMode::Radian,
+                real
+            ),
+            "sqrt(2) + sqrt(3)"
+        );
+        assert_eq!(
+            run_simplify_domain("1 / sqrt(2)", SimplifyGoal::Auto, AngleMode::Radian, real),
+            "sqrt(2)/2"
+        );
+    }
+
+    #[test]
+    fn adversarial_trig_log_and_expand_identities() {
+        let real = mathrix_ir::DomainMode::Real;
+        let auto_cases = [
+            ("sin(0)", AngleMode::Radian, "0"),
+            ("cos(0)", AngleMode::Radian, "1"),
+            ("tan(0)", AngleMode::Radian, "0"),
+            ("sin(pi)", AngleMode::Radian, "0"),
+            ("cos(pi)", AngleMode::Radian, "-1"),
+            ("sin(30°)", AngleMode::Radian, "1/2"),
+            ("cos(60°)", AngleMode::Radian, "1/2"),
+            ("tan(45°)", AngleMode::Radian, "1"),
+            ("sin(30° + 60°)", AngleMode::Radian, "1"),
+            ("sin(30° + 60°)", AngleMode::Degree, "1"),
+            ("ln(1)", AngleMode::Radian, "0"),
+            ("ln(e)", AngleMode::Radian, "1"),
+            ("ln(e^3)", AngleMode::Radian, "3"),
+            ("log(1)", AngleMode::Radian, "0"),
+            ("log(10)", AngleMode::Radian, "1"),
+            ("log(100)", AngleMode::Radian, "2"),
+            ("log(1/100)", AngleMode::Radian, "-2"),
+            ("log(2, 8)", AngleMode::Radian, "3"),
+            ("exp(0)", AngleMode::Radian, "1"),
+            ("-2^2", AngleMode::Radian, "-4"),
+            ("(-2)^2", AngleMode::Radian, "4"),
+            ("2^3^2", AngleMode::Radian, "512"),
+            ("2^-3", AngleMode::Radian, "1/8"),
+        ];
+        for (src, angle, expected) in auto_cases {
+            assert_eq!(
+                run_simplify_domain(src, SimplifyGoal::Auto, angle, real),
+                expected,
+                "identity mismatch for `{src}` ({angle:?})"
+            );
+        }
+
+        // Expand checks + `(x + 1)^1000` budget/non-OOM guard.
+        assert_eq!(
+            run_simplify_domain(
+                "(x - 1) * (x + 1)",
+                SimplifyGoal::Expand,
+                AngleMode::Radian,
+                real
+            ),
+            "x^2 - 1"
+        );
+        assert_eq!(
+            run_simplify_domain("(2*x + 3)^2", SimplifyGoal::Expand, AngleMode::Radian, real),
+            "4*x^2 + 12*x + 9"
+        );
+        assert_eq!(
+            run_simplify_domain("(x + y)^3", SimplifyGoal::Expand, AngleMode::Radian, real),
+            "x^3 + y^3 + 3*y*x^2 + 3*x*y^2"
+        );
+        // Huge binomial exponent stays unexpanded instantaneously (no hang / no OOM).
+        assert_eq!(
+            run_simplify_domain(
+                "(x + 1)^1000",
+                SimplifyGoal::Expand,
+                AngleMode::Radian,
+                real
+            ),
+            "(x + 1)^1000"
+        );
+    }
 }

@@ -326,15 +326,42 @@ impl Ball {
             });
         }
 
-        // If ball is strictly positive (lo > 0), |sqrt(x) - sqrt(m)| <= rad / (sqrt(lo) + sqrt(m)) <= rad / sqrt(lo).
+        // If ball is strictly positive (lo > 0), compute tight radius:
+        // |sqrt(x) - sqrt(m)| <= rad / (sqrt(lo) + sqrt(m)) <= rad / sqrt(lo).
+        // If `rad` is wide enough that `mid - prop_err <= 0`, fall back to exact monotonic
+        // endpoint enclosure `[sqrt_down(lo), sqrt_up(hi)]` so a strictly positive ball
+        // ALWAYS yields a strictly positive square root.
         if let Some(lo_mag) = self.abs_lower_bound_mag() {
             let sqrt_lo = lo_mag.sqrt_down();
             if !sqrt_lo.is_zero() {
                 let prop_err = self.rad.div_up_by_lower(sqrt_lo);
-                return Some(Self {
+                let total_rad = prop_err.add_up(round_err);
+                let candidate = Self {
                     mid,
-                    rad: prop_err.add_up(round_err),
-                });
+                    rad: total_rad,
+                };
+                if candidate.is_strictly_positive() {
+                    return Some(candidate);
+                }
+                let hi_mag = Mag::from_fbig_abs_up(&self.mid).add_up(self.rad);
+                let sqrt_hi = hi_mag.sqrt_up();
+                if let (Some(lo_fb), Some(hi_fb)) =
+                    (sqrt_lo.to_fbig_exact(), sqrt_hi.to_fbig_exact())
+                {
+                    let sum = &lo_fb + &hi_fb;
+                    let diff = &hi_fb - &lo_fb;
+                    let mid_end = fbig_exact(
+                        sum.repr().significand().clone(),
+                        sum.repr().exponent().saturating_sub(1),
+                    );
+                    let rad_end = Mag::from_fbig_abs_up(&diff).mul_up(Mag::from_pow2(-1));
+                    let (rmid, rerr) = round_fbig_to_prec(&mid_end, prec);
+                    return Some(Self {
+                        mid: rmid,
+                        rad: rad_end.add_up(rerr),
+                    });
+                }
+                return Some(candidate);
             }
         }
 
@@ -350,10 +377,20 @@ impl Ball {
     }
 
     /// Rigorous integer power `self^exp` via binary exponentiation.
-    /// Returns `None` if `exp < 0` and `self` contains zero.
+    /// Returns `None` if `self` is non-finite, or if `exp <= 0` and `self` contains zero
+    /// (covering both `0^0` and division by zero on negative exponents).
     pub fn pow_i64(&self, exp: i64, prec: Precision) -> Option<Self> {
+        if !self.is_finite() {
+            return None;
+        }
         if exp == 0 {
+            if self.contains_zero() {
+                return None;
+            }
             return Some(Self::one());
+        }
+        if exp < 0 && self.contains_zero() {
+            return None;
         }
         if exp == 1 {
             return Some(self.clone());
@@ -427,10 +464,17 @@ impl Ball {
         }
 
         // Choose halvings `s` such that |x * 2^-s| <= 2^-4.
+        // Guard against astronomical exponents (`|x| >= 2^50`) where halving would exceed `s = 55`.
         let abs_x = Mag::from_fbig_abs_up(&self.mid).add_up(self.rad);
         let log2_x = abs_x.log2_floor().unwrap_or(-10);
+        if log2_x > 50 {
+            return Self {
+                mid: FBig::ZERO,
+                rad: Mag::INF,
+            };
+        }
         let s: u32 = if log2_x > -5 {
-            u32::try_from((log2_x + 5).min(60)).unwrap_or(60)
+            u32::try_from(log2_x + 5).unwrap_or(55)
         } else {
             0
         };
@@ -441,6 +485,12 @@ impl Ball {
 
         // Taylor sum: sum_{n=0}^{N-1} t^n / n! until |t|^N / N! <= 2^-(work + 4).
         let t_mag = Mag::from_fbig_abs_up(&t.mid).add_up(t.rad);
+        if t_mag >= Mag::from_pow2(-1) {
+            return Self {
+                mid: FBig::ZERO,
+                rad: Mag::INF,
+            };
+        }
         let target = Mag::from_pow2(-(i64::from(work.0) + 4));
 
         let mut sum = Self::one();
@@ -578,8 +628,20 @@ impl Ball {
         }
 
         // Extra working precision for argument reduction proportional to log2(|x|).
-        let x_bits = fbig_log2_floor(&self.mid).unwrap_or(0).max(0) as u32;
-        let work = Precision::clamped(prec.0.saturating_add(x_bits).saturating_add(48));
+        // If `|x|` is too large to reduce within `Precision::MAX`, return sound `[-1, 1]`.
+        let x_bits_i64 = fbig_log2_floor(&self.mid).unwrap_or(0).max(0);
+        let required_work = u64::from(prec.0)
+            .saturating_add(x_bits_i64 as u64)
+            .saturating_add(48);
+        if required_work > u64::from(crate::MAX_PREC_BITS) {
+            let unit = Self {
+                mid: FBig::ZERO,
+                rad: Mag::from_pow2(0),
+            };
+            return (unit.clone(), unit);
+        }
+        let x_bits = x_bits_i64 as u32;
+        let work = Precision::clamped(required_work as u32);
 
         let half_pi = Self::pi(work).mul_pow2(-1);
         // q = round(x.mid / (pi/2))
@@ -598,9 +660,18 @@ impl Ball {
             self.sub(&q_ball.mul(&half_pi, work), work)
         };
 
-        // Evaluate sin(r) and cos(r) via Taylor series on |r| <= pi/4 + eps < 1.
-        let r2 = r.mul(&r, work);
+        // Evaluate sin(r) and cos(r) via Taylor series on |r| < 2. If reduced radius exploded
+        // (e.g. wide input ball), return sound `[-1, 1]` enclosure immediately.
         let r_mag = Mag::from_fbig_abs_up(&r.mid).add_up(r.rad);
+        if !r.is_finite() || r_mag >= Mag::from_pow2(1) {
+            let unit = Self {
+                mid: FBig::ZERO,
+                rad: Mag::from_pow2(0),
+            };
+            return (unit.clone(), unit);
+        }
+        let r2 = r.mul(&r, work);
+        let r2_mag = r_mag.mul_up(r_mag);
         let target = Mag::from_pow2(-(i64::from(work.0) + 4));
 
         // sin(r) = sum_{k>=0} (-1)^k r^(2k+1) / (2k+1)!
@@ -618,13 +689,13 @@ impl Ball {
             sin_sum = sin_sum.add(&s_term, work);
             let tm = Mag::from_fbig_abs_up(&s_term.mid).add_up(s_term.rad);
             let next_d = (2 * k + 2) * (2 * k + 3);
-            let next_b = tm
-                .mul_up(r_mag.mul_up(r_mag))
-                .div_up_by_lower(Mag::from_u64_up(next_d, 0));
-            // For |r| <= 2 and k >= 1, series terms decrease rapidly; 2 * next_b bounds full tail.
+            let next_d_mag = Mag::from_u64_up(next_d, 0);
+            let next_b = tm.mul_up(r2_mag).div_up_by_lower(next_d_mag);
+            // Geometric ratio r^2 / next_d <= 1/2 guarantees sum of remaining terms <= 2 * next_b.
+            let ratio_ok = r2_mag.mul_up(Mag::from_pow2(1)) <= next_d_mag;
             let tail = next_b.mul_up(Mag::from_pow2(1));
-            if tail <= target || k >= max_terms {
-                break tail;
+            if (ratio_ok && tail <= target) || k >= max_terms {
+                break if ratio_ok { tail } else { Mag::from_pow2(1) };
             }
             k += 1;
         };
@@ -647,12 +718,12 @@ impl Ball {
             cos_sum = cos_sum.add(&c_term, work);
             let tm = Mag::from_fbig_abs_up(&c_term.mid).add_up(c_term.rad);
             let next_d = (2 * kc + 1) * (2 * kc + 2);
-            let next_b = tm
-                .mul_up(r_mag.mul_up(r_mag))
-                .div_up_by_lower(Mag::from_u64_up(next_d, 0));
+            let next_d_mag = Mag::from_u64_up(next_d, 0);
+            let next_b = tm.mul_up(r2_mag).div_up_by_lower(next_d_mag);
+            let ratio_ok = r2_mag.mul_up(Mag::from_pow2(1)) <= next_d_mag;
             let tail = next_b.mul_up(Mag::from_pow2(1));
-            if tail <= target || kc >= max_terms {
-                break tail;
+            if (ratio_ok && tail <= target) || kc >= max_terms {
+                break if ratio_ok { tail } else { Mag::from_pow2(1) };
             }
             kc += 1;
         };

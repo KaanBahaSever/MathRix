@@ -351,6 +351,17 @@ pub fn detect_polar_curve(ast: &SurfaceAst) -> Option<(SId, String)> {
         SNodeKind::Ident(name) if name == "r" || name == "ρ" => {
             let mut rhs_vars = BTreeSet::new();
             collect_free_vars(ast, *rhs, &mut rhs_vars);
+            // Constant-radius polar circle: `r = 3`, `r = 2*pi`.
+            if rhs_vars.is_empty() {
+                return Some((*rhs, "theta".to_owned()));
+            }
+            // Reject Cartesian variables (`r = x + 1`, `r = x + theta`).
+            if rhs_vars
+                .iter()
+                .any(|v| matches!(v.as_str(), "x" | "y" | "z"))
+            {
+                return None;
+            }
             find_polar_angle_var(&rhs_vars).map(|v| (*rhs, v))
         }
         SNodeKind::Call { name, args } if (name == "r" || name == "ρ") && args.len() == 1 => {
@@ -578,13 +589,13 @@ fn unwrap_parens(ast: &SurfaceAst, mut id: SId) -> SId {
     id
 }
 
-fn is_integer_literal(ast: &SurfaceAst, id: SId) -> bool {
-    match ast.get(id).kind {
-        SNodeKind::IntLit(_) => true,
-        SNodeKind::Paren(inner) | SNodeKind::Neg(inner) | SNodeKind::Pos(inner) => {
-            is_integer_literal(ast, inner)
+fn is_integer_literal(ast: &SurfaceAst, mut id: SId) -> bool {
+    loop {
+        match ast.get(id).kind {
+            SNodeKind::IntLit(_) => return true,
+            SNodeKind::Paren(inner) | SNodeKind::Neg(inner) | SNodeKind::Pos(inner) => id = inner,
+            _ => return false,
         }
-        _ => false,
     }
 }
 
@@ -621,75 +632,84 @@ fn extract_diff_var(ast: &SurfaceAst, root: SId) -> Option<String> {
     }
 }
 
-fn contains_diff_call(ast: &SurfaceAst, id: SId) -> bool {
-    match &ast.get(id).kind {
-        SNodeKind::Call { name, args } => {
-            let lower = name.to_ascii_lowercase();
-            if lower == "diff" || lower == "derivative" {
-                return true;
+fn contains_diff_call(ast: &SurfaceAst, root: SId) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        match &ast.get(id).kind {
+            SNodeKind::Call { name, args } => {
+                let lower = name.to_ascii_lowercase();
+                if lower == "diff" || lower == "derivative" {
+                    return true;
+                }
+                stack.extend(args.iter().copied());
             }
-            args.iter().any(|&a| contains_diff_call(ast, a))
+            SNodeKind::Paren(a)
+            | SNodeKind::Neg(a)
+            | SNodeKind::Pos(a)
+            | SNodeKind::Factorial(a)
+            | SNodeKind::Degree(a) => stack.push(*a),
+            SNodeKind::Add(a, b)
+            | SNodeKind::Sub(a, b)
+            | SNodeKind::Mul(a, b)
+            | SNodeKind::ImplicitMul(a, b)
+            | SNodeKind::Div(a, b)
+            | SNodeKind::Pow(a, b)
+            | SNodeKind::Rel { lhs: a, rhs: b, .. } => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            SNodeKind::Sqrt { index, radicand } => {
+                if let Some(i) = index {
+                    stack.push(*i);
+                }
+                stack.push(*radicand);
+            }
+            SNodeKind::IntLit(_)
+            | SNodeKind::DecimalLit(_)
+            | SNodeKind::Ident(_)
+            | SNodeKind::Const(_)
+            | SNodeKind::Error(_) => {}
         }
-        SNodeKind::Paren(a)
-        | SNodeKind::Neg(a)
-        | SNodeKind::Pos(a)
-        | SNodeKind::Factorial(a)
-        | SNodeKind::Degree(a) => contains_diff_call(ast, *a),
-        SNodeKind::Add(a, b)
-        | SNodeKind::Sub(a, b)
-        | SNodeKind::Mul(a, b)
-        | SNodeKind::ImplicitMul(a, b)
-        | SNodeKind::Div(a, b)
-        | SNodeKind::Pow(a, b)
-        | SNodeKind::Rel { lhs: a, rhs: b, .. } => {
-            contains_diff_call(ast, *a) || contains_diff_call(ast, *b)
-        }
-        SNodeKind::Sqrt { index, radicand } => {
-            index.is_some_and(|i| contains_diff_call(ast, i)) || contains_diff_call(ast, *radicand)
-        }
-        SNodeKind::IntLit(_)
-        | SNodeKind::DecimalLit(_)
-        | SNodeKind::Ident(_)
-        | SNodeKind::Const(_)
-        | SNodeKind::Error(_) => false,
     }
+    false
 }
 
-fn collect_free_vars(ast: &SurfaceAst, id: SId, out: &mut BTreeSet<String>) {
-    match &ast.get(id).kind {
-        SNodeKind::Ident(name) => {
-            out.insert(name.clone());
-        }
-        SNodeKind::Paren(a)
-        | SNodeKind::Neg(a)
-        | SNodeKind::Pos(a)
-        | SNodeKind::Factorial(a)
-        | SNodeKind::Degree(a) => collect_free_vars(ast, *a, out),
-        SNodeKind::Add(a, b)
-        | SNodeKind::Sub(a, b)
-        | SNodeKind::Mul(a, b)
-        | SNodeKind::ImplicitMul(a, b)
-        | SNodeKind::Div(a, b)
-        | SNodeKind::Pow(a, b)
-        | SNodeKind::Rel { lhs: a, rhs: b, .. } => {
-            collect_free_vars(ast, *a, out);
-            collect_free_vars(ast, *b, out);
-        }
-        SNodeKind::Sqrt { index, radicand } => {
-            if let Some(i) = index {
-                collect_free_vars(ast, *i, out);
+fn collect_free_vars(ast: &SurfaceAst, root: SId, out: &mut BTreeSet<String>) {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        match &ast.get(id).kind {
+            SNodeKind::Ident(name) => {
+                out.insert(name.clone());
             }
-            collect_free_vars(ast, *radicand, out);
-        }
-        SNodeKind::Call { args, .. } => {
-            for &a in args {
-                collect_free_vars(ast, a, out);
+            SNodeKind::Paren(a)
+            | SNodeKind::Neg(a)
+            | SNodeKind::Pos(a)
+            | SNodeKind::Factorial(a)
+            | SNodeKind::Degree(a) => stack.push(*a),
+            SNodeKind::Add(a, b)
+            | SNodeKind::Sub(a, b)
+            | SNodeKind::Mul(a, b)
+            | SNodeKind::ImplicitMul(a, b)
+            | SNodeKind::Div(a, b)
+            | SNodeKind::Pow(a, b)
+            | SNodeKind::Rel { lhs: a, rhs: b, .. } => {
+                stack.push(*a);
+                stack.push(*b);
             }
+            SNodeKind::Sqrt { index, radicand } => {
+                if let Some(i) = index {
+                    stack.push(*i);
+                }
+                stack.push(*radicand);
+            }
+            SNodeKind::Call { args, .. } => {
+                stack.extend(args.iter().copied());
+            }
+            SNodeKind::IntLit(_)
+            | SNodeKind::DecimalLit(_)
+            | SNodeKind::Const(_)
+            | SNodeKind::Error(_) => {}
         }
-        SNodeKind::IntLit(_)
-        | SNodeKind::DecimalLit(_)
-        | SNodeKind::Const(_)
-        | SNodeKind::Error(_) => {}
     }
 }
 
@@ -770,9 +790,17 @@ mod tests {
             }
         );
 
-        // Non-polar `r = 5` remains a regular Equation.
-        let c_eq = classify_src("r = 5");
-        assert_eq!(c_eq.kind, InputKind::Equation);
+        // Constant-radius polar circle `r = 3` is a PolarCurve; Cartesian `r = x + 1` and
+        // `y = 1 + cos(theta)` remain regular Equations.
+        let c_circle = classify_src("r = 3");
+        assert_eq!(c_circle.kind, InputKind::PolarCurve);
+        assert_eq!(c_circle.primary.as_ref().unwrap().id, ChipId::PlotPolar2D);
+
+        let c_cartesian = classify_src("r = x + 1");
+        assert_eq!(c_cartesian.kind, InputKind::Equation);
+
+        let c_y_eq = classify_src("y = 1 + cos(theta)");
+        assert_eq!(c_y_eq.kind, InputKind::Equation);
     }
 
     #[test]
@@ -803,5 +831,36 @@ mod tests {
 
         assert!(complex_domain_hint_chip(DomainMode::Real).is_some());
         assert!(complex_domain_hint_chip(DomainMode::Complex).is_none());
+    }
+
+    #[test]
+    fn adversarial_huge_and_malformed_inputs_never_panic_or_break_k10() {
+        let deep_parens = format!("{}1{}", "(".repeat(2000), ")".repeat(2000));
+        let long_sum = vec!["x"; 2000].join("+");
+        let malformed = [
+            "",
+            "   ",
+            "(",
+            "(1 + 2",
+            "sin(x",
+            "r = ",
+            "= 5",
+            "r = x + theta",
+            &deep_parens,
+            &long_sum,
+        ];
+        for src in malformed {
+            let c = classify_src(src);
+            assert!(
+                c.secondary.len() <= MAX_SECONDARY_CHIPS,
+                "K10 violated for input len {}",
+                src.len()
+            );
+            assert!(c.visible_chips().count() <= 1 + MAX_SECONDARY_CHIPS);
+        }
+        // `r = x + theta` mixes Cartesian `x` so must remain Equation, not PolarCurve.
+        assert_eq!(classify_src("r = x + theta").kind, InputKind::Equation);
+        // `long_sum` of 2000 `x` terms must classify cleanly without stack overflow.
+        assert_eq!(classify_src(&long_sum).kind, InputKind::FunctionExpr);
     }
 }

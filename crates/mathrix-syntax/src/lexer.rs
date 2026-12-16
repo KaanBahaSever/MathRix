@@ -53,6 +53,8 @@ pub(crate) enum TokenKind {
     Bang,
     /// `°`
     Degree,
+    /// Unicode superscript integer exponent (`²`, `³`, `⁻²`, etc.) normalized to ASCII digits.
+    Superscript(String),
     /// `√`
     Sqrt,
     /// `(`
@@ -121,6 +123,17 @@ pub(crate) fn lex(src: &str, cfg: ParseConfig) -> Vec<Token> {
             let (kind, end) = lex_number(src, start, dec_char);
             out.push(Token {
                 kind,
+                span: Span::new(start as u32, end as u32),
+                had_whitespace,
+            });
+            i = end;
+            continue;
+        }
+
+        // Unicode superscript exponents: `²`, `³`, `⁻²`, `¹⁰`, etc.
+        if let Some((sup, end)) = lex_superscript(src, start) {
+            out.push(Token {
+                kind: TokenKind::Superscript(sup),
                 span: Span::new(start as u32, end as u32),
                 had_whitespace,
             });
@@ -260,4 +273,47 @@ fn lex_number(src: &str, start: usize, dec_char: char) -> (TokenKind, usize) {
     } else {
         (TokenKind::Int(canonical), i)
     }
+}
+
+fn superscript_digit(ch: char) -> Option<char> {
+    match ch {
+        '\u{2070}' => Some('0'),
+        '\u{00B9}' => Some('1'),
+        '\u{00B2}' => Some('2'),
+        '\u{00B3}' => Some('3'),
+        '\u{2074}' => Some('4'),
+        '\u{2075}' => Some('5'),
+        '\u{2076}' => Some('6'),
+        '\u{2077}' => Some('7'),
+        '\u{2078}' => Some('8'),
+        '\u{2079}' => Some('9'),
+        _ => None,
+    }
+}
+
+fn lex_superscript(src: &str, start: usize) -> Option<(String, usize)> {
+    let mut i = start;
+    let mut out = String::new();
+    let first = src[i..].chars().next()?;
+    if first == '\u{207B}' {
+        // Leading superscript minus `⁻` must be followed by at least one superscript digit.
+        let after_minus = i + first.len_utf8();
+        let next = src[after_minus..].chars().next()?;
+        superscript_digit(next)?;
+        out.push('-');
+        i = after_minus;
+    } else if superscript_digit(first).is_none() {
+        return None;
+    }
+
+    while i < src.len() {
+        let ch = src[i..].chars().next().expect("i < len");
+        if let Some(d) = superscript_digit(ch) {
+            out.push(d);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some((out, i))
 }

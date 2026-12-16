@@ -490,4 +490,48 @@ mod tests {
         });
         assert_eq!(eng_sink.steps.len(), 1);
     }
+
+    #[test]
+    fn all_locale_step_keys_match_and_have_no_unresolved_placeholders() {
+        let en = Localizer::load(Lang::En);
+        let tr = Localizer::load(Lang::Tr);
+        assert_eq!(
+            en.steps.len(),
+            tr.steps.len(),
+            "en.toml and tr.toml [steps] key counts diverged"
+        );
+
+        let mut arena = Arena::default();
+        let mut syms = SymbolTable::new();
+        let x = arena.sym(syms.intern("x")).unwrap();
+        let fmt_expr = |id: ExprId| {
+            if id == x {
+                "x".to_owned()
+            } else {
+                "?".to_owned()
+            }
+        };
+
+        for key in en.steps.keys() {
+            assert!(
+                tr.raw_template(key).is_some(),
+                "key `{key}` exists in en.toml but missing in tr.toml"
+            );
+            for loc in [&en, &tr] {
+                let raw = loc.raw_template(key).unwrap();
+                assert!(!raw.trim().is_empty(), "empty template for `{key}`");
+                // Substitute `{0}` if the template expects a positional argument.
+                let rendered = if raw.contains("{0}") {
+                    raw.replace("{0}", &fmt_expr(x))
+                } else {
+                    raw.to_owned()
+                };
+                assert!(
+                    !rendered.contains('{') && !rendered.contains('}'),
+                    "unresolved placeholder in `{key}` ({:?}): {rendered}",
+                    loc.lang()
+                );
+            }
+        }
+    }
 }

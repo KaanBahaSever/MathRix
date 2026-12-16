@@ -283,18 +283,20 @@ impl Mag {
         if self.is_infinite() {
             return Self::INF;
         }
-        // Write self = man * 2^exp. Make exponent even by shifting man left by 1 if exp is odd.
-        let (scaled, even_exp) = if self.exp & 1 != 0 {
-            (u64::from(self.man) << 33, self.exp - 33)
+        // `self.man` has bit 31 set (`2^31 <= man < 2^32`).
+        // Shift by 31 for odd `exp` (`scaled < 2^63`, `exp - 31` even) or 30 for even `exp`
+        // (`scaled < 2^62`, `exp - 30` even) so `scaled` never overflows `u64` and `r^2` fits safely.
+        let (scaled, shift): (u64, i128) = if self.exp & 1 != 0 {
+            (u64::from(self.man) << 31, 31)
         } else {
-            (u64::from(self.man) << 32, self.exp - 32)
+            (u64::from(self.man) << 30, 30)
         };
-        // Exact integer ceiling sqrt of 64-bit `scaled`:
+        let half_exp = (i128::from(self.exp) - shift) / 2;
         let mut r = isqrt_u64(scaled);
-        if r * r < scaled {
+        if u128::from(r) * u128::from(r) < u128::from(scaled) {
             r += 1;
         }
-        Self::from_u64_up(r, even_exp / 2)
+        Self::from_u64_up(r, half_exp as i64)
     }
 
     /// Exact comparison between two normalized `Mag` values.
@@ -357,14 +359,15 @@ impl Mag {
         if self.is_infinite() {
             return Self::INF;
         }
-        let (scaled, even_exp) = if self.exp & 1 != 0 {
-            (u64::from(self.man) << 31, self.exp - 31)
+        let (scaled, shift): (u64, i128) = if self.exp & 1 != 0 {
+            (u64::from(self.man) << 31, 31)
         } else {
-            (u64::from(self.man) << 30, self.exp - 30)
+            (u64::from(self.man) << 30, 30)
         };
+        let half_exp = (i128::from(self.exp) - shift) / 2;
         let r = isqrt_u64(scaled);
-        // r^2 <= scaled, so r * 2^(even_exp/2) <= sqrt(self).
-        Self::from_ubig_down(&UBig::from(r), even_exp / 2)
+        // r^2 <= scaled, so r * 2^half_exp <= sqrt(self).
+        Self::from_ubig_down(&UBig::from(r), half_exp as i64)
     }
 
     /// Formats an approximate scientific error bound string like `"1.2e-20"` (pure integer math, no libm).

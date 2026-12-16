@@ -33,6 +33,11 @@ pub struct ParseOutput {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Maximum syntactic nesting depth allowed by [`parse`] before cleanly recovering with a
+/// `RecursionLimit` error node (prevents stack overflows on adversarial inputs like 2000 nested
+/// parentheses or power towers).
+pub const MAX_PARSE_DEPTH: u32 = 128;
+
 /// Parses linear mathematical code into a [`SurfaceAst`] using a never-panicking Pratt parser.
 ///
 /// Precedence (lowest to highest, Sprint 1 Contract §3):
@@ -42,7 +47,7 @@ pub struct ParseOutput {
 ///    `AmbiguousImplicitMul`)
 /// 4. Unary `-` / `+`
 /// 5. `^` (right-associative; RHS allows unary minus so `2^-1` parses cleanly)
-/// 6. Postfix `!`, `°`
+/// 6. Postfix `!`, `°`, Unicode superscripts (`²`, `³`, `⁻²`)
 /// 7. Function call `f(...)`, prefix `√`, atoms
 pub fn parse(src: &str, cfg: &ParseConfig) -> ParseOutput {
     let tokens = lex(src, *cfg);
@@ -50,6 +55,8 @@ pub fn parse(src: &str, cfg: &ParseConfig) -> ParseOutput {
         src,
         tokens,
         pos: 0,
+        depth: 0,
+        depth_exceeded: false,
         nodes: Vec::new(),
         diagnostics: Vec::new(),
     };
@@ -67,6 +74,8 @@ struct Parser<'a> {
     src: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    depth: u32,
+    depth_exceeded: bool,
     nodes: Vec<SNode>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -134,7 +143,7 @@ impl<'a> Parser<'a> {
             return self.error_node("EmptyInput", "expected an expression", Span::new(0, 0));
         }
         let expr = self.parse_expr(0);
-        if !matches!(self.peek().kind, TokenKind::Eof) {
+        if !self.depth_exceeded && !matches!(self.peek().kind, TokenKind::Eof) {
             let start = self.peek().span.start;
             let end = self.src.len() as u32;
             let span = Span::new(start, end);
@@ -154,11 +163,40 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self, min_bp: u8) -> SId {
+        if self.depth >= MAX_PARSE_DEPTH || self.depth_exceeded {
+            return self.hit_depth_limit();
+        }
+        self.depth += 1;
+        let result = self.parse_expr_inner(min_bp);
+        self.depth -= 1;
+        result
+    }
+
+    fn hit_depth_limit(&mut self) -> SId {
+        let span = self.peek().span;
+        // Skip remaining tokens so outer loops terminate immediately without cascading errors.
+        self.pos = self.tokens.len().saturating_sub(1);
+        if self.depth_exceeded {
+            self.push(SNodeKind::Error(String::new()), span)
+        } else {
+            self.depth_exceeded = true;
+            self.error_node(
+                "RecursionLimit",
+                format!("expression nesting exceeds maximum depth of {MAX_PARSE_DEPTH}"),
+                span,
+            )
+        }
+    }
+
+    fn parse_expr_inner(&mut self, min_bp: u8) -> SId {
         let mut lhs = self.parse_prefix();
         let mut seen_rel = false;
 
         loop {
-            // 1. Postfix operators (`!`, `°`)
+            if self.depth_exceeded {
+                break;
+            }
+            // 1. Postfix operators (`!`, `°`, Unicode superscripts `²`, `³`, `⁻²`)
             if BP_POSTFIX >= min_bp {
                 match self.peek().kind {
                     TokenKind::Bang => {
@@ -171,6 +209,21 @@ impl<'a> Parser<'a> {
                         let op = self.bump();
                         let span = self.span_of(lhs).merge(op.span);
                         lhs = self.push(SNodeKind::Degree(lhs), span);
+                        continue;
+                    }
+                    TokenKind::Superscript(_) => {
+                        let op = self.bump();
+                        let TokenKind::Superscript(raw_exp) = op.kind else {
+                            unreachable!();
+                        };
+                        let exp_node = if let Some(digits) = raw_exp.strip_prefix('-') {
+                            let inner = self.push(SNodeKind::IntLit(digits.to_owned()), op.span);
+                            self.push(SNodeKind::Neg(inner), op.span)
+                        } else {
+                            self.push(SNodeKind::IntLit(raw_exp), op.span)
+                        };
+                        let span = self.span_of(lhs).merge(op.span);
+                        lhs = self.push(SNodeKind::Pow(lhs, exp_node), span);
                         continue;
                     }
                     _ => {}
@@ -340,16 +393,12 @@ impl<'a> Parser<'a> {
                     let close = self.bump();
                     let span = open.span.merge(close.span);
                     self.push(SNodeKind::Paren(inner), span)
+                } else if self.depth_exceeded {
+                    self.push(SNodeKind::Error(String::new()), open.span)
                 } else {
                     let end = self.peek().span.end;
                     let span = open.span.merge(Span::new(end, end));
-                    self.diagnostics.push(Diagnostic {
-                        code: "UnclosedParen",
-                        message: "expected closing `)`".to_owned(),
-                        span,
-                        severity: DiagnosticSeverity::Error,
-                    });
-                    self.push(SNodeKind::Paren(inner), span)
+                    self.error_node("UnclosedParen", "expected closing `)`", span)
                 }
             }
             TokenKind::Unknown(ref s) => {
@@ -397,15 +446,15 @@ impl<'a> Parser<'a> {
         }
         let end_span = if matches!(self.peek().kind, TokenKind::RParen) {
             self.bump().span
+        } else if self.depth_exceeded {
+            return self.push(SNodeKind::Error(String::new()), name_span);
         } else {
             let sp = self.peek().span;
-            self.diagnostics.push(Diagnostic {
-                code: "UnclosedCall",
-                message: format!("expected closing `)` for `{name}(...)`"),
-                span: open.span.merge(sp),
-                severity: DiagnosticSeverity::Error,
-            });
-            sp
+            return self.error_node(
+                "UnclosedCall",
+                format!("expected closing `)` for `{name}(...)`"),
+                open.span.merge(sp),
+            );
         };
         let span = name_span.merge(end_span);
 
