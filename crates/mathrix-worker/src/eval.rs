@@ -23,13 +23,13 @@ use mathrix_proto::{
 };
 use mathrix_rules::RewriteCtx;
 use mathrix_simplify::{
-    SimplifyGoal, detect_huge_power, eval_ball, eval_guaranteed_decimal, simplify,
-    substitute_symbols,
+    SimplifyGoal, detect_huge_power, eval_ball_in_domain, eval_guaranteed_decimal_in_domain,
+    simplify, substitute_symbols,
 };
 use mathrix_solve::{SolutionSet, solve as solve_equation};
 use mathrix_steps::{
-    ExprPath, Lang, Localizer, NoopSink, RuleId, Step, StepKind, StepLevel, StepSink, Template,
-    TraceSink,
+    Assume, ExprPath, Lang, Localizer, NoopSink, RuleId, Step, StepKind, StepLevel, StepSink,
+    Template, TraceSink,
 };
 use mathrix_syntax::{
     DiagnosticSeverity, NumberFormat, ParseConfig, parse, print_code, print_latex, print_unicode,
@@ -227,17 +227,18 @@ pub fn run_eval(
         is_reciprocal: est.is_reciprocal,
     });
 
-    let (decimal_guaranteed, error_bound) =
-        if size_estimate.is_some() || contains_huge_power(&arena, simplified) {
-            (None, None)
-        } else if collect_free_symbols(&arena, simplified).is_empty() {
-            match eval_guaranteed_decimal(&arena, simplified, opts.digits) {
-                Some((dec, bound)) => (Some(dec), Some(bound)),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
+    let (decimal_guaranteed, error_bound) = if size_estimate.is_some()
+        || contains_huge_power(&arena, simplified)
+    {
+        (None, None)
+    } else if collect_free_symbols(&arena, simplified).is_empty() {
+        match eval_guaranteed_decimal_in_domain(&arena, simplified, opts.digits, eval_ctx.domain) {
+            Some((dec, bound)) => (Some(dec), Some(bound)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
 
     let timing_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -370,7 +371,7 @@ pub fn run_diff(
     let (decimal_guaranteed, error_bound) = if !contains_huge_power(&arena, simplified)
         && collect_free_symbols(&arena, simplified).is_empty()
     {
-        match eval_guaranteed_decimal(&arena, simplified, opts.digits) {
+        match eval_guaranteed_decimal_in_domain(&arena, simplified, opts.digits, eval_ctx.domain) {
             Some((dec, bound)) => (Some(dec), Some(bound)),
             None => (None, None),
         }
@@ -536,7 +537,8 @@ fn run_solve_lowered(
                 let dec = if !contains_huge_power(arena, r)
                     && collect_free_symbols(arena, r).is_empty()
                 {
-                    eval_guaranteed_decimal(arena, r, opts.digits).map(|(s, _)| s)
+                    eval_guaranteed_decimal_in_domain(arena, r, opts.digits, eval_ctx.domain)
+                        .map(|(s, _)| s)
                 } else {
                     None
                 };
@@ -835,6 +837,73 @@ pub fn run_verify(
 
     // Step 1 verdict: `lhs - rhs` simplified to exact `0`.
     if is_exact_zero(&arena, diff_best) {
+        // Domain-assumption honesty: in Real mode, if simplification cancelled an interval- or
+        // trig-pole-restricted subexpression (`ln`, `log10`, even root, `tan`), verify that `lhs`
+        // and `rhs` share the same real domain before claiming unconditional `Proven`.
+        // This keeps `diff(x*ln(x)-x, x) == ln(x)` and `x/x == 1` (isolated point) Proven, while
+        // preventing `0*ln(x) == 0`, `ln(x) - ln(x) == 0`, or `tan(x) - tan(x) == 0` from falsely
+        // returning unconditional `Proven`.
+        if eval_ctx.domain == DomainMode::Real
+            && collected_assumptions
+                .iter()
+                .any(|a| is_domain_interval_or_pole_assumption(&arena, a))
+        {
+            let lhs_probe = if contains_calculus_directive(&arena, &state.syms, lhs_id) {
+                let mut noop = NoopSink;
+                let mut rcx = RewriteCtx::new(
+                    &mut arena,
+                    &state.syms,
+                    &eval_ctx,
+                    &budget,
+                    cancel,
+                    &mut noop,
+                );
+                eval_calculus_directives(&mut rcx, lhs_id).unwrap_or(lhs_id)
+            } else {
+                lhs_id
+            };
+            let rhs_probe = if contains_calculus_directive(&arena, &state.syms, rhs_id) {
+                let mut noop = NoopSink;
+                let mut rcx = RewriteCtx::new(
+                    &mut arena,
+                    &state.syms,
+                    &eval_ctx,
+                    &budget,
+                    cancel,
+                    &mut noop,
+                );
+                eval_calculus_directives(&mut rcx, rhs_id).unwrap_or(rhs_id)
+            } else {
+                rhs_id
+            };
+            if has_asymmetric_real_domain(
+                &arena,
+                &state.syms,
+                lhs_probe,
+                rhs_probe,
+                &collected_assumptions,
+            ) {
+                return Ok(build_verify_result(
+                    &arena,
+                    &state.syms,
+                    diff_best,
+                    ZeroEquivDto::Unknown,
+                    VerdictDto::Unknown,
+                    None,
+                    VerificationDto {
+                        status: VerificationStatusDto::Unknown,
+                        method: "domain_restricted_equivalence".to_owned(),
+                        digits: None,
+                    },
+                    &collected_assumptions,
+                    trace_sink.as_ref(),
+                    opts,
+                    diagnostics,
+                    start,
+                ));
+            }
+        }
+
         if let Some(sink) = &mut trace_sink {
             let zero = arena.int(0i64).map_err(map_interrupted)?;
             sink.record(Step {
@@ -888,7 +957,7 @@ pub fn run_verify(
             if contains_huge_power(&arena, diff_best) {
                 break;
             }
-            match eval_ball(&arena, diff_best, &empty_env, prec) {
+            match eval_ball_in_domain(&arena, diff_best, &empty_env, prec, eval_ctx.domain) {
                 Some(ball) if ball.is_finite() && !ball.contains_zero() => {
                     if let Some(sink) = &mut trace_sink {
                         sink.record(Step {
@@ -962,7 +1031,9 @@ pub fn run_verify(
             let mut refuted = false;
             let mut consistent = false;
 
-            if let Some(ball) = eval_ball(&arena, diff_best, &ball_env, prec) {
+            if let Some(ball) =
+                eval_ball_in_domain(&arena, diff_best, &ball_env, prec, eval_ctx.domain)
+            {
                 if ball.is_finite() && !ball.contains_zero() {
                     refuted = true;
                 } else if ball.is_finite() {
@@ -972,7 +1043,9 @@ pub fn run_verify(
                         .iter()
                         .map(|(sym, q)| (*sym, Ball::from_rational(q, hi_prec)))
                         .collect();
-                    if let Some(hi_ball) = eval_ball(&arena, diff_best, &hi_env, hi_prec) {
+                    if let Some(hi_ball) =
+                        eval_ball_in_domain(&arena, diff_best, &hi_env, hi_prec, eval_ctx.domain)
+                    {
                         if hi_ball.is_finite() && !hi_ball.contains_zero() {
                             refuted = true;
                         } else if hi_ball.is_finite() {
@@ -1396,6 +1469,114 @@ fn map_lower_error(err: LowerError) -> ErrorDto {
         },
         LowerError::Interrupted(i) => map_interrupted(i),
     }
+}
+
+fn is_domain_interval_or_pole_assumption(arena: &Arena, assumption: &Assume) -> bool {
+    match assumption {
+        Assume::Positive(_) | Assume::NonNegative(_) => true,
+        Assume::NonZero(id) => matches!(
+            arena.get(*id),
+            Node::Apply(Func::Builtin(BuiltinFn::Cos), _)
+        ),
+    }
+}
+
+fn expr_contains_tan(arena: &Arena, root: ExprId) -> bool {
+    let mut visited: FxHashSet<ExprId> = FxHashSet::default();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match arena.get(id) {
+            Node::Apply(Func::Builtin(BuiltinFn::Tan), _) => return true,
+            Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => stack.extend_from_slice(xs),
+            Node::Pow(a, b) | Node::Rel(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+        }
+    }
+    false
+}
+
+/// Checks whether `lhs` and `rhs` have provably asymmetric real domains (e.g. `0*ln(x) == 0`,
+/// `ln(x) - ln(x) == 0`, `x^(1/4) - x^(1/4) == 0`, or `tan(x) - tan(x) == 0`), while preserving
+/// symmetric-domain identities like `diff(x*ln(x) - x, x) == ln(x)`.
+fn has_asymmetric_real_domain(
+    arena: &Arena,
+    syms: &SymbolTable,
+    lhs: ExprId,
+    rhs: ExprId,
+    assumptions: &[Assume],
+) -> bool {
+    const DOMAIN_PROBES: &[(i64, i64)] = &[
+        (-3, 1),
+        (-1, 2),
+        (0, 1),
+        (-7, 4),
+        (1, 2),
+        (2, 1),
+        (5, 3),
+        (-17, 9),
+    ];
+
+    // Periodic trig pole asymmetry (e.g. `tan(x) - tan(x) == 0` vs `tan(x) == tan(x)`).
+    let has_cos_pole = assumptions.iter().any(|a| {
+        matches!(a, Assume::NonZero(id) if matches!(arena.get(*id), Node::Apply(Func::Builtin(BuiltinFn::Cos), _)))
+    });
+    if has_cos_pole && expr_contains_tan(arena, lhs) != expr_contains_tan(arena, rhs) {
+        return true;
+    }
+
+    let mut free = collect_free_symbols(arena, lhs);
+    for s in collect_free_symbols(arena, rhs) {
+        if !free.contains(&s) {
+            free.push(s);
+        }
+    }
+    free.sort_by(|&a, &b| syms.name(a).cmp(syms.name(b)));
+
+    let prec = Precision::clamped(128);
+
+    if free.is_empty() {
+        let empty = FxHashMap::default();
+        let l = eval_ball_in_domain(arena, lhs, &empty, prec, DomainMode::Real);
+        let r = eval_ball_in_domain(arena, rhs, &empty, prec, DomainMode::Real);
+        return l.is_some() != r.is_some();
+    }
+
+    for (pt_idx, &(base_n, base_d)) in DOMAIN_PROBES.iter().enumerate() {
+        let mut env: FxHashMap<SymbolId, Ball> = FxHashMap::default();
+        for (var_idx, &sym) in free.iter().enumerate() {
+            let (mut num, den) = if var_idx == 0 {
+                (base_n, base_d)
+            } else {
+                DOMAIN_PROBES[(pt_idx + var_idx * 3) % DOMAIN_PROBES.len()]
+            };
+            let assume = syms.assumptions(sym);
+            if assume.is_positive() {
+                num = if num == 0 { 1 } else { num.abs() };
+            } else if assume.is_nonnegative() {
+                num = num.abs();
+            } else if assume.is_nonzero() && num == 0 {
+                num = -1;
+            }
+            let q = if assume.is_integer() {
+                Rational::from(num)
+            } else {
+                Rational::from_i64_pair(num, den).expect("probe denominator is non-zero")
+            };
+            env.insert(sym, Ball::from_rational(&q, prec));
+        }
+        let l = eval_ball_in_domain(arena, lhs, &env, prec, DomainMode::Real);
+        let r = eval_ball_in_domain(arena, rhs, &env, prec, DomainMode::Real);
+        if l.is_some() != r.is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::needless_pass_by_value)]

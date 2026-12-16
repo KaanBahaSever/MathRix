@@ -31,7 +31,7 @@ use smallvec::SmallVec;
 
 use crate::poly::{
     RealSign, classify_real_sign, collect_var_denominators, contains_undefined, contains_var_sqrt,
-    depends_on, extract_polynomial, is_exact_zero, is_half_rat,
+    depends_on, extract_polynomial, has_var_domain_restriction, is_exact_zero, is_half_rat,
 };
 use crate::verify::{
     RootCheck, contains_imaginary, sort_and_dedup_roots, split_complex_linear,
@@ -139,13 +139,21 @@ pub fn solve(
     }
     let had_radicals =
         contains_var_sqrt(rcx.arena, orig_lhs, var) || contains_var_sqrt(rcx.arena, orig_rhs, var);
+    let has_domain_restriction =
+        has_var_domain_restriction(rcx.arena, orig_lhs, var, rcx.ctx.domain)
+            || has_var_domain_restriction(rcx.arena, orig_rhs, var, rcx.ctx.domain);
 
     let mut outcome = solve_inner(rcx, orig_lhs, orig_rhs, var, 0)?;
 
-    // Rational and radical identities hold only on the punctured/restricted domain, never
-    // unconditionally on all of ℝ (e.g. `(x - 1)/(x - 1) = 1` excludes `x = 1`, `sqrt(x) = sqrt(x)`
-    // excludes `x < 0`). Refuse honestly rather than falsely claiming `AllReals`.
-    if outcome.solutions == SolutionSet::AllReals && (!orig_denoms.is_empty() || had_radicals) {
+    // Domain-restricted identities (`(x-1)/(x-1) = 1`, `sqrt(x) = sqrt(x)`, `ln(x) = ln(x)`,
+    // `0*ln(x) = 0`, `x^0 = 1`, `tan(x) - tan(x) = 0`, `x^(1/4) - x^(1/4) = 0`) hold ONLY on
+    // a restricted/punctured subset of the domain, NEVER unconditionally on all of ℝ / ℂ.
+    if outcome.solutions == SolutionSet::AllReals
+        && (!orig_denoms.is_empty()
+            || had_radicals
+            || has_domain_restriction
+            || !rcx.assumptions().is_empty())
+    {
         return Ok(SolveOutcome::unsupported());
     }
 
@@ -1770,31 +1778,52 @@ mod tests {
                 solve(&mut rcx, eq, var).unwrap()
             };
             let prec = Precision::clamped(192);
-            let probes = [-3i64, -1, 0, 1, 2];
+            let probe_rats: [(i64, i64); 10] = [
+                (-3, 1),
+                (-5, 2),
+                (-3, 2),
+                (-1, 2),
+                (0, 1),
+                (1, 3),
+                (1, 2),
+                (1, 1),
+                (3, 2),
+                (5, 2),
+            ];
+            let probes: Vec<Ball> = probe_rats
+                .iter()
+                .map(|&(n, d)| {
+                    Ball::from_rational(&Rational::from_i64_pair(n, d).unwrap(), prec)
+                })
+                .collect();
             match &outcome.solutions {
                 SolutionSet::AllReals => {
-                    for p in probes {
+                    for (idx, p) in probes.iter().enumerate() {
                         let mut env = FxHashMap::default();
-                        env.insert(var, Ball::from_i64(p));
+                        env.insert(var, p.clone());
                         let bl = eval_ball(&arena, orig_lhs, &env, prec);
                         let br = eval_ball(&arena, orig_rhs, &env, prec);
                         prop_assert!(
                             matches!((bl, br), (Some(l), Some(r)) if l.sub(&r, prec).contains_zero()),
-                            "AllReals failed at probe x={p} on `{src}`"
+                            "AllReals failed at probe {:?} on `{}`",
+                            probe_rats[idx],
+                            src
                         );
                     }
                 }
                 SolutionSet::NoSolution => {
-                    for p in probes {
+                    for (idx, p) in probes.iter().enumerate() {
                         let mut env = FxHashMap::default();
-                        env.insert(var, Ball::from_i64(p));
+                        env.insert(var, p.clone());
                         if let (Some(l), Some(r)) = (
                             eval_ball(&arena, orig_lhs, &env, prec),
                             eval_ball(&arena, orig_rhs, &env, prec),
                         ) {
                             prop_assert!(
                                 l.sub(&r, prec).excludes_zero(),
-                                "NoSolution missed real root x={p} on `{src}`"
+                                "NoSolution missed real root {:?} on `{}`",
+                                probe_rats[idx],
+                                src
                             );
                         }
                     }
@@ -1864,7 +1893,7 @@ mod tests {
 
     #[test]
     fn audit_regressions_solve_soundness_matrix() {
-        // #1: Impossible or restricted-domain radical/rational equations MUST NEVER return AllReals!
+        // #1: Impossible or restricted-domain equations MUST NEVER return AllReals!
         let (_, _, o_rad_imp, _) = solve_str(
             "sqrt(4*x^2 + 4) + 2*sqrt(x^2 + 1) = 0",
             "x",
@@ -1873,8 +1902,27 @@ mod tests {
         assert_ne!(o_rad_imp.solutions, SolutionSet::AllReals);
         let (_, _, o_rad_dom, _) = solve_str("sqrt(x^2) = x", "x", DomainMode::Real);
         assert_ne!(o_rad_dom.solutions, SolutionSet::AllReals);
-        let (_, _, o_rat_id, _) = solve_str("(x - 1)/(x - 1) = 1", "x", DomainMode::Real);
-        assert_eq!(o_rat_id.solutions, SolutionSet::Unsupported);
+        for restricted in [
+            "(x - 1)/(x - 1) = 1",
+            "ln(x) = ln(x)",
+            "ln(x) - ln(x) = 0",
+            "0 * ln(x) = 0",
+            "log(x) = log(x)",
+            "x^0 = 1",
+            "tan(x) - tan(x) = 0",
+            "x^(1/4) - x^(1/4) = 0",
+            "x^(3/2) - x^(3/2) = 0",
+            "0^x = 0^x",
+            "x^x = x^x",
+        ] {
+            let (_, _, out_r, _) = solve_str(restricted, "x", DomainMode::Real);
+            assert_eq!(
+                out_r.solutions,
+                SolutionSet::Unsupported,
+                "domain-restricted identity `{restricted}` must return Unsupported, not {:?}",
+                out_r.solutions
+            );
+        }
 
         // #2: Partial Unsupported in zero-product & abs MUST propagate Unsupported (no silent drops)!
         let (_, _, o_mul_u, _) = solve_str("(x - 1) * (x^5 - x - 1) = 0", "x", DomainMode::Real);

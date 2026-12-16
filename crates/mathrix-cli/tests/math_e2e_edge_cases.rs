@@ -221,3 +221,103 @@ fn e2e_verify_golden_identities_and_traps() {
     );
     assert!(j7["result"]["decimal_guaranteed"].is_null());
 }
+
+#[test]
+fn e2e_opus_verification_soundness_and_cli_regressions() {
+    // 1. Nested mixed `°` inside Degree-mode trig arguments scales bare terms once, never drops them.
+    let (c1, j1, _) = run_cli(&["eval", "sin(2*(30° + 15))", "--angle", "deg", "--json"]);
+    assert_eq!(c1, 0, "json={j1}");
+    assert_eq!(j1["result"]["exact_code"], "1");
+
+    let (c2, j2, _) = run_cli(&["eval", "sin((30° + 60)/2)", "--angle", "deg", "--json"]);
+    assert_eq!(c2, 0, "json={j2}");
+    assert_eq!(j2["result"]["exact_code"], "sqrt(2)/2");
+
+    // 2. Complex-domain `(-1)^(1/3)` & `(-8)^(1/3)` MUST NOT emit real-branch decimals (-1 / -2)!
+    let (cc1, jc1, _) = run_cli(&["eval", "(-1)^(1/3)", "--domain", "complex", "--json"]);
+    assert_eq!(cc1, 0, "json={jc1}");
+    assert!(
+        jc1["result"]["decimal_guaranteed"].is_null(),
+        "Complex (-1)^(1/3) must not emit real-branch -1 decimal: {jc1}"
+    );
+
+    let (cc8, jc8, _) = run_cli(&["eval", "(-8)^(1/3)", "--domain", "complex", "--json"]);
+    assert_eq!(cc8, 0, "json={jc8}");
+    assert!(
+        jc8["result"]["decimal_guaranteed"].is_null(),
+        "Complex (-8)^(1/3) must not emit real-branch -2 decimal: {jc8}"
+    );
+
+    // Real-domain `(-8)^(1/3)` still yields exact `-2` and decimal `-2`.
+    let (cr8, jr8, _) = run_cli(&["eval", "(-8)^(1/3)", "--domain", "real", "--json"]);
+    assert_eq!(cr8, 0, "json={jr8}");
+    assert_eq!(jr8["result"]["exact_code"], "-2");
+
+    // 3. Domain-restricted identities MUST return `unsupported`, NEVER unconditional `all_reals`!
+    for eq in [
+        "ln(x) = ln(x)",
+        "0*ln(x) = 0",
+        "x^0 = 1",
+        "tan(x) - tan(x) = 0",
+        "x^(1/4) - x^(1/4) = 0",
+    ] {
+        let (cs, js, _) = run_cli(&["solve", eq, "--json"]);
+        assert_eq!(cs, 0, "solve `{eq}` failed: {js}");
+        assert_eq!(
+            js["result"]["solve"]["kind"], "unsupported",
+            "domain-restricted `{eq}` must never return all_reals: {js}"
+        );
+    }
+
+    // 4. Verify domain-assumption honesty: `0*ln(x) == 0` and `tan(x) - tan(x) == 0` must NOT
+    //    claim unconditional `proven` in Real mode, while recording assumptions!
+    for (lhs, rhs) in [("0*ln(x)", "0"), ("tan(x) - tan(x)", "0")] {
+        let (cv, jv, _) = run_cli(&["verify", lhs, rhs, "--json"]);
+        assert_ne!(
+            cv, 0,
+            "`{lhs} == {rhs}` must not be unconditional Proven: {jv}"
+        );
+        assert_eq!(jv["result"]["verdict"], "unknown");
+        let assumps = jv["context"]["assumptions"]
+            .as_array()
+            .expect("assumptions array");
+        assert!(
+            !assumps.is_empty(),
+            "expected recorded domain assumptions for `{lhs} == {rhs}`: {jv}"
+        );
+    }
+
+    // 5. CLI leading-hyphen expressions work cleanly without `--`, while unknown `--flags` fail!
+    let (ch1, jh1, _) = run_cli(&["eval", "-2^2", "--json"]);
+    assert_eq!(ch1, 0, "eval -2^2 failed: {jh1}");
+    assert_eq!(jh1["result"]["exact_code"], "-4");
+
+    let (ch2, jh2, _) = run_cli(&["eval", "-x^2", "--json"]);
+    assert_eq!(ch2, 0, "eval -x^2 failed: {jh2}");
+    assert_eq!(jh2["result"]["exact_code"], "-x^2");
+
+    let (chs, jhs, _) = run_cli(&["solve", "-x^2 + 4 = 0", "--json"]);
+    assert_eq!(chs, 0, "solve -x^2 + 4 = 0 failed: {jhs}");
+    assert_eq!(jhs["result"]["solve"]["kind"], "finite");
+
+    let bogus = Command::new(mathrix_bin())
+        .args(["eval", "--bogus-flag", "1+1"])
+        .output()
+        .expect("spawn mathrix with bogus flag");
+    assert!(
+        !bogus.status.success(),
+        "unknown `--bogus-flag` must be rejected by CLI"
+    );
+
+    // 6. Human-readable CLI output prints `assuming:` when assumptions are present!
+    let solve_human = Command::new(mathrix_bin())
+        .args(["solve", "x^2 = a"])
+        .output()
+        .expect("spawn mathrix solve human");
+    assert!(solve_human.status.success());
+    let stdout_human = String::from_utf8_lossy(&solve_human.stdout);
+    assert!(
+        stdout_human.contains("assuming:") && stdout_human.contains("4*a >= 0"),
+        "expected `assuming: ... 4*a >= 0` in human solve output, got:\n{stdout_human}"
+    );
+}

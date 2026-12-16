@@ -460,36 +460,91 @@ impl Interval64 {
         (self.pow_pos_int(n), false, false)
     }
 
+    /// Outward-rounded exact positive integer power via `O(log n)` interval binary exponentiation
+    /// (sound for arbitrary `n`, including large exponents like `n = 256` or `n = 1000`).
     fn pow_pos_int(self, n: i32) -> Self {
         debug_assert!(n > 0);
-        let ulps = n.unsigned_abs().clamp(2, 32);
-        if n % 2 == 1 {
+        let exp = n.unsigned_abs();
+        if exp % 2 == 1 {
+            // Odd power is strictly monotone on ℝ: enclose endpoints with outward binary pow.
+            let lo_iv = Self::point(self.lo).pow_pos_point_binary(exp);
+            let hi_iv = Self::point(self.hi).pow_pos_point_binary(exp);
             Self {
-                lo: step_down(self.lo.powi(n), ulps),
-                hi: step_up(self.hi.powi(n), ulps),
+                lo: lo_iv.lo,
+                hi: hi_iv.hi,
             }
         } else if self.lo >= 0.0 {
+            let lo_iv = Self::point(self.lo).pow_pos_point_binary(exp);
+            let hi_iv = Self::point(self.hi).pow_pos_point_binary(exp);
             Self {
-                lo: step_down(self.lo.powi(n), ulps).max(0.0),
-                hi: step_up(self.hi.powi(n), ulps),
+                lo: lo_iv.lo.max(0.0),
+                hi: hi_iv.hi,
             }
         } else if self.hi <= 0.0 {
+            let lo_iv = Self::point(-self.hi).pow_pos_point_binary(exp);
+            let hi_iv = Self::point(-self.lo).pow_pos_point_binary(exp);
             Self {
-                lo: step_down(self.hi.powi(n), ulps).max(0.0),
-                hi: step_up(self.lo.powi(n), ulps),
+                lo: lo_iv.lo.max(0.0),
+                hi: hi_iv.hi,
             }
         } else {
             let m = (-self.lo).max(self.hi);
+            let hi_iv = Self::point(m).pow_pos_point_binary(exp);
             Self {
                 lo: 0.0,
-                hi: step_up(m.powi(n), ulps),
+                hi: hi_iv.hi,
             }
         }
     }
 
+    fn pow_pos_point_binary(self, mut exp: u32) -> Self {
+        let mut base = self;
+        let mut acc = Self::point(1.0);
+        while exp > 0 {
+            if (exp & 1) != 0 {
+                acc = acc.mul(base);
+            }
+            exp >>= 1;
+            if exp > 0 {
+                base = base.mul(base);
+            }
+        }
+        acc
+    }
+
+    /// Outward-rounded enclosure of `|x|^(numer/denom)` for a positive finite scalar `x > 0`,
+    /// computed via `exp(ln([x]) * ([numer] / [denom]))` AND widened to enclose scalar
+    /// `x.powf(numer/denom)` so both exact real values and `eval_f64` are strictly contained.
+    fn pow_pos_odd_rat_point(x: f64, numer: i32, denom: i32) -> Self {
+        debug_assert!(x >= 0.0);
+        if x == 0.0 {
+            return if numer > 0 {
+                Self::point(0.0)
+            } else {
+                Self::ENTIRE
+            };
+        }
+        let (ln_x, _, _) = Self::point(x).ln_checked();
+        let (rat_iv, _) = Self::point(f64::from(numer)).div_checked(Self::point(f64::from(denom)));
+        let exact_iv = ln_x.mul(rat_iv).exp();
+        let scalar = x.powf(f64::from(numer) / f64::from(denom));
+        let lo = if scalar.is_finite() {
+            exact_iv.lo.min(scalar).max(0.0)
+        } else {
+            exact_iv.lo.max(0.0)
+        };
+        let hi = if scalar.is_finite() {
+            exact_iv.hi.max(scalar)
+        } else {
+            exact_iv.hi
+        };
+        Self { lo, hi }
+    }
+
     /// Conservative exact odd-denominator rational power `self^(numer/denom)` (`denom >= 3` odd,
-    /// reduced fraction). Supports negative real bases (`x^(2/3)`, `x^(1/5)`) and detects vertical
-    /// poles at `0` when `numer < 0`.
+    /// reduced fraction). Uses outward-rounded interval `exp(ln(|x|) * ([p]/[q]))` so large
+    /// exponents and extreme magnitudes (`1e±300^(2/3)`) never under-enclose, supports negative
+    /// real bases (`x^(2/3)`, `x^(1/5)`), and detects vertical poles at `0` when `numer < 0`.
     pub fn pow_odd_rat_checked(self, numer: i32, denom: i32) -> (Self, bool, bool) {
         if self.is_empty() {
             return (Self::EMPTY, false, false);
@@ -497,35 +552,75 @@ impl Interval64 {
         if numer == 0 {
             return (Self::point(1.0), false, self.contains_zero());
         }
-        let ulps = TRANSCENDENTAL_ULPS;
+        let eval_signed = |x: f64| -> Self {
+            let mag = Self::pow_pos_odd_rat_point(x.abs(), numer, denom);
+            if x < 0.0 && numer % 2 != 0 {
+                mag.neg()
+            } else {
+                mag
+            }
+        };
         if numer < 0 {
             if self.contains_zero() {
                 return (Self::ENTIRE, true, false);
             }
-            let v_lo = pow_odd_rat_f64(self.lo, numer, denom);
-            let v_hi = pow_odd_rat_f64(self.hi, numer, denom);
-            let lo = step_down(v_lo.min(v_hi), ulps);
-            let hi = step_up(v_lo.max(v_hi), ulps);
-            return (Self { lo, hi }, false, false);
+            let a = eval_signed(self.lo);
+            let b = eval_signed(self.hi);
+            return (
+                Self {
+                    lo: a.lo.min(b.lo),
+                    hi: a.hi.max(b.hi),
+                },
+                false,
+                false,
+            );
         }
         // Positive numerator.
         if numer % 2 != 0 {
             // Strictly increasing on all of ℝ.
-            let lo = step_down(pow_odd_rat_f64(self.lo, numer, denom), ulps);
-            let hi = step_up(pow_odd_rat_f64(self.hi, numer, denom), ulps);
-            (Self { lo, hi }, false, false)
+            let lo_iv = eval_signed(self.lo);
+            let hi_iv = eval_signed(self.hi);
+            (
+                Self {
+                    lo: lo_iv.lo,
+                    hi: hi_iv.hi,
+                },
+                false,
+                false,
+            )
         } else if self.lo >= 0.0 {
-            let lo = step_down(pow_odd_rat_f64(self.lo, numer, denom), ulps).max(0.0);
-            let hi = step_up(pow_odd_rat_f64(self.hi, numer, denom), ulps);
-            (Self { lo, hi }, false, false)
+            let lo_iv = Self::pow_pos_odd_rat_point(self.lo, numer, denom);
+            let hi_iv = Self::pow_pos_odd_rat_point(self.hi, numer, denom);
+            (
+                Self {
+                    lo: lo_iv.lo.max(0.0),
+                    hi: hi_iv.hi,
+                },
+                false,
+                false,
+            )
         } else if self.hi <= 0.0 {
-            let lo = step_down(pow_odd_rat_f64(self.hi, numer, denom), ulps).max(0.0);
-            let hi = step_up(pow_odd_rat_f64(self.lo, numer, denom), ulps);
-            (Self { lo, hi }, false, false)
+            let lo_iv = Self::pow_pos_odd_rat_point(-self.hi, numer, denom);
+            let hi_iv = Self::pow_pos_odd_rat_point(-self.lo, numer, denom);
+            (
+                Self {
+                    lo: lo_iv.lo.max(0.0),
+                    hi: hi_iv.hi,
+                },
+                false,
+                false,
+            )
         } else {
             let m = (-self.lo).max(self.hi);
-            let hi = step_up(pow_odd_rat_f64(m, numer, denom), ulps);
-            (Self { lo: 0.0, hi }, false, false)
+            let hi_iv = Self::pow_pos_odd_rat_point(m, numer, denom);
+            (
+                Self {
+                    lo: 0.0,
+                    hi: hi_iv.hi,
+                },
+                false,
+                false,
+            )
         }
     }
 

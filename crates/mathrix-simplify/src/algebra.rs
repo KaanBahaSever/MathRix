@@ -1,7 +1,8 @@
-use mathrix_ir::{Constant, DomainMode, ExprId, Interrupted, Node};
+use mathrix_ir::{BuiltinFn, Constant, DomainMode, ExprId, Func, Interrupted, Node};
 use mathrix_num::{Integer, Rational, pow_result_bits};
 use mathrix_rules::{Rewrite, RewriteCtx, Rule};
 use mathrix_steps::{Assume, RuleId, StepLevel, Template};
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use crate::helpers::{
@@ -86,12 +87,20 @@ impl Rule for SimplifyAddRule {
         let folded_numeric = const_count > 1 || had_zero;
 
         let mut out_terms: Vec<ExprId> = Vec::with_capacity(groups.len() + 1);
+        let mut assumptions: SmallVec<[Assume; 2]> = SmallVec::new();
         if !const_sum.is_zero() {
             out_terms.push(intern_rational(cx.arena, const_sum)?);
         }
-        for (base, coeff, _) in groups {
+        for (base, coeff, cnt) in groups {
             if !coeff.is_zero() {
                 out_terms.push(rebuild_term(cx.arena, cx.syms, coeff, base)?);
+            } else if cnt > 1 {
+                // `f(x) - f(x) -> 0` cancels `base`; record all domain constraints of the
+                // cancelled subexpression so domain-restricted identities never masquerade as
+                // unconditional across ℝ.
+                for factor in base {
+                    collect_domain_assumptions(cx, factor, &mut assumptions)?;
+                }
             }
         }
 
@@ -109,7 +118,118 @@ impl Rule for SimplifyAddRule {
             // Pure canonical reordering (kept concise).
             "alg.combine_like_terms"
         };
-        Ok(Some(Rewrite::simple(after, key)))
+        Ok(Some(Rewrite {
+            after,
+            why: Template::simple(key),
+            assumptions,
+        }))
+    }
+}
+
+/// Walks an eliminated/cancelled subexpression (from `0 * expr -> 0` or `expr - expr -> 0`) and
+/// records every domain restriction required for `expr` to be defined under `cx.ctx.domain`.
+fn collect_domain_assumptions(
+    cx: &mut RewriteCtx<'_>,
+    root: ExprId,
+    out: &mut SmallVec<[Assume; 2]>,
+) -> Result<(), Interrupted> {
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![root];
+    let push_unique = |a: Assume, out: &mut SmallVec<[Assume; 2]>| {
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    };
+
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match cx.arena.get(id).clone() {
+            Node::Pow(base, exp) => {
+                if let Some(r) = as_rational(cx.arena, exp) {
+                    if r.is_zero() {
+                        if !is_provably_nonzero(cx.arena, cx.syms, base) {
+                            push_unique(Assume::NonZero(base), out);
+                        }
+                    } else if has_even_denom(&r) && cx.ctx.domain == DomainMode::Real {
+                        if r.is_negative() {
+                            if !is_provably_positive_simple(cx.arena, cx.syms, base, cx.ctx.domain)
+                            {
+                                push_unique(Assume::Positive(base), out);
+                            }
+                        } else if !is_provably_nonnegative(cx.arena, cx.syms, base, cx.ctx.domain) {
+                            push_unique(Assume::NonNegative(base), out);
+                        }
+                    } else if r.is_negative() && !is_provably_nonzero(cx.arena, cx.syms, base) {
+                        push_unique(Assume::NonZero(base), out);
+                    }
+                } else if cx.ctx.domain == DomainMode::Real {
+                    // Non-constant / non-rational exponent (e.g. `x^y`, `0^x`, `x^(1/n)`):
+                    // require `base > 0` in Real mode unless already provably positive.
+                    if !is_provably_positive_simple(cx.arena, cx.syms, base, cx.ctx.domain) {
+                        push_unique(Assume::Positive(base), out);
+                    }
+                }
+                stack.push(base);
+                stack.push(exp);
+            }
+            Node::Apply(Func::Builtin(bf), args) => {
+                match (bf, args.as_ref()) {
+                    (BuiltinFn::Ln | BuiltinFn::Log10, [a])
+                        if cx.ctx.domain == DomainMode::Real =>
+                    {
+                        if !is_provably_positive_simple(cx.arena, cx.syms, *a, cx.ctx.domain) {
+                            push_unique(Assume::Positive(*a), out);
+                        }
+                    }
+                    (BuiltinFn::LogBase, [b, a]) if cx.ctx.domain == DomainMode::Real => {
+                        if !is_provably_positive_simple(cx.arena, cx.syms, *a, cx.ctx.domain) {
+                            push_unique(Assume::Positive(*a), out);
+                        }
+                        if !is_provably_positive_simple(cx.arena, cx.syms, *b, cx.ctx.domain) {
+                            push_unique(Assume::Positive(*b), out);
+                        }
+                        let one = cx.arena.int(1i64)?;
+                        let b_minus_1 = cx.arena.sub(*b, one)?;
+                        if !is_provably_nonzero(cx.arena, cx.syms, b_minus_1) {
+                            push_unique(Assume::NonZero(b_minus_1), out);
+                        }
+                    }
+                    (BuiltinFn::Tan, [a]) => {
+                        let cos_a = cx.arena.apply_builtin(BuiltinFn::Cos, vec![*a])?;
+                        push_unique(Assume::NonZero(cos_a), out);
+                    }
+                    _ => {}
+                }
+                stack.extend(args.iter().copied());
+            }
+            Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => {
+                stack.extend(xs.iter().copied());
+            }
+            Node::Rel(_, a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn is_provably_positive_simple(
+    arena: &mathrix_ir::Arena,
+    syms: &mathrix_ir::SymbolTable,
+    id: ExprId,
+    domain: DomainMode,
+) -> bool {
+    match arena.get(id) {
+        Node::Integer(i) => i.is_positive(),
+        Node::Rational(r) => r.is_positive(),
+        Node::Constant(Constant::Pi | Constant::E) => true,
+        Node::Apply(Func::Builtin(BuiltinFn::Exp), _) => domain == DomainMode::Real,
+        Node::Symbol(s) => syms.assumptions(*s).is_positive(),
+        _ => false,
     }
 }
 
@@ -160,14 +280,12 @@ impl Rule for SimplifyMulRule {
                         let out = cx.arena.constant(Constant::Undefined)?;
                         return Ok(Some(Rewrite::simple(out, "arith.fold_mul")));
                     }
-                    // Record non-zero constraints for any denominator factors annihilated by `0`
-                    // (e.g. `0 * (1/x) -> 0` requires `x != 0`).
+                    // Record all domain constraints for subexpressions annihilated by `0`
+                    // (e.g. `0 * (1/x) -> 0` requires `x != 0`, `0 * ln(x) -> 0` requires `x > 0`,
+                    // `0 * tan(x) -> 0` requires `cos(x) != 0`, `0 * sqrt(x) -> 0` requires `x >= 0`).
                     for &other in &factors {
-                        if let Node::Pow(b, ex) = cx.arena.get(other)
-                            && as_rational(cx.arena, *ex).is_some_and(|r| r.is_negative())
-                            && !is_provably_nonzero(cx.arena, cx.syms, *b)
-                        {
-                            assumptions.push(Assume::NonZero(*b));
+                        if !as_rational(cx.arena, other).is_some_and(|r| r.is_zero()) {
+                            collect_domain_assumptions(cx, other, &mut assumptions)?;
                         }
                     }
                     let out = cx.arena.int(0i64)?;

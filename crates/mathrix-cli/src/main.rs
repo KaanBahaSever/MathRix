@@ -35,12 +35,26 @@ struct Cli {
     command: Commands,
 }
 
+/// Validates a positional CLI expression argument while permitting leading unary minus
+/// (such as `"-2^2"`, `"-x^2"`, `"-(x+1)"`).
+///
+/// Rejects unknown double-dash options (`"--bogus"`) and help/version flags (`"-h"`, `"-V"`)
+/// so typos in CLI flags fail loudly instead of being misread as math expressions.
+fn parse_cli_expr(raw: &str) -> Result<String, String> {
+    if raw.starts_with("--") || raw == "-h" || raw == "-V" {
+        return Err(format!(
+            "unexpected flag `{raw}` (pass `--` before expressions starting with `--`)"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Evaluate an expression to exact form, guaranteed decimal digits, and optional steps.
     Eval {
         /// Mathematical expression in canonical MathRix syntax (always `.` decimal mark).
-        #[arg(allow_negative_numbers = true)]
+        #[arg(allow_hyphen_values = true, value_parser = parse_cli_expr)]
         expr: String,
         #[command(flatten)]
         common: CommonArgs,
@@ -48,7 +62,7 @@ enum Commands {
     /// Solve an algebraic, rational, radical, or absolute-value equation symbolically.
     Solve {
         /// Equation (e.g. `"x^2 - 4*x + 2 = 0"`) or bare expression treated as `= 0`.
-        #[arg(allow_negative_numbers = true)]
+        #[arg(allow_hyphen_values = true, value_parser = parse_cli_expr)]
         equation: String,
         /// Target variable to solve for (default: `x`).
         #[arg(long, default_value = "x")]
@@ -59,10 +73,10 @@ enum Commands {
     /// Verify equivalence of two expressions (`verify <lhs> <rhs>` or `verify "<lhs> == <rhs>"`).
     Verify {
         /// Left-hand side expression, or a single `"lhs == rhs"` claim.
-        #[arg(allow_negative_numbers = true)]
+        #[arg(allow_hyphen_values = true, value_parser = parse_cli_expr)]
         lhs: String,
         /// Optional right-hand side expression (omit when passing `"lhs == rhs"`).
-        #[arg(allow_negative_numbers = true)]
+        #[arg(allow_hyphen_values = true, value_parser = parse_cli_expr)]
         rhs: Option<String>,
         #[command(flatten)]
         common: CommonArgs,
@@ -432,6 +446,10 @@ fn emit_envelope(env: &ExternalEnvelope, exact_unicode: Option<&str>, as_json: b
         {
             match solve.kind {
                 SolutionSetKindDto::Finite => {
+                    let var_prefix = res
+                        .exact_code
+                        .split_once(" = ")
+                        .map_or("x", |(lhs, _)| lhs.trim());
                     for (idx, sol) in solve.solutions_unicode.iter().enumerate() {
                         let dec_suffix = solve
                             .solutions_decimal
@@ -439,13 +457,16 @@ fn emit_envelope(env: &ExternalEnvelope, exact_unicode: Option<&str>, as_json: b
                             .and_then(|d| d.as_deref())
                             .map(|d| format!("  (≈ {d})"))
                             .unwrap_or_default();
-                        println!("x{} = {sol}{dec_suffix}", idx + 1);
+                        println!("{var_prefix}{} = {sol}{dec_suffix}", idx + 1);
                     }
                     if !solve.extraneous_code.is_empty() {
                         println!("rejected extraneous: {}", solve.extraneous_code.join(", "));
                     }
                 }
-                SolutionSetKindDto::AllReals => println!("All real numbers (ℝ)"),
+                SolutionSetKindDto::AllReals => match env.context.domain {
+                    DomainDto::Real => println!("All real numbers (ℝ)"),
+                    DomainDto::Complex => println!("All complex numbers (ℂ)"),
+                },
                 SolutionSetKindDto::NoSolution => {
                     println!("No solution");
                     if solve.complex_hint {
@@ -475,6 +496,10 @@ fn emit_envelope(env: &ExternalEnvelope, exact_unicode: Option<&str>, as_json: b
                 );
             }
         }
+
+        if !env.context.assumptions.is_empty() {
+            println!("assuming: {}", env.context.assumptions.join(", "));
+        }
     }
 
     if !env.steps.is_empty() {
@@ -495,5 +520,39 @@ fn emit_envelope(env: &ExternalEnvelope, exact_unicode: Option<&str>, as_json: b
 
     for diag in &env.diagnostics {
         eprintln!("note [{}]: {}", diag.code, diag.message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_leading_hyphen_expressions_and_rejects_unknown_flags() {
+        for ok_args in [
+            vec!["mathrix", "eval", "-2^2"],
+            vec!["mathrix", "eval", "-x^2", "--json"],
+            vec!["mathrix", "eval", "--json", "-(x+1)"],
+            vec!["mathrix", "solve", "-x^2 + 4 = 0"],
+            vec!["mathrix", "verify", "-x^2", "-(x^2)"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&ok_args).is_ok(),
+                "expected valid CLI parse for {ok_args:?}"
+            );
+        }
+
+        for bad_args in [
+            vec!["mathrix", "eval", "--bogus-flag", "1+1"],
+            vec!["mathrix", "eval", "1+1", "--bogus-flag"],
+            vec!["mathrix", "solve", "--bogus-flag", "x = 1"],
+            vec!["mathrix", "verify", "1+1", "--bogus-flag"],
+            vec!["mathrix", "eval", "-z", "1+1"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&bad_args).is_err(),
+                "expected CLI parse rejection for {bad_args:?}"
+            );
+        }
     }
 }

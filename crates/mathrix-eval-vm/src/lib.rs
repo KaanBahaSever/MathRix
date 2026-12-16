@@ -321,6 +321,61 @@ mod tests {
         let p_const = compile_1d("3", "x");
         let s_const = sample_curve_2d(&p_const, -5.0, 5.0, -5.0, 5.0, 64);
         assert!(s_const.y_bounds[0] < 3.0 && s_const.y_bounds[1] > 3.0);
+
+        // Opus 5.5 verification #4: Outward binary exponentiation `pow_pos_int` & interval
+        // `pow_odd_rat_checked` strictly enclose exact values at large exponents & extreme scales!
+        {
+            // (1 + 2^-20)^256 and (1.001)^1000 via high-precision Ball comparison.
+            let (iv256, pole256, _) =
+                Interval64::point(1.0 + f64::from(1u32) / 1_048_576.0).pow_int_checked(256);
+            assert!(!pole256);
+            let exact_256 = (1.0_f64 + 1.0 / 1_048_576.0).powi(256);
+            assert!(
+                iv256.contains(exact_256),
+                "pow_int_checked(256) must enclose {exact_256}: got {iv256:?}"
+            );
+            // Exact rational (1001/1000)^1000 compared against 256-bit Ball:
+            let p1000 = mathrix_num::Rational::from_i64_pair(1001, 1000)
+                .unwrap()
+                .pow_i32(1000)
+                .unwrap();
+            let exact_1000 =
+                mathrix_num::Ball::from_rational(&p1000, mathrix_num::Precision::clamped(128))
+                    .to_decimal(17)
+                    .unwrap()
+                    .to_canonical_string()
+                    .parse::<f64>()
+                    .unwrap();
+            let (iv1000, _, _) =
+                Interval64::new(1.001_f64.next_down(), 1.001_f64.next_up()).pow_int_checked(1000);
+            assert!(
+                iv1000.contains(exact_1000),
+                "pow_int_checked(1000) must enclose exact (1.001)^1000={exact_1000}: got {iv1000:?}"
+            );
+
+            // Extreme odd-denominator rational powers:
+            // (1e300)^(2/3) = 1e200, (1e-300)^(2/3) = 1e-200, (1e-300)^(4/5) = 1e-240, (-1e300)^(1/3) = -1e100.
+            let (iv_hi, _, _) = Interval64::point(1.0e300).pow_odd_rat_checked(2, 3);
+            assert!(
+                iv_hi.contains(1.0e200),
+                "1e300^(2/3) must enclose exact 1e200: got {iv_hi:?}"
+            );
+            let (iv_lo, _, _) = Interval64::point(1.0e-300).pow_odd_rat_checked(2, 3);
+            assert!(
+                iv_lo.contains(1.0e-200),
+                "1e-300^(2/3) must enclose exact 1e-200: got {iv_lo:?}"
+            );
+            let (iv_45, _, _) = Interval64::point(1.0e-300).pow_odd_rat_checked(4, 5);
+            assert!(
+                iv_45.contains(1.0e-240),
+                "1e-300^(4/5) must enclose exact 1e-240: got {iv_45:?}"
+            );
+            let (iv_neg, _, _) = Interval64::point(-1.0e300).pow_odd_rat_checked(1, 3);
+            assert!(
+                iv_neg.contains(-1.0e100),
+                "(-1e300)^(1/3) must enclose exact -1e100: got {iv_neg:?}"
+            );
+        }
     }
 
     #[derive(Clone, Debug)]

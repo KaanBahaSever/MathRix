@@ -37,10 +37,10 @@ const MAX_LOWER_DEPTH: u32 = 256;
 ///
 /// Key invariants (ADR-0003, ADR-0008, Contract v1.1):
 /// - `DecimalLit` lowers to an **exact** [`Rational`].
-/// - Explicit `°` (`SNodeKind::Degree`) lowers to `x * (π / 180)`.
-/// - When [`EvalContext::angle`] is [`AngleMode::Degree`], forward trig arguments (`sin`, `cos`,
-///   `tan`) are scaled by `π / 180` **unless** the argument already contains an explicit
-///   `SNodeKind::Degree` (preventing double-scaling on `sin(30°)`).
+/// - Explicit `°` (`SNodeKind::Degree`) lowers to `x * (π / 180)` outside Degree-mode trig
+///   arguments, and acts as an identity annotation inside Degree-mode forward trig arguments so
+///   ONE single outer `π / 180` scales nested mixed expressions like `sin(2*(30° + 15))` and
+///   `sin((30° + 60)/2)` consistently without double-scaling `30°` or leaving bare terms unscaled.
 /// - `sqrt(x)` lowers to `Pow(x, 1/2)`; `nthroot(n, x)` / `Sqrt { index: Some(n), radicand }`
 ///   lowers to `Pow(x, Pow(n, -1))`.
 pub fn lower(
@@ -49,7 +49,7 @@ pub fn lower(
     syms: &mut SymbolTable,
     ctx: &EvalContext,
 ) -> Result<ExprId, LowerError> {
-    lower_node(ast, ast.root, arena, syms, *ctx, 0)
+    lower_node(ast, ast.root, arena, syms, *ctx, false, 0)
 }
 
 fn lower_node(
@@ -58,6 +58,7 @@ fn lower_node(
     arena: &mut Arena,
     syms: &mut SymbolTable,
     ctx: EvalContext,
+    in_degree_trig_arg: bool,
     depth: u32,
 ) -> Result<ExprId, LowerError> {
     if depth >= MAX_LOWER_DEPTH {
@@ -78,9 +79,15 @@ fn lower_node(
             Ok(arena.sym(sym)?)
         }
         SNodeKind::Const(c) => Ok(arena.constant(*c)?),
-        SNodeKind::Paren(inner) | SNodeKind::Pos(inner) => {
-            lower_node(ast, *inner, arena, syms, ctx, next_depth)
-        }
+        SNodeKind::Paren(inner) | SNodeKind::Pos(inner) => lower_node(
+            ast,
+            *inner,
+            arena,
+            syms,
+            ctx,
+            in_degree_trig_arg,
+            next_depth,
+        ),
         SNodeKind::Neg(inner) => {
             // Preserve exact negative literals directly when negating an integer/decimal literal
             // (including parenthesized literals like `-(0)` or `-(3.5)`) without extra `Mul(-1, n)`.
@@ -95,7 +102,15 @@ fn lower_node(
                     Ok(arena.rat(r)?)
                 }
                 _ => {
-                    let x = lower_node(ast, *inner, arena, syms, ctx, next_depth)?;
+                    let x = lower_node(
+                        ast,
+                        *inner,
+                        arena,
+                        syms,
+                        ctx,
+                        in_degree_trig_arg,
+                        next_depth,
+                    )?;
                     Ok(arena.neg(x)?)
                 }
             }
@@ -123,14 +138,29 @@ fn lower_node(
                                     arena.rat(-Rational::from_decimal_str(s)?)?
                                 }
                                 _ => {
-                                    let lowered =
-                                        lower_node(ast, cur, arena, syms, ctx, next_depth)?;
+                                    let lowered = lower_node(
+                                        ast,
+                                        cur,
+                                        arena,
+                                        syms,
+                                        ctx,
+                                        in_degree_trig_arg,
+                                        next_depth,
+                                    )?;
                                     arena.neg(lowered)?
                                 }
                             };
                             terms.push(term);
                         } else {
-                            terms.push(lower_node(ast, cur, arena, syms, ctx, next_depth)?);
+                            terms.push(lower_node(
+                                ast,
+                                cur,
+                                arena,
+                                syms,
+                                ctx,
+                                in_degree_trig_arg,
+                                next_depth,
+                            )?);
                         }
                     }
                 }
@@ -148,34 +178,63 @@ fn lower_node(
                         work.push(*a);
                     }
                     _ => {
-                        factors.push(lower_node(ast, cur, arena, syms, ctx, next_depth)?);
+                        factors.push(lower_node(
+                            ast,
+                            cur,
+                            arena,
+                            syms,
+                            ctx,
+                            in_degree_trig_arg,
+                            next_depth,
+                        )?);
                     }
                 }
             }
             Ok(arena.mul(factors)?)
         }
         SNodeKind::Div(a, b) => {
-            let la = lower_node(ast, *a, arena, syms, ctx, next_depth)?;
-            let lb = lower_node(ast, *b, arena, syms, ctx, next_depth)?;
+            let la = lower_node(ast, *a, arena, syms, ctx, in_degree_trig_arg, next_depth)?;
+            let lb = lower_node(ast, *b, arena, syms, ctx, in_degree_trig_arg, next_depth)?;
             Ok(arena.div(la, lb)?)
         }
         SNodeKind::Pow(a, b) => {
-            let la = lower_node(ast, *a, arena, syms, ctx, next_depth)?;
-            let lb = lower_node(ast, *b, arena, syms, ctx, next_depth)?;
+            let la = lower_node(ast, *a, arena, syms, ctx, in_degree_trig_arg, next_depth)?;
+            let lb = lower_node(ast, *b, arena, syms, ctx, in_degree_trig_arg, next_depth)?;
             Ok(arena.pow(la, lb)?)
         }
         SNodeKind::Factorial(inner) => {
-            let x = lower_node(ast, *inner, arena, syms, ctx, next_depth)?;
+            let x = lower_node(
+                ast,
+                *inner,
+                arena,
+                syms,
+                ctx,
+                in_degree_trig_arg,
+                next_depth,
+            )?;
             Ok(arena.apply_builtin(BuiltinFn::Factorial, vec![x])?)
         }
         SNodeKind::Degree(inner) => {
-            let x = lower_node(ast, *inner, arena, syms, ctx, next_depth)?;
-            scale_by_deg_to_rad(arena, x)
+            let x = lower_node(
+                ast,
+                *inner,
+                arena,
+                syms,
+                ctx,
+                in_degree_trig_arg,
+                next_depth,
+            )?;
+            if in_degree_trig_arg {
+                // Outer Degree-mode forward trig call applies ONE single `π / 180` conversion.
+                Ok(x)
+            } else {
+                scale_by_deg_to_rad(arena, x)
+            }
         }
         SNodeKind::Sqrt { index, radicand } => {
-            let rad = lower_node(ast, *radicand, arena, syms, ctx, next_depth)?;
+            let rad = lower_node(ast, *radicand, arena, syms, ctx, false, next_depth)?;
             if let Some(idx_id) = index {
-                let idx = lower_node(ast, *idx_id, arena, syms, ctx, next_depth)?;
+                let idx = lower_node(ast, *idx_id, arena, syms, ctx, false, next_depth)?;
                 let neg_one = arena.int(-1i64)?;
                 let inv_idx = arena.pow(idx, neg_one)?;
                 Ok(arena.pow(rad, inv_idx)?)
@@ -185,8 +244,8 @@ fn lower_node(
         }
         SNodeKind::Call { name, args } => lower_call(ast, name, args, arena, syms, ctx, next_depth),
         SNodeKind::Rel { op, lhs, rhs } => {
-            let l = lower_node(ast, *lhs, arena, syms, ctx, next_depth)?;
-            let r = lower_node(ast, *rhs, arena, syms, ctx, next_depth)?;
+            let l = lower_node(ast, *lhs, arena, syms, ctx, false, next_depth)?;
+            let r = lower_node(ast, *rhs, arena, syms, ctx, false, next_depth)?;
             Ok(arena.rel(*op, l, r)?)
         }
         SNodeKind::Error(raw) => Err(LowerError::SyntaxError(raw.clone())),
@@ -210,7 +269,7 @@ fn lower_call(
                 reason: "sqrt expects exactly 1 argument",
             });
         }
-        let rad = lower_node(ast, args[0], arena, syms, ctx, depth)?;
+        let rad = lower_node(ast, args[0], arena, syms, ctx, false, depth)?;
         return Ok(arena.sqrt(rad)?);
     }
     if lower_name == "cbrt" {
@@ -220,7 +279,7 @@ fn lower_call(
                 reason: "cbrt expects exactly 1 argument",
             });
         }
-        let rad = lower_node(ast, args[0], arena, syms, ctx, depth)?;
+        let rad = lower_node(ast, args[0], arena, syms, ctx, false, depth)?;
         let third = arena.rat(Rational::from_i64_pair(1, 3).expect("1/3 is valid"))?;
         return Ok(arena.pow(rad, third)?);
     }
@@ -231,8 +290,8 @@ fn lower_call(
                 reason: "nthroot expects (n, x)",
             });
         }
-        let n = lower_node(ast, args[0], arena, syms, ctx, depth)?;
-        let x = lower_node(ast, args[1], arena, syms, ctx, depth)?;
+        let n = lower_node(ast, args[0], arena, syms, ctx, false, depth)?;
+        let x = lower_node(ast, args[1], arena, syms, ctx, false, depth)?;
         let neg_one = arena.int(-1i64)?;
         let inv_n = arena.pow(n, neg_one)?;
         return Ok(arena.pow(x, inv_n)?);
@@ -244,7 +303,7 @@ fn lower_call(
             let val = if i == 0 && builtin.is_forward_trig() && ctx.angle == AngleMode::Degree {
                 lower_degree_trig_arg(ast, arg_id, arena, syms, ctx, depth)?
             } else {
-                lower_node(ast, arg_id, arena, syms, ctx, depth)?
+                lower_node(ast, arg_id, arena, syms, ctx, false, depth)?
             };
             lowered_args.push(val);
         }
@@ -253,17 +312,19 @@ fn lower_call(
 
     let mut lowered_args = Vec::with_capacity(args.len());
     for &arg_id in args {
-        lowered_args.push(lower_node(ast, arg_id, arena, syms, ctx, depth)?);
+        lowered_args.push(lower_node(ast, arg_id, arena, syms, ctx, false, depth)?);
     }
     let fn_sym = syms.intern(name);
     Ok(arena.apply_user(fn_sym, lowered_args)?)
 }
 
-/// Lowers the argument of a forward trig function when [`AngleMode::Degree`] is active.
+/// Lowers a forward trig argument in [`AngleMode::Degree`].
 ///
-/// Distributes the `π/180` conversion factor term-by-term across top-level additive chains so
-/// mixed expressions like `sin(30° + 60)` or `sin(x + 90°)` scale only the terms that do NOT
-/// already carry an explicit `°` suffix (never double-scaling `30°` or leaving `60` unscaled).
+/// Inside `in_degree_trig_arg = true`, explicit `°` acts as an identity annotation while ONE
+/// outer `π / 180` scales the whole argument (so nested mixed expressions like
+/// `sin(2*(30° + 15))` and `sin((30° + 60)/2)` scale every bare number cleanly!).
+/// When a top-level additive chain is ALL explicit `°` (e.g. `sin(30° + 60°)`), distributing
+/// `π / 180` across the top-level terms also produces exact syntactic parity with Radian mode.
 fn lower_degree_trig_arg(
     ast: &SurfaceAst,
     id: SId,
@@ -272,57 +333,41 @@ fn lower_degree_trig_arg(
     ctx: EvalContext,
     depth: u32,
 ) -> Result<ExprId, LowerError> {
-    if depth >= MAX_LOWER_DEPTH {
-        return Err(LowerError::Interrupted(Interrupted::BudgetExceeded));
-    }
-    let next_depth = depth + 1;
-    match &ast.get(id).kind {
-        SNodeKind::Paren(inner) | SNodeKind::Pos(inner) => {
-            lower_degree_trig_arg(ast, *inner, arena, syms, ctx, next_depth)
-        }
-        SNodeKind::Neg(inner) => {
-            let inner_val = lower_degree_trig_arg(ast, *inner, arena, syms, ctx, next_depth)?;
-            Ok(arena.neg(inner_val)?)
-        }
-        SNodeKind::Add(_, _) | SNodeKind::Sub(_, _) => {
-            let mut work: Vec<(SId, bool)> = vec![(id, false)];
-            let mut terms: Vec<ExprId> = Vec::new();
-            while let Some((cur, negated)) = work.pop() {
-                match &ast.get(cur).kind {
-                    SNodeKind::Add(a, b) => {
-                        work.push((*b, negated));
-                        work.push((*a, negated));
-                    }
-                    SNodeKind::Sub(a, b) => {
-                        work.push((*b, !negated));
-                        work.push((*a, negated));
-                    }
-                    SNodeKind::Paren(inner) | SNodeKind::Pos(inner) => {
-                        work.push((*inner, negated));
-                    }
-                    _ => {
-                        let mut lowered = lower_node(ast, cur, arena, syms, ctx, next_depth)?;
-                        if !contains_explicit_degree(ast, cur) {
-                            lowered = scale_by_deg_to_rad(arena, lowered)?;
-                        }
-                        if negated {
-                            terms.push(arena.neg(lowered)?);
-                        } else {
-                            terms.push(lowered);
-                        }
+    let unwrapped = unwrap_parens(ast, id);
+    if matches!(
+        ast.get(unwrapped).kind,
+        SNodeKind::Add(_, _) | SNodeKind::Sub(_, _)
+    ) {
+        let mut work: Vec<(SId, bool)> = vec![(unwrapped, false)];
+        let mut terms: Vec<ExprId> = Vec::new();
+        while let Some((cur, negated)) = work.pop() {
+            match &ast.get(cur).kind {
+                SNodeKind::Add(a, b) => {
+                    work.push((*b, negated));
+                    work.push((*a, negated));
+                }
+                SNodeKind::Sub(a, b) => {
+                    work.push((*b, !negated));
+                    work.push((*a, negated));
+                }
+                SNodeKind::Paren(inner) | SNodeKind::Pos(inner) => {
+                    work.push((*inner, negated));
+                }
+                _ => {
+                    let raw = lower_node(ast, cur, arena, syms, ctx, true, depth + 1)?;
+                    let scaled = scale_by_deg_to_rad(arena, raw)?;
+                    if negated {
+                        terms.push(arena.neg(scaled)?);
+                    } else {
+                        terms.push(scaled);
                     }
                 }
             }
-            Ok(arena.add(terms)?)
         }
-        _ => {
-            let mut val = lower_node(ast, id, arena, syms, ctx, next_depth)?;
-            if !contains_explicit_degree(ast, id) {
-                val = scale_by_deg_to_rad(arena, val)?;
-            }
-            Ok(val)
-        }
+        return Ok(arena.add(terms)?);
     }
+    let raw = lower_node(ast, id, arena, syms, ctx, true, depth)?;
+    scale_by_deg_to_rad(arena, raw)
 }
 
 fn unwrap_parens(ast: &SurfaceAst, mut id: SId) -> SId {
@@ -336,43 +381,4 @@ fn scale_by_deg_to_rad(arena: &mut Arena, expr: ExprId) -> Result<ExprId, LowerE
     let factor = arena.rat(Rational::from_i64_pair(1, 180).expect("1/180 is valid"))?;
     let pi = arena.constant(Constant::Pi)?;
     Ok(arena.mul(vec![expr, factor, pi])?)
-}
-
-/// Checks iteratively whether a surface subtree contains an explicit `°` suffix (Contract v1.1).
-/// Prevents double-multiplying by `π/180` when `AngleMode::Degree` is active and the user writes
-/// `sin(30°)` or `sin(30° + 60°)`.
-fn contains_explicit_degree(ast: &SurfaceAst, root: SId) -> bool {
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        match &ast.get(id).kind {
-            SNodeKind::Degree(_) => return true,
-            SNodeKind::Paren(a)
-            | SNodeKind::Neg(a)
-            | SNodeKind::Pos(a)
-            | SNodeKind::Factorial(a) => stack.push(*a),
-            SNodeKind::Add(a, b)
-            | SNodeKind::Sub(a, b)
-            | SNodeKind::Mul(a, b)
-            | SNodeKind::ImplicitMul(a, b)
-            | SNodeKind::Div(a, b)
-            | SNodeKind::Pow(a, b) => {
-                stack.push(*a);
-                stack.push(*b);
-            }
-            SNodeKind::Sqrt { index, radicand } => {
-                if let Some(i) = index {
-                    stack.push(*i);
-                }
-                stack.push(*radicand);
-            }
-            SNodeKind::IntLit(_)
-            | SNodeKind::DecimalLit(_)
-            | SNodeKind::Ident(_)
-            | SNodeKind::Const(_)
-            | SNodeKind::Call { .. }
-            | SNodeKind::Rel { .. }
-            | SNodeKind::Error(_) => {}
-        }
-    }
-    false
 }

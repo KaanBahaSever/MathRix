@@ -1,8 +1,10 @@
 //! Polynomial coefficient extraction, denominator scanning, and real-sign helpers for
 //! [`crate::solve`].
 
-use mathrix_ir::{Arena, Constant, ExprId, Interrupted, Node, SymbolId};
-use mathrix_num::{Ball, Precision};
+use mathrix_ir::{
+    Arena, BuiltinFn, Constant, DomainMode, ExprId, Func, Interrupted, Node, SymbolId,
+};
+use mathrix_num::{Ball, Integer, Precision};
 use mathrix_rules::RewriteCtx;
 use mathrix_simplify::{SimplifyGoal, eval_ball, simplify};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -301,4 +303,82 @@ pub(crate) fn contains_var_sqrt(arena: &Arena, root: ExprId, var: SymbolId) -> b
 #[inline]
 pub(crate) fn is_half_rat(arena: &Arena, id: ExprId) -> bool {
     matches!(arena.get(id), Node::Rational(r) if r.numer().is_one() && r.denom() == 2i64)
+}
+
+/// Returns `true` if `root` contains ANY `var`-dependent subexpression whose natural domain is
+/// strictly smaller than the full active `domain` (preventing false `SolutionSet::AllReals`
+/// claims on domain-restricted identities like `ln(x) = ln(x)`, `0*ln(x) = 0`, `x^0 = 1`,
+/// `tan(x) - tan(x) = 0`, `x^(1/4) - x^(1/4) = 0`, `0^x = 0^x`, `(x-1)/(x-1) = 1`).
+pub(crate) fn has_var_domain_restriction(
+    arena: &Arena,
+    root: ExprId,
+    var: SymbolId,
+    domain: DomainMode,
+) -> bool {
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![root];
+    let two = Integer::from(2i64);
+
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match arena.get(id) {
+            Node::Pow(base, exp) => {
+                let base_dep = depends_on(arena, *base, var);
+                let exp_dep = depends_on(arena, *exp, var);
+                if base_dep || exp_dep {
+                    match arena.get(*exp) {
+                        Node::Integer(k) => {
+                            // `f(x)^(-k)` excludes `f(x) = 0`; `f(x)^0` excludes `f(x) = 0`.
+                            if !k.is_positive() && base_dep {
+                                return true;
+                            }
+                        }
+                        Node::Rational(r) => {
+                            // Negative rational power excludes `base = 0`; even-denominator power
+                            // (`x^(1/2)`, `x^(1/4)`, `x^(3/2)`) excludes `base < 0` in Real mode.
+                            if r.is_negative() && base_dep {
+                                return true;
+                            }
+                            if domain == DomainMode::Real
+                                && (&r.denom() % &two).is_zero()
+                                && base_dep
+                            {
+                                return true;
+                            }
+                        }
+                        _ => {
+                            // Variable or non-integer exponent (e.g. `0^x`, `x^x`, `x^(1/4)` before
+                            // rational folding, `x^(a)`): domain-restricted!
+                            return true;
+                        }
+                    }
+                }
+                stack.push(*base);
+                stack.push(*exp);
+            }
+            Node::Apply(Func::Builtin(bf), args) => {
+                let any_dep = args.iter().any(|&a| depends_on(arena, a, var));
+                if any_dep
+                    && matches!(
+                        bf,
+                        BuiltinFn::Ln | BuiltinFn::Log10 | BuiltinFn::LogBase | BuiltinFn::Tan
+                    )
+                {
+                    return true;
+                }
+                stack.extend(args.iter().copied());
+            }
+            Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => {
+                stack.extend(xs.iter().copied());
+            }
+            Node::Rel(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+        }
+    }
+    false
 }
