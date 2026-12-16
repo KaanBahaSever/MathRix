@@ -1,0 +1,22 @@
+[package]
+name = "mathrix-ir"
+description = "Four-layer mathematical representation (SurfaceAST, per-job Arena DAG CoreIR, DisplayIR) and execution primitives for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-num.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

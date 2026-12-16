@@ -8,8 +8,12 @@
 
 [workspace]
 resolver = "2"
-# Sprint 1 crates are added here at the start of Phase B implementation.
-members = []
+members = [
+    "crates/mathrix-num",
+    "crates/mathrix-ir",
+    "crates/mathrix-syntax",
+    "crates/mathrix-proto",
+]
 
 [workspace.package]
 version = "0.1.0-alpha.0"
@@ -17,7 +21,6 @@ edition = "2024"
 rust-version = "1.86"
 authors = ["MathRix Contributors"]
 repository = "https://github.com/mathrix-project/mathrix"
-homepage = "https://github.com/mathrix-project/mathrix"
 keywords = ["mathematics", "cas", "symbolic", "numerical", "gpui"]
 categories = ["mathematics", "science"]
 
@@ -33,13 +36,24 @@ pedantic = { level = "warn", priority = -1 }
 # Allow pragmatic math/AST patterns without noisy false positives.
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+assert_is_empty = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 cast_possible_truncation = "allow"
 cast_sign_loss = "allow"
 cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
 
 [workspace.dependencies]
+# Internal workspace crates (explicit version + path satisfies strict `wildcards = "deny"`)
+mathrix-num = { version = "0.1.0-alpha.0", path = "crates/mathrix-num" }
+mathrix-ir = { version = "0.1.0-alpha.0", path = "crates/mathrix-ir" }
+mathrix-syntax = { version = "0.1.0-alpha.0", path = "crates/mathrix-syntax" }
+mathrix-proto = { version = "0.1.0-alpha.0", path = "crates/mathrix-proto" }
+
 # Sprint 1 approved third-party dependencies (all MIT / Apache-2.0 / BSD / ISC / Unicode)
 dashu-int = "0.4"
 dashu-ratio = "0.4"

@@ -1,0 +1,22 @@
+[package]
+name = "mathrix-syntax"
+description = "Never-panicking Pratt parser, source documents, and code/LaTeX/Unicode printers for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-ir.workspace = true
+mathrix-num.workspace = true
+unicode-ident.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

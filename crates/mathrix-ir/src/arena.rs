@@ -1,0 +1,649 @@
+use std::cmp::Ordering;
+use std::num::NonZeroU32;
+
+use mathrix_num::{Integer, Rational};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::exec::Interrupted;
+use crate::symbol::{SymbolId, SymbolTable};
+
+/// Handle to an immutable, hash-consed [`Node`] inside a specific [`Arena`].
+///
+/// **Invariant (ADR-0003):** `ExprId` deliberately does **not** implement `PartialOrd` or `Ord`.
+/// Ordering expressions by allocation ID leaks construction order into canonical form; always use
+/// [`Arena::cmp`] with a [`SymbolTable`] instead.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ExprId(NonZeroU32);
+
+impl ExprId {
+    #[inline]
+    fn from_index(idx: usize) -> Option<Self> {
+        let raw = u32::try_from(idx.checked_add(1)?).ok()?;
+        NonZeroU32::new(raw).map(Self)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
+}
+
+/// Built-in mathematical constants in `CoreIR`.
+///
+/// Fixed canonical rank order (Cohen / ADR-0003):
+/// `Pi < E < EulerGamma < I < Infinity < Undefined`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Constant {
+    /// Archimedes' constant `π`.
+    Pi,
+    /// Euler's number `e`.
+    E,
+    /// Euler–Mascheroni constant `γ`.
+    EulerGamma,
+    /// Imaginary unit `i`.
+    I,
+    /// Unsigned / positive infinity `∞`.
+    Infinity,
+    /// Undefined value (`0/0`, `0^0`, out-of-domain real values).
+    Undefined,
+}
+
+impl Constant {
+    /// Canonical sort rank (`Pi < E < EulerGamma < I < Infinity < Undefined`).
+    #[inline]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Pi => 0,
+            Self::E => 1,
+            Self::EulerGamma => 2,
+            Self::I => 3,
+            Self::Infinity => 4,
+            Self::Undefined => 5,
+        }
+    }
+
+    /// Canonical code name for this constant.
+    #[inline]
+    pub const fn code_name(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+            Self::E => "e",
+            Self::EulerGamma => "gamma",
+            Self::I => "i",
+            Self::Infinity => "inf",
+            Self::Undefined => "undefined",
+        }
+    }
+}
+
+/// Built-in functions available in Sprint 1 `CoreIR`.
+///
+/// Note: `sqrt(x)` is **not** a [`BuiltinFn`] — it lowers directly to `Pow(x, 1/2)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinFn {
+    /// Absolute value `|x|`.
+    Abs,
+    /// Sine (argument in radians in `CoreIR`).
+    Sin,
+    /// Cosine (argument in radians in `CoreIR`).
+    Cos,
+    /// Tangent (argument in radians in `CoreIR`).
+    Tan,
+    /// Exponential `exp(x)`.
+    Exp,
+    /// Natural logarithm `ln(x)`.
+    Ln,
+    /// Base-10 logarithm `log(x)`.
+    Log10,
+    /// Logarithm with explicit base `log(base, x)`.
+    LogBase,
+    /// Factorial `n!`.
+    Factorial,
+    /// Symbolic differentiation `diff(expr, var)`.
+    Diff,
+    /// Explicit expansion request `expand(expr)`.
+    Expand,
+    /// Explicit simplification request `simplify(expr)`.
+    Simplify,
+}
+
+impl BuiltinFn {
+    /// Canonical lowercase function name used for sorting and code printing.
+    #[inline]
+    pub const fn code_name(self) -> &'static str {
+        match self {
+            Self::Abs => "abs",
+            Self::Sin => "sin",
+            Self::Cos => "cos",
+            Self::Tan => "tan",
+            Self::Exp => "exp",
+            Self::Ln => "ln",
+            Self::Log10 | Self::LogBase => "log",
+            Self::Factorial => "factorial",
+            Self::Diff => "diff",
+            Self::Expand => "expand",
+            Self::Simplify => "simplify",
+        }
+    }
+
+    /// Returns `true` if this is a forward trigonometric function whose argument is an angle.
+    #[inline]
+    pub const fn is_forward_trig(self) -> bool {
+        matches!(self, Self::Sin | Self::Cos | Self::Tan)
+    }
+
+    /// Looks up a Sprint 1 builtin by canonical lowercase identifier and arity.
+    pub fn from_name_and_arity(name: &str, arity: usize) -> Option<Self> {
+        match (name, arity) {
+            ("abs", 1) => Some(Self::Abs),
+            ("sin", 1) => Some(Self::Sin),
+            ("cos", 1) => Some(Self::Cos),
+            ("tan", 1) => Some(Self::Tan),
+            ("exp", 1) => Some(Self::Exp),
+            ("ln", 1) => Some(Self::Ln),
+            ("log" | "log10", 1) => Some(Self::Log10),
+            ("log", 2) => Some(Self::LogBase),
+            ("factorial", 1) => Some(Self::Factorial),
+            ("diff", 2 | 3) => Some(Self::Diff),
+            ("expand", 1) => Some(Self::Expand),
+            ("simplify", 1) => Some(Self::Simplify),
+            _ => None,
+        }
+    }
+}
+
+/// Function head inside [`Node::Apply`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Func {
+    /// Known built-in function.
+    Builtin(BuiltinFn),
+    /// User-defined or uninterpreted symbolic function.
+    User(SymbolId),
+}
+
+/// Relational operators in `CoreIR`.
+///
+/// Fixed canonical rank order: `Eq < Ne < Lt < Le < Gt < Ge`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RelOp {
+    /// `=`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+}
+
+impl RelOp {
+    /// Canonical sort rank (`Eq < Ne < Lt < Le < Gt < Ge`).
+    #[inline]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Eq => 0,
+            Self::Ne => 1,
+            Self::Lt => 2,
+            Self::Le => 3,
+            Self::Gt => 4,
+            Self::Ge => 5,
+        }
+    }
+}
+
+/// Canonical `CoreIR` expression node stored in [`Arena`].
+///
+/// Every interned node satisfies Structural Normal Form (SNF, Sprint 1 Contract §2.3):
+/// - [`Node::Rational`] never has denominator `1` (normalized to [`Node::Integer`]).
+/// - [`Node::Add`] and [`Node::Mul`] are flattened (no direct `Add` inside `Add`, no `Mul` inside
+///   `Mul`) and always have `len >= 2`.
+/// - No `Sub`, `Div`, `Neg`, or `Sqrt` nodes exist.
+/// - `Pow(x, 1)` collapses to `x`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Node {
+    /// Exact integer.
+    Integer(Integer),
+    /// Exact reduced rational with denominator `> 1`.
+    Rational(Rational),
+    /// Symbolic variable.
+    Symbol(SymbolId),
+    /// Built-in mathematical constant.
+    Constant(Constant),
+    /// Flattened n-ary sum (`len >= 2`).
+    Add(Box<[ExprId]>),
+    /// Flattened n-ary product (`len >= 2`).
+    Mul(Box<[ExprId]>),
+    /// Exponentiation `base ^ exp` (`exp != 1`).
+    Pow(ExprId, ExprId),
+    /// Function application `f(args...)`.
+    Apply(Func, Box<[ExprId]>),
+    /// Binary relation `lhs op rhs`.
+    Rel(RelOp, ExprId, ExprId),
+}
+
+/// Resource limits for a single per-job [`Arena`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ArenaLimits {
+    /// Maximum distinct interned nodes before [`Arena::intern`] returns
+    /// [`Interrupted::BudgetExceeded`].
+    pub max_nodes: usize,
+}
+
+impl Default for ArenaLimits {
+    fn default() -> Self {
+        Self {
+            max_nodes: 2_000_000,
+        }
+    }
+}
+
+/// Per-job, lock-free, hash-consed expression DAG arena (ADR-0003).
+#[derive(Debug)]
+pub struct Arena {
+    nodes: Vec<Node>,
+    interner: FxHashMap<Node, ExprId>,
+    limits: ArenaLimits,
+}
+
+impl Default for Arena {
+    fn default() -> Self {
+        Self::new(ArenaLimits::default())
+    }
+}
+
+impl Arena {
+    /// Creates an empty arena bounded by `limits`.
+    pub fn new(limits: ArenaLimits) -> Self {
+        Self {
+            nodes: Vec::new(),
+            interner: FxHashMap::default(),
+            limits,
+        }
+    }
+
+    /// Returns the number of unique nodes currently interned.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns `true` if the arena holds no nodes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Returns the configured [`ArenaLimits`].
+    #[inline]
+    pub fn limits(&self) -> ArenaLimits {
+        self.limits
+    }
+
+    /// Retrieves the [`Node`] referred to by `id`.
+    #[inline]
+    pub fn get(&self, id: ExprId) -> &Node {
+        &self.nodes[id.index()]
+    }
+
+    /// Interns `node`, enforcing Structural Normal Form (SNF) and hash-consing deduplication.
+    ///
+    /// SNF does **not** sort operands, fold numbers, or combine like terms — those are explicit
+    /// rewrite steps in `mathrix-simplify` so pedagogical steps are never silently lost.
+    pub fn intern(&mut self, node: Node) -> Result<ExprId, Interrupted> {
+        let normalized = match node {
+            Node::Rational(r) => {
+                if let Some(i) = r.to_integer() {
+                    Node::Integer(i)
+                } else {
+                    Node::Rational(r)
+                }
+            }
+            Node::Add(items) => {
+                let mut flat = Vec::with_capacity(items.len());
+                for id in items.iter().copied() {
+                    match self.get(id) {
+                        Node::Add(inner) => flat.extend_from_slice(inner),
+                        _ => flat.push(id),
+                    }
+                }
+                match flat.len() {
+                    0 => Node::Integer(Integer::zero()),
+                    1 => return Ok(flat[0]),
+                    _ => Node::Add(flat.into_boxed_slice()),
+                }
+            }
+            Node::Mul(items) => {
+                let mut flat = Vec::with_capacity(items.len());
+                for id in items.iter().copied() {
+                    match self.get(id) {
+                        Node::Mul(inner) => flat.extend_from_slice(inner),
+                        _ => flat.push(id),
+                    }
+                }
+                match flat.len() {
+                    0 => Node::Integer(Integer::one()),
+                    1 => return Ok(flat[0]),
+                    _ => Node::Mul(flat.into_boxed_slice()),
+                }
+            }
+            Node::Pow(base, exp) => {
+                if matches!(self.get(exp), Node::Integer(i) if i.is_one()) {
+                    return Ok(base);
+                }
+                Node::Pow(base, exp)
+            }
+            other => other,
+        };
+
+        if let Some(&existing) = self.interner.get(&normalized) {
+            return Ok(existing);
+        }
+        if self.nodes.len() >= self.limits.max_nodes {
+            return Err(Interrupted::BudgetExceeded);
+        }
+        let id = ExprId::from_index(self.nodes.len()).ok_or(Interrupted::BudgetExceeded)?;
+        self.nodes.push(normalized.clone());
+        self.interner.insert(normalized, id);
+        Ok(id)
+    }
+
+    /// Convenience helper: intern an [`Integer`].
+    pub fn int(&mut self, v: impl Into<Integer>) -> Result<ExprId, Interrupted> {
+        self.intern(Node::Integer(v.into()))
+    }
+
+    /// Convenience helper: intern a [`Rational`] (normalized to [`Node::Integer`] if integral).
+    pub fn rat(&mut self, r: Rational) -> Result<ExprId, Interrupted> {
+        self.intern(Node::Rational(r))
+    }
+
+    /// Convenience helper: intern a [`SymbolId`].
+    pub fn sym(&mut self, id: SymbolId) -> Result<ExprId, Interrupted> {
+        self.intern(Node::Symbol(id))
+    }
+
+    /// Convenience helper: intern a [`Constant`].
+    pub fn constant(&mut self, c: Constant) -> Result<ExprId, Interrupted> {
+        self.intern(Node::Constant(c))
+    }
+
+    /// Convenience helper: intern an SNF-flattened sum.
+    pub fn add(&mut self, terms: Vec<ExprId>) -> Result<ExprId, Interrupted> {
+        self.intern(Node::Add(terms.into_boxed_slice()))
+    }
+
+    /// Convenience helper: intern an SNF-flattened product.
+    pub fn mul(&mut self, factors: Vec<ExprId>) -> Result<ExprId, Interrupted> {
+        self.intern(Node::Mul(factors.into_boxed_slice()))
+    }
+
+    /// Convenience helper: intern `base ^ exp` (`Pow(x, 1)` collapses to `x`).
+    pub fn pow(&mut self, base: ExprId, exp: ExprId) -> Result<ExprId, Interrupted> {
+        self.intern(Node::Pow(base, exp))
+    }
+
+    /// Convenience helper: intern negation `-x` as `Mul(-1, x)`.
+    pub fn neg(&mut self, x: ExprId) -> Result<ExprId, Interrupted> {
+        let neg_one = self.int(-1i64)?;
+        self.mul(vec![neg_one, x])
+    }
+
+    /// Convenience helper: intern subtraction `a - b` as `Add(a, Mul(-1, b))`.
+    pub fn sub(&mut self, a: ExprId, b: ExprId) -> Result<ExprId, Interrupted> {
+        let neg_b = self.neg(b)?;
+        self.add(vec![a, neg_b])
+    }
+
+    /// Convenience helper: intern division `a / b` as `Mul(a, Pow(b, -1))`.
+    pub fn div(&mut self, a: ExprId, b: ExprId) -> Result<ExprId, Interrupted> {
+        let neg_one = self.int(-1i64)?;
+        let inv_b = self.pow(b, neg_one)?;
+        self.mul(vec![a, inv_b])
+    }
+
+    /// Convenience helper: intern square root `√x` as `Pow(x, 1/2)`.
+    pub fn sqrt(&mut self, x: ExprId) -> Result<ExprId, Interrupted> {
+        let half = self.rat(Rational::from_i64_pair(1, 2).expect("1/2 is valid"))?;
+        self.pow(x, half)
+    }
+
+    /// Convenience helper: intern a built-in function call.
+    pub fn apply_builtin(
+        &mut self,
+        f: BuiltinFn,
+        args: Vec<ExprId>,
+    ) -> Result<ExprId, Interrupted> {
+        self.intern(Node::Apply(Func::Builtin(f), args.into_boxed_slice()))
+    }
+
+    /// Convenience helper: intern a user function call.
+    pub fn apply_user(&mut self, f: SymbolId, args: Vec<ExprId>) -> Result<ExprId, Interrupted> {
+        self.intern(Node::Apply(Func::User(f), args.into_boxed_slice()))
+    }
+
+    /// Convenience helper: intern a binary relation.
+    pub fn rel(&mut self, op: RelOp, lhs: ExprId, rhs: ExprId) -> Result<ExprId, Interrupted> {
+        self.intern(Node::Rel(op, lhs, rhs))
+    }
+
+    /// Re-interns an expression rooted at `id` from `other` into `self` (DAG-preserving).
+    ///
+    /// Assumes both arenas share the same [`SymbolTable`].
+    pub fn import(&mut self, other: &Self, id: ExprId) -> Result<ExprId, Interrupted> {
+        let mut memo: FxHashMap<ExprId, ExprId> = FxHashMap::default();
+        self.import_rec(other, id, &mut memo)
+    }
+
+    fn import_rec(
+        &mut self,
+        other: &Self,
+        id: ExprId,
+        memo: &mut FxHashMap<ExprId, ExprId>,
+    ) -> Result<ExprId, Interrupted> {
+        if let Some(&mapped) = memo.get(&id) {
+            return Ok(mapped);
+        }
+        let mapped = match other.get(id) {
+            Node::Integer(i) => self.intern(Node::Integer(i.clone()))?,
+            Node::Rational(r) => self.intern(Node::Rational(r.clone()))?,
+            Node::Symbol(s) => self.intern(Node::Symbol(*s))?,
+            Node::Constant(c) => self.intern(Node::Constant(*c))?,
+            Node::Add(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for &child in items {
+                    out.push(self.import_rec(other, child, memo)?);
+                }
+                self.add(out)?
+            }
+            Node::Mul(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for &child in items {
+                    out.push(self.import_rec(other, child, memo)?);
+                }
+                self.mul(out)?
+            }
+            Node::Pow(base, exp) => {
+                let b = self.import_rec(other, *base, memo)?;
+                let e = self.import_rec(other, *exp, memo)?;
+                self.pow(b, e)?
+            }
+            Node::Apply(func, args) => {
+                let mut out = Vec::with_capacity(args.len());
+                for &arg in args {
+                    out.push(self.import_rec(other, arg, memo)?);
+                }
+                self.intern(Node::Apply(*func, out.into_boxed_slice()))?
+            }
+            Node::Rel(op, lhs, rhs) => {
+                let l = self.import_rec(other, *lhs, memo)?;
+                let r = self.import_rec(other, *rhs, memo)?;
+                self.rel(*op, l, r)?
+            }
+        };
+        memo.insert(id, mapped);
+        Ok(mapped)
+    }
+
+    /// Deterministic structural total order (Cohen §3.1 / Sprint 1 Contract §2.4).
+    ///
+    /// Laws guaranteed within one arena:
+    /// - Reflexive: `cmp(a, a) == Equal`
+    /// - Antisymmetric: `cmp(a, b) == cmp(b, a).reverse()`
+    /// - Transitive: `a <= b && b <= c => a <= c`
+    /// - Strict: `cmp(a, b) == Equal <=> a == b`
+    ///
+    /// **Determinism:** depends solely on node structure, exact numeric values, and UTF-8
+    /// symbol/function names — never on `ExprId`, `SymbolId`, pointer addresses, or hash seeds.
+    pub fn cmp(&self, syms: &SymbolTable, a: ExprId, b: ExprId) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let na = self.get(a);
+        let nb = self.get(b);
+
+        // Numbers form a single rank class compared by exact mathematical value.
+        if let (Some(qa), Some(qb)) = (node_as_rational(na), node_as_rational(nb)) {
+            return qa.cmp(&qb);
+        }
+
+        let ra = node_kind_rank(na);
+        let rb = node_kind_rank(nb);
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+
+        match (na, nb) {
+            (Node::Constant(ca), Node::Constant(cb)) => ca.rank().cmp(&cb.rank()),
+            (Node::Symbol(sa), Node::Symbol(sb)) => syms.name(*sa).cmp(syms.name(*sb)),
+            (Node::Add(xs), Node::Add(ys)) | (Node::Mul(xs), Node::Mul(ys)) => {
+                cmp_slice_rev(self, syms, xs, ys)
+            }
+            (Node::Pow(ba, ea), Node::Pow(bb, eb)) => self
+                .cmp(syms, *ba, *bb)
+                .then_with(|| self.cmp(syms, *ea, *eb)),
+            (Node::Apply(fa, aa), Node::Apply(fb, ab)) => {
+                cmp_func(syms, *fa, *fb).then_with(|| cmp_slice_fwd(self, syms, aa, ab))
+            }
+            (Node::Rel(oa, la, ra_id), Node::Rel(ob, lb, rb_id)) => oa
+                .rank()
+                .cmp(&ob.rank())
+                .then_with(|| self.cmp(syms, *la, *lb))
+                .then_with(|| self.cmp(syms, *ra_id, *rb_id)),
+            // Numbers were already handled above; different variants have different kind ranks.
+            _ => unreachable!("same kind rank implies matching variant"),
+        }
+    }
+
+    /// Collects all distinct [`SymbolId`]s occurring in `id`, sorted deterministically by UTF-8 name.
+    pub fn free_symbols(&self, syms: &SymbolTable, id: ExprId) -> Vec<SymbolId> {
+        let mut seen = Vec::new();
+        let mut visited: FxHashSet<ExprId> = FxHashSet::default();
+        self.collect_symbols(id, &mut visited, &mut seen);
+        seen.sort_by(|&a, &b| syms.name(a).cmp(syms.name(b)));
+        seen.dedup();
+        seen
+    }
+
+    fn collect_symbols(
+        &self,
+        id: ExprId,
+        visited: &mut FxHashSet<ExprId>,
+        out: &mut Vec<SymbolId>,
+    ) {
+        if !visited.insert(id) {
+            return;
+        }
+        match self.get(id) {
+            Node::Integer(_) | Node::Rational(_) | Node::Constant(_) => {}
+            Node::Symbol(s) => out.push(*s),
+            Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => {
+                for &child in xs {
+                    self.collect_symbols(child, visited, out);
+                }
+            }
+            Node::Pow(a, b) | Node::Rel(_, a, b) => {
+                self.collect_symbols(*a, visited, out);
+                self.collect_symbols(*b, visited, out);
+            }
+        }
+    }
+}
+
+/// Converts numeric nodes to an exact [`Rational`] for unified value comparison.
+/// Because SNF guarantees `Rational` never has denominator 1, two distinct numeric nodes can
+/// never represent the same rational value, preserving `cmp(a, b) == Equal <=> a == b`.
+fn node_as_rational(n: &Node) -> Option<Rational> {
+    match n {
+        Node::Integer(i) => Some(Rational::from_integer(i.clone())),
+        Node::Rational(r) => Some(r.clone()),
+        _ => None,
+    }
+}
+
+/// Primary variant rank order:
+/// `Number(0) < Constant(1) < Symbol(2) < Pow(3) < Mul(4) < Add(5) < Apply(6) < Rel(7)`.
+const fn node_kind_rank(n: &Node) -> u8 {
+    match n {
+        Node::Integer(_) | Node::Rational(_) => 0,
+        Node::Constant(_) => 1,
+        Node::Symbol(_) => 2,
+        Node::Pow(_, _) => 3,
+        Node::Mul(_) => 4,
+        Node::Add(_) => 5,
+        Node::Apply(_, _) => 6,
+        Node::Rel(_, _, _) => 7,
+    }
+}
+
+/// Compares slices from the last operand backwards (Cohen O-3/O-4); if all overlapping trailing
+/// elements are equal, the **shorter** slice is smaller (Contract v1.1 §2.4).
+fn cmp_slice_rev(arena: &Arena, syms: &SymbolTable, a: &[ExprId], b: &[ExprId]) -> Ordering {
+    let mut ia = a.len();
+    let mut ib = b.len();
+    while ia > 0 && ib > 0 {
+        ia -= 1;
+        ib -= 1;
+        let ord = arena.cmp(syms, a[ia], b[ib]);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Lexicographic forward comparison for function argument lists.
+fn cmp_slice_fwd(arena: &Arena, syms: &SymbolTable, a: &[ExprId], b: &[ExprId]) -> Ordering {
+    for (&xa, &xb) in a.iter().zip(b.iter()) {
+        let ord = arena.cmp(syms, xa, xb);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Compares function heads by UTF-8 name first, breaking ties between builtin vs. user
+/// (and `Log10` vs. `LogBase`, which share the name `"log"`).
+fn cmp_func(syms: &SymbolTable, a: Func, b: Func) -> Ordering {
+    let name_a = match a {
+        Func::Builtin(bf) => bf.code_name(),
+        Func::User(s) => syms.name(s),
+    };
+    let name_b = match b {
+        Func::Builtin(bf) => bf.code_name(),
+        Func::User(s) => syms.name(s),
+    };
+    name_a.cmp(name_b).then_with(|| {
+        let tag = |f: Func| match f {
+            Func::Builtin(BuiltinFn::Log10) => 0u8,
+            Func::Builtin(BuiltinFn::LogBase) => 1u8,
+            Func::Builtin(_) => 2u8,
+            Func::User(_) => 3u8,
+        };
+        tag(a).cmp(&tag(b))
+    })
+}

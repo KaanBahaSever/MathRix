@@ -1,0 +1,249 @@
+use mathrix_num::{Integer, NumError, Rational};
+use thiserror::Error;
+
+use crate::arena::{Arena, BuiltinFn, Constant, ExprId};
+use crate::exec::{AngleMode, EvalContext, Interrupted};
+use crate::surface::{SId, SNodeKind, SurfaceAst};
+use crate::symbol::SymbolTable;
+
+/// Errors produced while lowering [`SurfaceAst`] into canonical `CoreIR`.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum LowerError {
+    /// The surface AST contains a syntax recovery error node.
+    #[error("syntax error near `{0}`")]
+    SyntaxError(String),
+    /// A numeric literal failed exact conversion.
+    #[error("numeric literal error: {0}")]
+    Numeric(#[from] NumError),
+    /// Resource budget or cancellation interrupted lowering.
+    #[error("{0}")]
+    Interrupted(#[from] Interrupted),
+    /// Unsupported arity or invalid special form.
+    #[error("invalid call `{name}`: {reason}")]
+    InvalidCall {
+        /// Function name.
+        name: String,
+        /// Human-readable reason.
+        reason: &'static str,
+    },
+}
+
+/// Lowers a parsed [`SurfaceAst`] into canonical `CoreIR` inside `arena`.
+///
+/// Key invariants (ADR-0003, ADR-0008, Contract v1.1):
+/// - `DecimalLit` lowers to an **exact** [`Rational`].
+/// - Explicit `°` (`SNodeKind::Degree`) lowers to `x * (π / 180)`.
+/// - When [`EvalContext::angle`] is [`AngleMode::Degree`], forward trig arguments (`sin`, `cos`,
+///   `tan`) are scaled by `π / 180` **unless** the argument already contains an explicit
+///   `SNodeKind::Degree` (preventing double-scaling on `sin(30°)`).
+/// - `sqrt(x)` lowers to `Pow(x, 1/2)`; `nthroot(n, x)` / `Sqrt { index: Some(n), radicand }`
+///   lowers to `Pow(x, Pow(n, -1))`.
+pub fn lower(
+    ast: &SurfaceAst,
+    arena: &mut Arena,
+    syms: &mut SymbolTable,
+    ctx: &EvalContext,
+) -> Result<ExprId, LowerError> {
+    lower_node(ast, ast.root, arena, syms, *ctx)
+}
+
+fn lower_node(
+    ast: &SurfaceAst,
+    id: SId,
+    arena: &mut Arena,
+    syms: &mut SymbolTable,
+    ctx: EvalContext,
+) -> Result<ExprId, LowerError> {
+    match &ast.get(id).kind {
+        SNodeKind::IntLit(s) => {
+            let val = Integer::parse_decimal(s)?;
+            Ok(arena.int(val)?)
+        }
+        SNodeKind::DecimalLit(s) => {
+            let r = Rational::from_decimal_str(s)?;
+            Ok(arena.rat(r)?)
+        }
+        SNodeKind::Ident(name) => {
+            let sym = syms.intern(name);
+            Ok(arena.sym(sym)?)
+        }
+        SNodeKind::Const(c) => Ok(arena.constant(*c)?),
+        SNodeKind::Paren(inner) | SNodeKind::Pos(inner) => {
+            lower_node(ast, *inner, arena, syms, ctx)
+        }
+        SNodeKind::Neg(inner) => {
+            // Preserve exact negative literals directly when negating an integer/decimal literal
+            // without extra Mul(-1, n) wrapper.
+            match &ast.get(*inner).kind {
+                SNodeKind::IntLit(s) => {
+                    let val = -Integer::parse_decimal(s)?;
+                    Ok(arena.int(val)?)
+                }
+                SNodeKind::DecimalLit(s) => {
+                    let r = -Rational::from_decimal_str(s)?;
+                    Ok(arena.rat(r)?)
+                }
+                _ => {
+                    let x = lower_node(ast, *inner, arena, syms, ctx)?;
+                    Ok(arena.neg(x)?)
+                }
+            }
+        }
+        SNodeKind::Add(a, b) => {
+            let la = lower_node(ast, *a, arena, syms, ctx)?;
+            let lb = lower_node(ast, *b, arena, syms, ctx)?;
+            Ok(arena.add(vec![la, lb])?)
+        }
+        SNodeKind::Sub(a, b) => {
+            let la = lower_node(ast, *a, arena, syms, ctx)?;
+            let lb = lower_node(ast, *b, arena, syms, ctx)?;
+            Ok(arena.sub(la, lb)?)
+        }
+        SNodeKind::Mul(a, b) | SNodeKind::ImplicitMul(a, b) => {
+            let la = lower_node(ast, *a, arena, syms, ctx)?;
+            let lb = lower_node(ast, *b, arena, syms, ctx)?;
+            Ok(arena.mul(vec![la, lb])?)
+        }
+        SNodeKind::Div(a, b) => {
+            let la = lower_node(ast, *a, arena, syms, ctx)?;
+            let lb = lower_node(ast, *b, arena, syms, ctx)?;
+            Ok(arena.div(la, lb)?)
+        }
+        SNodeKind::Pow(a, b) => {
+            let la = lower_node(ast, *a, arena, syms, ctx)?;
+            let lb = lower_node(ast, *b, arena, syms, ctx)?;
+            Ok(arena.pow(la, lb)?)
+        }
+        SNodeKind::Factorial(inner) => {
+            let x = lower_node(ast, *inner, arena, syms, ctx)?;
+            Ok(arena.apply_builtin(BuiltinFn::Factorial, vec![x])?)
+        }
+        SNodeKind::Degree(inner) => {
+            let x = lower_node(ast, *inner, arena, syms, ctx)?;
+            scale_by_deg_to_rad(arena, x)
+        }
+        SNodeKind::Sqrt { index, radicand } => {
+            let rad = lower_node(ast, *radicand, arena, syms, ctx)?;
+            if let Some(idx_id) = index {
+                let idx = lower_node(ast, *idx_id, arena, syms, ctx)?;
+                let neg_one = arena.int(-1i64)?;
+                let inv_idx = arena.pow(idx, neg_one)?;
+                Ok(arena.pow(rad, inv_idx)?)
+            } else {
+                Ok(arena.sqrt(rad)?)
+            }
+        }
+        SNodeKind::Call { name, args } => lower_call(ast, name, args, arena, syms, ctx),
+        SNodeKind::Rel { op, lhs, rhs } => {
+            let l = lower_node(ast, *lhs, arena, syms, ctx)?;
+            let r = lower_node(ast, *rhs, arena, syms, ctx)?;
+            Ok(arena.rel(*op, l, r)?)
+        }
+        SNodeKind::Error(raw) => Err(LowerError::SyntaxError(raw.clone())),
+    }
+}
+
+fn lower_call(
+    ast: &SurfaceAst,
+    name: &str,
+    args: &[SId],
+    arena: &mut Arena,
+    syms: &mut SymbolTable,
+    ctx: EvalContext,
+) -> Result<ExprId, LowerError> {
+    let lower_name = name.to_ascii_lowercase();
+    if lower_name == "sqrt" {
+        if args.len() != 1 {
+            return Err(LowerError::InvalidCall {
+                name: name.to_owned(),
+                reason: "sqrt expects exactly 1 argument",
+            });
+        }
+        let rad = lower_node(ast, args[0], arena, syms, ctx)?;
+        return Ok(arena.sqrt(rad)?);
+    }
+    if lower_name == "cbrt" {
+        if args.len() != 1 {
+            return Err(LowerError::InvalidCall {
+                name: name.to_owned(),
+                reason: "cbrt expects exactly 1 argument",
+            });
+        }
+        let rad = lower_node(ast, args[0], arena, syms, ctx)?;
+        let third = arena.rat(Rational::from_i64_pair(1, 3).expect("1/3 is valid"))?;
+        return Ok(arena.pow(rad, third)?);
+    }
+    if lower_name == "root" || lower_name == "nthroot" {
+        if args.len() != 2 {
+            return Err(LowerError::InvalidCall {
+                name: name.to_owned(),
+                reason: "nthroot expects (n, x)",
+            });
+        }
+        let n = lower_node(ast, args[0], arena, syms, ctx)?;
+        let x = lower_node(ast, args[1], arena, syms, ctx)?;
+        let neg_one = arena.int(-1i64)?;
+        let inv_n = arena.pow(n, neg_one)?;
+        return Ok(arena.pow(x, inv_n)?);
+    }
+
+    if let Some(builtin) = BuiltinFn::from_name_and_arity(&lower_name, args.len()) {
+        let mut lowered_args = Vec::with_capacity(args.len());
+        for (i, &arg_id) in args.iter().enumerate() {
+            let mut val = lower_node(ast, arg_id, arena, syms, ctx)?;
+            if i == 0
+                && builtin.is_forward_trig()
+                && ctx.angle == AngleMode::Degree
+                && !contains_explicit_degree(ast, arg_id)
+            {
+                val = scale_by_deg_to_rad(arena, val)?;
+            }
+            lowered_args.push(val);
+        }
+        return Ok(arena.apply_builtin(builtin, lowered_args)?);
+    }
+
+    let mut lowered_args = Vec::with_capacity(args.len());
+    for &arg_id in args {
+        lowered_args.push(lower_node(ast, arg_id, arena, syms, ctx)?);
+    }
+    let fn_sym = syms.intern(name);
+    Ok(arena.apply_user(fn_sym, lowered_args)?)
+}
+
+fn scale_by_deg_to_rad(arena: &mut Arena, expr: ExprId) -> Result<ExprId, LowerError> {
+    let factor = arena.rat(Rational::from_i64_pair(1, 180).expect("1/180 is valid"))?;
+    let pi = arena.constant(Constant::Pi)?;
+    Ok(arena.mul(vec![expr, factor, pi])?)
+}
+
+/// Checks whether a surface subtree contains an explicit `°` suffix (Contract v1.1 §2.2 / §3).
+/// Prevents double-multiplying by `π/180` when `AngleMode::Degree` is active and the user writes
+/// `sin(30°)` or `sin(-45°)`.
+fn contains_explicit_degree(ast: &SurfaceAst, id: SId) -> bool {
+    match &ast.get(id).kind {
+        SNodeKind::Degree(_) => true,
+        SNodeKind::Paren(a) | SNodeKind::Neg(a) | SNodeKind::Pos(a) | SNodeKind::Factorial(a) => {
+            contains_explicit_degree(ast, *a)
+        }
+        SNodeKind::Add(a, b)
+        | SNodeKind::Sub(a, b)
+        | SNodeKind::Mul(a, b)
+        | SNodeKind::ImplicitMul(a, b)
+        | SNodeKind::Div(a, b)
+        | SNodeKind::Pow(a, b) => {
+            contains_explicit_degree(ast, *a) || contains_explicit_degree(ast, *b)
+        }
+        SNodeKind::Sqrt { index, radicand } => {
+            index.is_some_and(|i| contains_explicit_degree(ast, i))
+                || contains_explicit_degree(ast, *radicand)
+        }
+        SNodeKind::IntLit(_)
+        | SNodeKind::DecimalLit(_)
+        | SNodeKind::Ident(_)
+        | SNodeKind::Const(_)
+        | SNodeKind::Call { .. }
+        | SNodeKind::Rel { .. }
+        | SNodeKind::Error(_) => false,
+    }
+}

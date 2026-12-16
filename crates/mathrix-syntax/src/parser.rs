@@ -1,0 +1,470 @@
+use mathrix_ir::{Constant, RelOp, SId, SNode, SNodeKind, Span, SurfaceAst};
+
+use crate::lexer::{ParseConfig, Token, TokenKind, lex};
+
+/// Diagnostic severity for parser feedback.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DiagnosticSeverity {
+    /// Recoverable syntax error (`SNodeKind::Error` emitted).
+    Error,
+    /// Valid parse with an ambiguity or style hint (e.g. `1/2x`).
+    Warning,
+}
+
+/// Structured parser diagnostic with machine-readable code and source span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// Stable diagnostic code (e.g. `"AmbiguousImplicitMul"`, `"UnexpectedToken"`).
+    pub code: &'static str,
+    /// Human-readable English diagnostic message.
+    pub message: String,
+    /// Source byte span.
+    pub span: Span,
+    /// Severity level.
+    pub severity: DiagnosticSeverity,
+}
+
+/// Output of [`parse`]: always returns a valid [`SurfaceAst`] plus any diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseOutput {
+    /// Parsed surface tree (broken spans are represented as [`SNodeKind::Error`]).
+    pub ast: SurfaceAst,
+    /// Syntax errors and ambiguity warnings.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Parses linear mathematical code into a [`SurfaceAst`] using a never-panicking Pratt parser.
+///
+/// Precedence (lowest to highest, Sprint 1 Contract §3):
+/// 1. Relations `= != < <= > >=` (non-associative)
+/// 2. `+ -` (left-associative)
+/// 3. `* /` and implicit multiplication (left-associative; `1/2x = (1/2)*x` emits
+///    `AmbiguousImplicitMul`)
+/// 4. Unary `-` / `+`
+/// 5. `^` (right-associative; RHS allows unary minus so `2^-1` parses cleanly)
+/// 6. Postfix `!`, `°`
+/// 7. Function call `f(...)`, prefix `√`, atoms
+pub fn parse(src: &str, cfg: &ParseConfig) -> ParseOutput {
+    let tokens = lex(src, *cfg);
+    let mut parser = Parser {
+        src,
+        tokens,
+        pos: 0,
+        nodes: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    let root = parser.parse_top();
+    ParseOutput {
+        ast: SurfaceAst {
+            nodes: parser.nodes,
+            root,
+        },
+        diagnostics: parser.diagnostics,
+    }
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+    nodes: Vec<SNode>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+// Binding powers (left, right).
+const BP_REL: u8 = 10;
+const BP_ADD: u8 = 20;
+const BP_MUL: u8 = 30;
+const BP_UNARY: u8 = 40;
+const BP_POW_L: u8 = 51;
+const BP_POW_R: u8 = 50; // right-associative; < BP_POW_L, > BP_UNARY so `-x^2 = -(x^2)`
+const BP_POSTFIX: u8 = 60;
+
+impl<'a> Parser<'a> {
+    fn push(&mut self, kind: SNodeKind, span: Span) -> SId {
+        let id = SId(self.nodes.len() as u32);
+        self.nodes.push(SNode { kind, span });
+        id
+    }
+
+    fn peek(&self) -> &Token {
+        self.tokens
+            .get(self.pos)
+            .unwrap_or_else(|| self.tokens.last().expect("tokens always ends with Eof"))
+    }
+
+    fn peek_at(&self, offset: usize) -> &Token {
+        self.tokens
+            .get(self.pos + offset)
+            .unwrap_or_else(|| self.tokens.last().expect("tokens always ends with Eof"))
+    }
+
+    fn bump(&mut self) -> Token {
+        let tok = self.peek().clone();
+        if !matches!(tok.kind, TokenKind::Eof) {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn span_of(&self, id: SId) -> Span {
+        self.nodes[id.0 as usize].span
+    }
+
+    fn error_node(&mut self, code: &'static str, msg: impl Into<String>, span: Span) -> SId {
+        let message = msg.into();
+        let raw = self.slice(span).to_owned();
+        self.diagnostics.push(Diagnostic {
+            code,
+            message,
+            span,
+            severity: DiagnosticSeverity::Error,
+        });
+        self.push(SNodeKind::Error(raw), span)
+    }
+
+    fn slice(&self, span: Span) -> &'a str {
+        let start = (span.start as usize).min(self.src.len());
+        let end = (span.end as usize).min(self.src.len()).max(start);
+        &self.src[start..end]
+    }
+
+    fn parse_top(&mut self) -> SId {
+        if matches!(self.peek().kind, TokenKind::Eof) {
+            return self.error_node("EmptyInput", "expected an expression", Span::new(0, 0));
+        }
+        let expr = self.parse_expr(0);
+        if !matches!(self.peek().kind, TokenKind::Eof) {
+            let start = self.peek().span.start;
+            let end = self.src.len() as u32;
+            let span = Span::new(start, end);
+            let msg = if matches!(self.peek().kind, TokenKind::Ident(_))
+                && matches!(
+                    self.nodes[expr.0 as usize].kind,
+                    SNodeKind::Ident(_) | SNodeKind::Const(_)
+                ) {
+                "unexpected identifier after identifier; use `*` for multiplication (e.g. `x * y`)"
+                    .to_owned()
+            } else {
+                format!("unexpected trailing input `{}`", self.slice(span))
+            };
+            return self.error_node("TrailingTokens", msg, span);
+        }
+        expr
+    }
+
+    fn parse_expr(&mut self, min_bp: u8) -> SId {
+        let mut lhs = self.parse_prefix();
+        let mut seen_rel = false;
+
+        loop {
+            // 1. Postfix operators (`!`, `°`)
+            if BP_POSTFIX >= min_bp {
+                match self.peek().kind {
+                    TokenKind::Bang => {
+                        let op = self.bump();
+                        let span = self.span_of(lhs).merge(op.span);
+                        lhs = self.push(SNodeKind::Factorial(lhs), span);
+                        continue;
+                    }
+                    TokenKind::Degree => {
+                        let op = self.bump();
+                        let span = self.span_of(lhs).merge(op.span);
+                        lhs = self.push(SNodeKind::Degree(lhs), span);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            // 2. Implicit multiplication (Contract §3):
+            //    Triggers only on:
+            //    - number followed by ident / `(` / `√` (`2x`, `2(x+1)`, `3sqrt(2)`, `2pi`, `2√2`)
+            //    - `)` followed by `(` or ident or `√` (`(a)(b)`, `(a+1)x`, `(a)pi`)
+            //    Does NOT trigger on ident followed by ident (`x y` is a syntax error with hint).
+            if BP_MUL >= min_bp && self.can_implicit_mul(lhs) {
+                let is_after_div = matches!(self.nodes[lhs.0 as usize].kind, SNodeKind::Div(_, _));
+                let rhs = self.parse_expr(BP_MUL + 1);
+                let span = self.span_of(lhs).merge(self.span_of(rhs));
+                if is_after_div {
+                    self.diagnostics.push(Diagnostic {
+                        code: "AmbiguousImplicitMul",
+                        message: "implicit multiplication after `/` binds left-to-right like `(a/b)*c`; write `1/(2x)` or `(1/2)*x` to be explicit".to_owned(),
+                        span,
+                        severity: DiagnosticSeverity::Warning,
+                    });
+                }
+                lhs = self.push(SNodeKind::ImplicitMul(lhs, rhs), span);
+                continue;
+            }
+
+            // 3. Explicit infix operators
+            let (l_bp, r_bp, op_kind) = match self.peek().kind {
+                TokenKind::Eq => (BP_REL, BP_REL + 1, InfixOp::Rel(RelOp::Eq)),
+                TokenKind::Ne => (BP_REL, BP_REL + 1, InfixOp::Rel(RelOp::Ne)),
+                TokenKind::Lt => (BP_REL, BP_REL + 1, InfixOp::Rel(RelOp::Lt)),
+                TokenKind::Le => (BP_REL, BP_REL + 1, InfixOp::Rel(RelOp::Le)),
+                TokenKind::Gt => (BP_REL, BP_REL + 1, InfixOp::Rel(RelOp::Gt)),
+                TokenKind::Ge => (BP_REL, BP_REL + 1, InfixOp::Rel(RelOp::Ge)),
+                TokenKind::Plus => (BP_ADD, BP_ADD + 1, InfixOp::Add),
+                TokenKind::Minus => (BP_ADD, BP_ADD + 1, InfixOp::Sub),
+                TokenKind::Star => (BP_MUL, BP_MUL + 1, InfixOp::Mul),
+                TokenKind::Slash => (BP_MUL, BP_MUL + 1, InfixOp::Div),
+                TokenKind::Caret => (BP_POW_L, BP_POW_R, InfixOp::Pow),
+                _ => break,
+            };
+
+            if l_bp < min_bp {
+                break;
+            }
+
+            if matches!(op_kind, InfixOp::Rel(_)) {
+                if seen_rel {
+                    let bad = self.bump();
+                    return self.error_node(
+                        "ChainedRelation",
+                        "chained relations are not supported in Sprint 1; write a single relation",
+                        bad.span,
+                    );
+                }
+                seen_rel = true;
+            }
+
+            self.bump();
+            // For `^`, allow unary `-`/`+` on the RHS (`2^-1` => `2^(-1)`).
+            let rhs = if matches!(op_kind, InfixOp::Pow)
+                && matches!(self.peek().kind, TokenKind::Minus | TokenKind::Plus)
+            {
+                self.parse_expr(BP_UNARY)
+            } else {
+                self.parse_expr(r_bp)
+            };
+            let span = self.span_of(lhs).merge(self.span_of(rhs));
+            let kind = match op_kind {
+                InfixOp::Add => SNodeKind::Add(lhs, rhs),
+                InfixOp::Sub => SNodeKind::Sub(lhs, rhs),
+                InfixOp::Mul => SNodeKind::Mul(lhs, rhs),
+                InfixOp::Div => SNodeKind::Div(lhs, rhs),
+                InfixOp::Pow => SNodeKind::Pow(lhs, rhs),
+                InfixOp::Rel(op) => SNodeKind::Rel { op, lhs, rhs },
+            };
+            lhs = self.push(kind, span);
+        }
+
+        lhs
+    }
+
+    fn can_implicit_mul(&self, lhs: SId) -> bool {
+        let rhs_ok = matches!(
+            self.peek().kind,
+            TokenKind::Ident(_) | TokenKind::LParen | TokenKind::Sqrt
+        );
+        if !rhs_ok {
+            return false;
+        }
+        // Check what `lhs` syntactically ends with.
+        match &self.nodes[lhs.0 as usize].kind {
+            // Number or `)` followed by ident / `(` / `√`: e.g. `2x`, `2(x+1)`, `(a)(b)`, `(a+1)x`.
+            SNodeKind::IntLit(_) | SNodeKind::DecimalLit(_) | SNodeKind::Paren(_) => true,
+            // Division ending in a number or paren: `1/2x` -> triggers with AmbiguousImplicitMul.
+            SNodeKind::Div(_, den) => matches!(
+                self.nodes[den.0 as usize].kind,
+                SNodeKind::IntLit(_) | SNodeKind::DecimalLit(_) | SNodeKind::Paren(_)
+            ),
+            // Multiplication/Power/Degree/Factorial followed by `(`: e.g. `x^2(x+1)` or `2!(3)`.
+            SNodeKind::Pow(_, _) | SNodeKind::Factorial(_) | SNodeKind::Degree(_) => {
+                matches!(self.peek().kind, TokenKind::LParen)
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_prefix(&mut self) -> SId {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Int(s) => {
+                self.bump();
+                self.push(SNodeKind::IntLit(s), tok.span)
+            }
+            TokenKind::Decimal(s) => {
+                self.bump();
+                self.push(SNodeKind::DecimalLit(s), tok.span)
+            }
+            TokenKind::Ident(name) => {
+                self.bump();
+                // Function call if immediately followed by `(` (or known function with space).
+                if matches!(self.peek().kind, TokenKind::LParen)
+                    && (!self.peek().had_whitespace || is_known_fn_name(&name))
+                {
+                    self.parse_call(name, tok.span)
+                } else if let Some(c) = constant_from_ident(&name) {
+                    self.push(SNodeKind::Const(c), tok.span)
+                } else {
+                    self.push(SNodeKind::Ident(name), tok.span)
+                }
+            }
+            TokenKind::Minus => {
+                self.bump();
+                let operand = self.parse_expr(BP_UNARY);
+                let span = tok.span.merge(self.span_of(operand));
+                self.push(SNodeKind::Neg(operand), span)
+            }
+            TokenKind::Plus => {
+                self.bump();
+                let operand = self.parse_expr(BP_UNARY);
+                let span = tok.span.merge(self.span_of(operand));
+                self.push(SNodeKind::Pos(operand), span)
+            }
+            TokenKind::Sqrt => {
+                self.bump();
+                // `√8`, `√(x+1)`, `√x^2` -> binds like unary/power atom.
+                let rad = self.parse_expr(BP_POW_L);
+                let span = tok.span.merge(self.span_of(rad));
+                self.push(
+                    SNodeKind::Sqrt {
+                        index: None,
+                        radicand: rad,
+                    },
+                    span,
+                )
+            }
+            TokenKind::LParen => {
+                let open = self.bump();
+                if matches!(self.peek().kind, TokenKind::RParen) {
+                    let close = self.bump();
+                    let span = open.span.merge(close.span);
+                    return self.error_node("EmptyParens", "empty parentheses `()`", span);
+                }
+                let inner = self.parse_expr(0);
+                if matches!(self.peek().kind, TokenKind::RParen) {
+                    let close = self.bump();
+                    let span = open.span.merge(close.span);
+                    self.push(SNodeKind::Paren(inner), span)
+                } else {
+                    let end = self.peek().span.end;
+                    let span = open.span.merge(Span::new(end, end));
+                    self.diagnostics.push(Diagnostic {
+                        code: "UnclosedParen",
+                        message: "expected closing `)`".to_owned(),
+                        span,
+                        severity: DiagnosticSeverity::Error,
+                    });
+                    self.push(SNodeKind::Paren(inner), span)
+                }
+            }
+            TokenKind::Unknown(ref s) => {
+                self.bump();
+                self.error_node(
+                    "UnexpectedChar",
+                    format!("unexpected character `{s}`"),
+                    tok.span,
+                )
+            }
+            TokenKind::Eof => self.error_node("UnexpectedEof", "unexpected end of input", tok.span),
+            _ => {
+                self.bump();
+                let raw = self.slice(tok.span).to_owned();
+                self.error_node(
+                    "UnexpectedToken",
+                    format!("expected expression, found `{raw}`"),
+                    tok.span,
+                )
+            }
+        }
+    }
+
+    fn parse_call(&mut self, name: String, name_span: Span) -> SId {
+        let open = self.bump(); // `(`
+        let mut args = Vec::new();
+        if !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+            loop {
+                args.push(self.parse_expr(0));
+                if matches!(self.peek().kind, TokenKind::ArgSep) {
+                    self.bump();
+                    if matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                        let sp = self.peek().span;
+                        args.push(self.error_node(
+                            "TrailingSeparator",
+                            "expected argument after separator",
+                            sp,
+                        ));
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        let end_span = if matches!(self.peek().kind, TokenKind::RParen) {
+            self.bump().span
+        } else {
+            let sp = self.peek().span;
+            self.diagnostics.push(Diagnostic {
+                code: "UnclosedCall",
+                message: format!("expected closing `)` for `{name}(...)`"),
+                span: open.span.merge(sp),
+                severity: DiagnosticSeverity::Error,
+            });
+            sp
+        };
+        let span = name_span.merge(end_span);
+
+        if name.eq_ignore_ascii_case("sqrt") && args.len() == 1 {
+            return self.push(
+                SNodeKind::Sqrt {
+                    index: None,
+                    radicand: args[0],
+                },
+                span,
+            );
+        }
+
+        // Prevent unused helper warning by keeping peek_at exercised only when needed.
+        let _ = self.peek_at(0);
+        self.push(SNodeKind::Call { name, args }, span)
+    }
+}
+
+#[derive(Copy, Clone)]
+enum InfixOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Rel(RelOp),
+}
+
+fn constant_from_ident(name: &str) -> Option<Constant> {
+    match name {
+        "pi" | "PI" | "\u{03C0}" => Some(Constant::Pi),
+        "e" => Some(Constant::E),
+        "i" => Some(Constant::I),
+        "inf" | "infinity" | "\u{221E}" => Some(Constant::Infinity),
+        "gamma" => Some(Constant::EulerGamma),
+        "undefined" => Some(Constant::Undefined),
+        _ => None,
+    }
+}
+
+fn is_known_fn_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sqrt"
+            | "cbrt"
+            | "root"
+            | "nthroot"
+            | "abs"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "exp"
+            | "ln"
+            | "log"
+            | "log10"
+            | "factorial"
+            | "diff"
+            | "expand"
+            | "simplify"
+    )
+}

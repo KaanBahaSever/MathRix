@@ -1,0 +1,21 @@
+[package]
+name = "mathrix-num"
+description = "Arbitrary-precision exact integer/rational and rigorous ball arithmetic for MathRix"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dashu-int.workspace = true
+dashu-ratio.workspace = true
+dashu-float.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
