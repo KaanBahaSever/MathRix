@@ -49,9 +49,19 @@
 
 ---
 
+## Sprint 4 — Pure-Rust 2D Math Typesetting, GPUI `MathView`, Native Icon & UI Polish (`v0.1-alpha`)
+- [x] **`mathrix-mathlayout` (MIT/Apache):** OpenType `MATH` table + TeX Appendix G 2D box layout engine (`MathMetrics`, `MathBox`, `LayoutItem`, stacked fractions, true 2D radicals/nth-roots, superscripts/subscripts, auto-stretching delimiters, `hit_test`, SVG export, 512-case `proptest`)
+- [x] **`mathrix-editor::MathView` (GPL-3.0+):** 120 FPS GPUI 0.3 read-only 2D math renderer with theme-independent `Arc<MathBox>` caching and zero relayout on theme switch
+- [x] **Real 2D Math Rendering in `mathrix-app`:** Render calculation inputs, `= Exact` answers, solver roots, step expressions, welcome starters, and a live 2D math preview strip above the input box via `MathView`
+- [x] **UI Polish — Faint Subtle Canvas Dot-Grid:** Paint a subtle 24 px notebook dot-grid across the worksheet canvas background (`theme.grid`)
+- [x] **UI Polish — Clean, Spacious, Uncluttered Top Bar (`52 px`):** Prominent wide search / command palette bar (`Ctrl+K`), clean document badge, and tidy consolidated mode controls (`ℝ|ℂ` + `Deg|Rad`, `Plot`, `EN/TR`, theme, `⋯`)
+- [x] **UI Polish — Richer Formula Input Dock:** Live 2D `MathView` preview strip + organized quick-insert formula pills (`a/b`, `√□`, `xⁿ`, `|x|`, `π`, `θ`, `°`, `d/dx`, `solve`, `r(θ)`)
+- [x] **UI Polish — Native Windows Window & Taskbar Icon (`build.rs`):** Embed `assets/icons/mathrix-icon.ico` as Win32 icon resource `#1` so Explorer, Taskbar, Alt-Tab, and GPUI's native `HWND` display the Porcelain Prism M-Saddle + Coral Dot icon
+
+---
+
 ## Upcoming Milestones (Tracked in `docs/ROADMAP.md`)
-- [ ] **Sprints 4–6 (`v0.1-alpha`):** `mathrix-mathlayout` (MIT, OpenType `MATH` + TeX Appendix G) + `mathrix-editor::MathView` (read-only 2D typography)
-- [ ] **`v0.1`:** Interactive `MathEditor`, full `OpSpec` registry, `mathrix-export` (MIT — LaTeX/Typst/Markdown/HTML+MathML/SVG/PDF via `krilla`/PNG via `tiny-skia`/CSV/JSON) + `mathrix export` CLI, app-local SQLite `state.db`
+- [ ] **Sprint 5 (`v0.1`):** Interactive `MathEditor` (full 2D slot-based cursor/selection editor + collapsible modern visual 2D math keypad drawer), full `OpSpec` registry, `mathrix-export` (MIT — LaTeX/Typst/Markdown/HTML+MathML/SVG/PDF via `krilla`/PNG via `tiny-skia`/CSV/JSON) + `mathrix export` CLI, app-local SQLite `state.db`
 - [ ] **`v0.2`:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits, `ops-nt` (Number Theory + Cryptography), Rubi Phase 1, Courses drawer (`Ctrl+D`)
 - [ ] **`v0.3` & `v0.3.x`:** `mathrix-linalg` (`faer`), `mathrix-ode`, `mathrix-units`, `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
 - [ ] **`v0.4` & `v0.4.x`:** `mathrix-structures` + `mathrix-proof` Layer 1 (`Proven`/`Refuted`/`Unknown`), Lebesgue measure, Borel/Baire, finite topologies/σ-algebras/groups, Markov, PDE grids, GPU `df64` GEMM + Freivalds

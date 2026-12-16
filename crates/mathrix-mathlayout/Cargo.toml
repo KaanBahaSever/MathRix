@@ -1,0 +1,24 @@
+[package]
+name = "mathrix-mathlayout"
+description = "GPUI-independent TeX & OpenType MATH 2D mathematical box layout engine for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-ir.workspace = true
+mathrix-syntax.workspace = true
+thiserror.workspace = true
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
+
+[dev-dependencies]
+mathrix-num.workspace = true
+proptest.workspace = true

@@ -13,9 +13,11 @@ members = [
     "crates/mathrix-ir",
     "crates/mathrix-syntax",
     "crates/mathrix-proto",
+    "crates/mathrix-mathlayout",
     "crates/mathrix-theme",
     "crates/mathrix-eval-vm",
     "crates/mathrix-plot",
+    "crates/mathrix-editor",
     "crates/mathrix-steps",
     "crates/mathrix-rules",
     "crates/mathrix-simplify",
@@ -67,9 +69,11 @@ mathrix-num = { version = "0.1.0-alpha.0", path = "crates/mathrix-num" }
 mathrix-ir = { version = "0.1.0-alpha.0", path = "crates/mathrix-ir" }
 mathrix-syntax = { version = "0.1.0-alpha.0", path = "crates/mathrix-syntax" }
 mathrix-proto = { version = "0.1.0-alpha.0", path = "crates/mathrix-proto" }
+mathrix-mathlayout = { version = "0.1.0-alpha.0", path = "crates/mathrix-mathlayout" }
 mathrix-theme = { version = "0.1.0-alpha.0", path = "crates/mathrix-theme" }
 mathrix-eval-vm = { version = "0.1.0-alpha.0", path = "crates/mathrix-eval-vm" }
 mathrix-plot = { version = "0.1.0-alpha.0", path = "crates/mathrix-plot" }
+mathrix-editor = { version = "0.1.0-alpha.0", path = "crates/mathrix-editor" }
 mathrix-steps = { version = "0.1.0-alpha.0", path = "crates/mathrix-steps" }
 mathrix-rules = { version = "0.1.0-alpha.0", path = "crates/mathrix-rules" }
 mathrix-simplify = { version = "0.1.0-alpha.0", path = "crates/mathrix-simplify" }
@@ -108,4 +112,5 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 gpui = "0.3"
 gpui_platform = "0.3"
+embed-resource = "3.0"
 proptest = "1.6"

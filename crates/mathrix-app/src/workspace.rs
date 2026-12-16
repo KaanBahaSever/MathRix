@@ -14,6 +14,7 @@
 //! - **Bottom Expression Input Bar** with native IME [`ExprInput`] and decimal separator toggle
 //!   (`Auto / . / ,`).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,13 +22,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding,
-    ScrollHandle, SharedString, Subscription, Window, actions, div, img, prelude::*, px,
+    App, Bounds, ClipboardItem, ContentMask, Context, Corners, Entity, FocusHandle, Focusable,
+    Image, ImageFormat, KeyBinding, PaintQuad, Pixels, ScrollHandle, SharedString, Subscription,
+    Window, actions, canvas, div, fill, img, point, prelude::*, px, size,
 };
 use mathrix_classify::{
     ChipAction, ChipSpec, Classification, InputKind, classify, detect_polar_curve,
 };
+use mathrix_editor::{MathViewCache, render_math_box};
 use mathrix_ir::{AngleMode, DomainMode};
+use mathrix_mathlayout::ColorRole;
 use mathrix_mcp::{LiveGateConfig, LiveServer, default_live_endpoint, generate_session_token};
 use mathrix_plot::{PlotLabels, PlotView, PlotViewEvent, RootMarker};
 use mathrix_proto::{
@@ -37,7 +41,7 @@ use mathrix_proto::{
     WorksheetCellDto, WorksheetDoc, WorksheetSettingsDto, current_build_id, hash_cell_input,
 };
 use mathrix_syntax::{DecimalMark, ParseConfig, parse};
-use mathrix_theme::{Theme, ThemeId, ThemeMode, ThemeSpec};
+use mathrix_theme::{GridKind, Theme, ThemeId, ThemeMode, ThemeSpec};
 
 use crate::i18n::{UiLocale, fold_turkish_search};
 use crate::input::{ExprInput, InputEvent, InputPalette};
@@ -198,6 +202,7 @@ pub(crate) struct MathrixWorkspace {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
     brand_icon: Arc<Image>,
+    math_cache: RefCell<MathViewCache>,
     input: Entity<ExprInput>,
     palette_input: Entity<ExprInput>,
     plot_view: Entity<PlotView>,
@@ -289,6 +294,7 @@ impl MathrixWorkspace {
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
             brand_icon,
+            math_cache: RefCell::new(MathViewCache::new()),
             input,
             palette_input,
             plot_view,
@@ -380,7 +386,10 @@ impl MathrixWorkspace {
             InputEvent::Cancel => {
                 self.cancel_or_close(window, cx);
             }
-            InputEvent::Changed(_) => {}
+            InputEvent::Changed(_) => {
+                // Trigger live 2D MathView preview refresh above the input dock.
+                cx.notify();
+            }
         }
     }
 
@@ -1610,8 +1619,31 @@ impl MathrixWorkspace {
                 } else {
                     "Toggle Domain (ℝ Real / ℂ Complex)".to_owned()
                 },
-                hint: hint_mode,
+                hint: hint_mode.clone(),
                 cmd: PaletteCmd::ToggleDomain,
+            },
+            PaletteItem {
+                title: if is_tr {
+                    format!(
+                        "Çıktı biçimini değiştir (Şu an: {})",
+                        match self.output_format {
+                            OutputFormat::Dual => "Tam + Ondalık",
+                            OutputFormat::ExactOnly => "Sadece Tam",
+                            OutputFormat::DecimalOnly => "Sadece Ondalık",
+                        }
+                    )
+                } else {
+                    format!(
+                        "Cycle Output Format (Current: {})",
+                        match self.output_format {
+                            OutputFormat::Dual => "Exact + Decimal",
+                            OutputFormat::ExactOnly => "Exact Only",
+                            OutputFormat::DecimalOnly => "Decimal Only",
+                        }
+                    )
+                },
+                hint: hint_mode,
+                cmd: PaletteCmd::CycleOutputFormat,
             },
             PaletteItem {
                 title: if is_tr {
@@ -1709,6 +1741,9 @@ impl MathrixWorkspace {
             PaletteCmd::ToggleLiveAi => self.toggle_live_ai(cx),
             PaletteCmd::ToggleAngle => self.toggle_angle(cx),
             PaletteCmd::ToggleDomain => self.toggle_domain(cx),
+            PaletteCmd::CycleOutputFormat => {
+                self.output_format = self.output_format.next();
+            }
             PaletteCmd::SetTheme(spec) => self.set_theme(spec, cx),
         }
         window.focus(&self.input.focus_handle(cx), cx);
@@ -1718,17 +1753,32 @@ impl MathrixWorkspace {
     fn render_top_bar(&self, theme: &Theme, cx: &mut Context<'_, Self>) -> gpui::Div {
         let is_tr = self.lang == LangDto::Tr;
         let c = theme.colors;
-        let palette_label = self.locale.get("topbar.command_palette", "Command Palette");
-        let fmt_label = match self.output_format {
-            OutputFormat::Dual => self.locale.get("topbar.format_dual", "Exact + Decimal"),
-            OutputFormat::ExactOnly => self.locale.get("topbar.format_exact", "Exact Only"),
-            OutputFormat::DecimalOnly => self.locale.get("topbar.format_decimal", "Decimal Only"),
+        let search_placeholder = if is_tr {
+            "Komut, çözücü veya ders ara…"
+        } else {
+            "Search commands, solvers, courses…"
         };
+        let doc_badge = self
+            .current_file
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map_or_else(
+                || {
+                    if is_tr {
+                        "Adsız".to_owned()
+                    } else {
+                        "Untitled".to_owned()
+                    }
+                },
+                ToOwned::to_owned,
+            );
         let lang_label = match self.lang {
             LangDto::En => "EN",
             LangDto::Tr => "TR",
         };
-        let theme_name = theme.localized_name(is_tr).to_owned();
+        let theme_glyph = if theme.mode.is_dark() { "☾" } else { "☀" };
+        let theme_name = format!("{theme_glyph} {}", theme.localized_name(is_tr));
         let show_update_all = self.has_stale_cells();
         let update_all_label = self
             .locale
@@ -1753,56 +1803,94 @@ impl MathrixWorkspace {
         let is_deg = self.angle == AngleDto::Deg;
 
         div()
-            .h(px(48.0))
+            .h(px(52.0))
             .w_full()
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
-            .px(px(16.0))
+            .gap(px(16.0))
+            .px(px(18.0))
             .bg(to_gpui(c.card))
             .border_b_1()
             .border_color(to_gpui(c.border))
-            // Left: Brand icon + MathRix wordmark
+            // Left: Brand icon + MathRix wordmark + calm document badge
             .child(
                 div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .child(self.render_brand_icon(28.0, false, theme))
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(to_gpui(c.text))
-                            .child("MathRix"),
-                    ),
-            )
-            // Center: Sleek Ctrl+K Command Palette trigger
-            .child(
-                div()
-                    .id("topbar-cmd-palette")
-                    .cursor_pointer()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .px(px(14.0))
-                    .py(px(5.0))
-                    .rounded_full()
+                    .child(self.render_brand_icon(28.0, false, theme))
+                    .child(
+                        div()
+                            .text_size(px(15.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(to_gpui(c.text))
+                            .child("MathRix"),
+                    )
+                    .child(
+                        div()
+                            .id("topbar-doc-badge")
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(7.0))
+                            .bg(to_gpui(c.bg))
+                            .border_1()
+                            .border_color(to_gpui(c.border))
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(to_gpui(c.muted))
+                            .on_click(cx.listener(|this, _, _, cx| this.save_worksheet(cx)))
+                            .child(doc_badge),
+                    ),
+            )
+            // Center: Spacious, prominent Search / Command bar (Ctrl+K)
+            .child(
+                div()
+                    .id("topbar-cmd-palette")
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .max_w(px(360.0))
+                    .h(px(34.0))
+                    .px(px(12.0))
+                    .rounded(px(10.0))
                     .bg(to_gpui(c.bg))
                     .border_1()
                     .border_color(to_gpui(c.border))
-                    .text_size(px(12.0))
-                    .text_color(to_gpui(c.muted))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(window, cx)))
-                    .child(palette_label.to_owned())
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(14.0))
+                                    .text_color(to_gpui(c.muted))
+                                    .child("⌕"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(to_gpui(c.muted))
+                                    .child(search_placeholder),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
                             .px(px(6.0))
-                            .py(px(1.0))
+                            .py(px(2.0))
                             .rounded(px(5.0))
                             .bg(to_gpui(c.card))
                             .border_1()
@@ -1813,7 +1901,7 @@ impl MathrixWorkspace {
                             .child("Ctrl+K"),
                     ),
             )
-            // Right: Clean segmented mode controls (ℝ|ℂ, Deg|Rad, Plot, Format, EN/TR, Theme)
+            // Right: Tidy, non-scattered control group
             .child(
                 div()
                     .flex_shrink_0()
@@ -1965,11 +2053,9 @@ impl MathrixWorkspace {
                                 .child(update_all_label),
                         )
                     })
-                    // Segmented Domain Control: ℝ | ℂ
+                    // ONE consolidated mode pill: ℝ|ℂ  |  Deg|Rad
                     .child(
                         div()
-                            .id("btn-domain")
-                            .cursor_pointer()
                             .p(px(2.0))
                             .rounded(px(9.0))
                             .bg(to_gpui(c.bg))
@@ -1977,29 +2063,32 @@ impl MathrixWorkspace {
                             .border_color(to_gpui(c.border))
                             .flex()
                             .items_center()
-                            .gap(px(2.0))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_domain(cx)))
-                            .child(segment_item("ℝ", is_real, &c))
-                            .child(segment_item("ℂ", !is_real, &c)),
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("btn-domain")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_domain(cx)))
+                                    .child(segment_item("ℝ", is_real, &c))
+                                    .child(segment_item("ℂ", !is_real, &c)),
+                            )
+                            .child(div().w(px(1.0)).h(px(16.0)).bg(to_gpui(c.border)))
+                            .child(
+                                div()
+                                    .id("btn-angle")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_angle(cx)))
+                                    .child(segment_item("Deg", is_deg, &c))
+                                    .child(segment_item("Rad", !is_deg, &c)),
+                            ),
                     )
-                    // Segmented Angle Control: Deg | Rad
-                    .child(
-                        div()
-                            .id("btn-angle")
-                            .cursor_pointer()
-                            .p(px(2.0))
-                            .rounded(px(9.0))
-                            .bg(to_gpui(c.bg))
-                            .border_1()
-                            .border_color(to_gpui(c.border))
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_angle(cx)))
-                            .child(segment_item("Deg", is_deg, &c))
-                            .child(segment_item("Rad", !is_deg, &c)),
-                    )
-                    // Plot Drawer Toggle Pill
+                    // Compact Plot Drawer Toggle
                     .child(
                         div()
                             .id("btn-plot-drawer")
@@ -2031,17 +2120,14 @@ impl MathrixWorkspace {
                             }))
                             .child(plot_toggle_label),
                     )
-                    .child(top_pill("btn-format", fmt_label.to_owned(), &c).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.output_format = this.output_format.next();
-                            cx.notify();
-                        }),
-                    ))
                     .child(top_pill("btn-lang", lang_label.to_owned(), &c).on_click(
                         cx.listener(|this, _, _, cx| this.toggle_language(cx)),
                     ))
                     .child(top_pill("btn-theme", theme_name, &c).on_click(
                         cx.listener(|this, _, _, cx| this.cycle_theme(cx)),
+                    ))
+                    .child(top_pill("btn-more-actions", "⋯".to_owned(), &c).on_click(
+                        cx.listener(|this, _, window, cx| this.toggle_palette(window, cx)),
                     )),
             )
     }
@@ -2174,6 +2260,12 @@ impl MathrixWorkspace {
                             .enumerate()
                             .map(|(idx, (expr, desc, tag))| {
                                 let expr_owned = expr.to_owned();
+                                let starter_box = self.math_cache.borrow_mut().layout_code(
+                                    expr,
+                                    &ParseConfig::default(),
+                                    17.0,
+                                    ColorRole::Exact,
+                                );
                                 div()
                                     .id(("starter-card", idx))
                                     .cursor_pointer()
@@ -2196,16 +2288,21 @@ impl MathrixWorkspace {
                                             .items_center()
                                             .justify_between()
                                             .gap(px(8.0))
-                                            .child(
-                                                div()
+                                            .child(match starter_box {
+                                                Some(boxed) => div()
+                                                    .min_w(px(0.0))
+                                                    .overflow_hidden()
+                                                    .child(render_math_box(boxed, theme)),
+                                                None => div()
                                                     .font_family(CODE_FONT_FAMILY)
                                                     .text_size(px(15.0))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(to_gpui(theme.math.exact))
                                                     .child(expr),
-                                            )
+                                            })
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .px(px(8.0))
                                                     .py(px(2.0))
                                                     .rounded_full()
@@ -2412,16 +2509,36 @@ impl MathrixWorkspace {
                                 )
                             }),
                     )
-                    // Preserved immutable user expression
-                    .child(
-                        div()
-                            .w_full()
-                            .font_family(CODE_FONT_FAMILY)
-                            .text_size(px(19.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(to_gpui(c.text))
-                            .child(cell.input_raw.clone()),
-                    )
+                    // Preserved immutable user expression rendered as real 2D math (with clean code fallback)
+                    .child({
+                        let input_cfg = ParseConfig {
+                            decimal: self.decimal_setting.resolved_mark(self.lang),
+                        };
+                        let input_box = if cell.input_raw.len() <= 240 {
+                            self.math_cache.borrow_mut().layout_code(
+                                &cell.input_raw,
+                                &input_cfg,
+                                20.0,
+                                ColorRole::Ink,
+                            )
+                        } else {
+                            None
+                        };
+                        match input_box {
+                            Some(boxed) => div()
+                                .w_full()
+                                .overflow_hidden()
+                                .py(px(2.0))
+                                .child(render_math_box(boxed, theme)),
+                            None => div()
+                                .w_full()
+                                .font_family(CODE_FONT_FAMILY)
+                                .text_size(px(19.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(to_gpui(c.text))
+                                .child(cell.input_raw.clone()),
+                        }
+                    })
                     // Contextual smart chips: 1 primary + <=3 secondary + More (single hairline border)
                     .child(
                         div()
@@ -2734,17 +2851,110 @@ impl MathrixWorkspace {
                                                             )),
                                                     ),
                                             )
-                                            // Primary Exact Unicode Result (24 px Cambria Math — hero!)
+                                            // Primary Exact Result in real 2D MathView (stacked fractions, 2D radicals,
+                                            // superscripts, and labeled solve roots `x₁ = ...`, `x₂ = ...`)
                                             .when(show_exact_line, |card| {
-                                                card.child(
-                                                    div()
-                                                        .pt(px(2.0))
-                                                        .font_family(MATH_FONT_FAMILY)
-                                                        .text_size(px(24.0))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(to_gpui(m.exact))
-                                                        .child(shown_exact),
-                                                )
+                                                let canon_cfg = ParseConfig::default();
+                                                // If Solve produced finite roots, lay out each root as a crisp 2D equation pair!
+                                                let solve_root_boxes: Vec<_> = solve_info
+                                                    .as_ref()
+                                                    .filter(|s| {
+                                                        s.kind == SolutionSetKindDto::Finite
+                                                            && !s.solutions_code.is_empty()
+                                                    })
+                                                    .map(|s| {
+                                                        let var_name = match &cell.last_action {
+                                                            Some(ChipAction::Solve { var })
+                                                                if !var.is_empty() =>
+                                                            {
+                                                                var.as_str()
+                                                            }
+                                                            _ => "x",
+                                                        };
+                                                        let multi = s.solutions_code.len() > 1;
+                                                        let mut cache =
+                                                            self.math_cache.borrow_mut();
+                                                        s.solutions_code
+                                                            .iter()
+                                                            .enumerate()
+                                                            .filter_map(|(i, code)| {
+                                                                if code.len() > 240 {
+                                                                    return None;
+                                                                }
+                                                                let lhs = if multi {
+                                                                    format!("{var_name}_{}", i + 1)
+                                                                } else {
+                                                                    var_name.to_owned()
+                                                                };
+                                                                cache.layout_equation_pair(
+                                                                    &lhs,
+                                                                    code,
+                                                                    &canon_cfg,
+                                                                    23.0,
+                                                                    ColorRole::Exact,
+                                                                )
+                                                            })
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_default();
+
+                                                if solve_root_boxes.is_empty() {
+                                                    let exact_box = if !dto.exact_code.is_empty()
+                                                        && dto.exact_code.len() <= 240
+                                                    {
+                                                        self.math_cache.borrow_mut().layout_code(
+                                                            &dto.exact_code,
+                                                            &canon_cfg,
+                                                            25.0,
+                                                            ColorRole::Exact,
+                                                        )
+                                                    } else {
+                                                        None
+                                                    };
+                                                    match exact_box {
+                                                        Some(boxed) => card.child(
+                                                            div()
+                                                                .pt(px(2.0))
+                                                                .w_full()
+                                                                .overflow_hidden()
+                                                                .child(render_math_box(
+                                                                    boxed, theme,
+                                                                )),
+                                                        ),
+                                                        None => card.child(
+                                                            div()
+                                                                .pt(px(2.0))
+                                                                .font_family(MATH_FONT_FAMILY)
+                                                                .text_size(px(24.0))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(to_gpui(m.exact))
+                                                                .child(shown_exact),
+                                                        ),
+                                                    }
+                                                } else {
+                                                    card.child(
+                                                        div()
+                                                            .pt(px(2.0))
+                                                            .w_full()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap(px(22.0))
+                                                            .children(
+                                                                solve_root_boxes.into_iter().map(
+                                                                    |boxed| {
+                                                                        div()
+                                                                            .overflow_hidden()
+                                                                            .child(render_math_box(
+                                                                                boxed, theme,
+                                                                            ))
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                                }
                                             })
                                             // Guaranteed Decimal Approximation (never double-prefix `≈`)
                                             .when_some(
@@ -2980,35 +3190,85 @@ impl MathrixWorkspace {
                                                                     .into_iter()
                                                                     .enumerate()
                                                                     .map(|(i, st)| {
+                                                                        let canon_cfg =
+                                                                            ParseConfig::default();
+                                                                        let (before_box, after_box) = {
+                                                                            let mut cache = self
+                                                                                .math_cache
+                                                                                .borrow_mut();
+                                                                            let b = if st.before.len()
+                                                                                <= 180
+                                                                            {
+                                                                                cache.layout_code(
+                                                                                    &st.before,
+                                                                                    &canon_cfg,
+                                                                                    15.0,
+                                                                                    ColorRole::Ink,
+                                                                                )
+                                                                            } else {
+                                                                                None
+                                                                            };
+                                                                            let a = if st.after.len()
+                                                                                <= 180
+                                                                            {
+                                                                                cache.layout_code(
+                                                                                    &st.after,
+                                                                                    &canon_cfg,
+                                                                                    15.0,
+                                                                                    ColorRole::Exact,
+                                                                                )
+                                                                            } else {
+                                                                                None
+                                                                            };
+                                                                            (b, a)
+                                                                        };
                                                                         div()
                                                                             .flex()
                                                                             .flex_col()
-                                                                            .gap(px(2.0))
+                                                                            .gap(px(4.0))
                                                                             .child(
                                                                                 div()
-                                                                                    .font_family(
-                                                                                        MATH_FONT_FAMILY,
+                                                                                    .flex()
+                                                                                    .flex_wrap()
+                                                                                    .items_center()
+                                                                                    .gap(px(8.0))
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .flex_shrink_0()
+                                                                                            .text_size(px(12.0))
+                                                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                                            .text_color(to_gpui(c.muted))
+                                                                                            .child(format!("{}.", i + 1)),
                                                                                     )
-                                                                                    .text_size(px(
-                                                                                        13.0,
-                                                                                    ))
-                                                                                    .font_weight(
-                                                                                        gpui::FontWeight::MEDIUM,
+                                                                                    .child(match before_box {
+                                                                                        Some(boxed) => render_math_box(boxed, theme),
+                                                                                        None => div()
+                                                                                            .font_family(MATH_FONT_FAMILY)
+                                                                                            .text_size(px(13.0))
+                                                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                                                            .text_color(to_gpui(c.text))
+                                                                                            .child(st.before),
+                                                                                    })
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .flex_shrink_0()
+                                                                                            .text_size(px(13.0))
+                                                                                            .text_color(to_gpui(c.muted))
+                                                                                            .child("→"),
                                                                                     )
-                                                                                    .text_color(
-                                                                                        to_gpui(
-                                                                                            c.text,
-                                                                                        ),
-                                                                                    )
-                                                                                    .child(format!(
-                                                                                        "{}. {}  →  {}",
-                                                                                        i + 1,
-                                                                                        st.before,
-                                                                                        st.after
-                                                                                    )),
+                                                                                    .child(match after_box {
+                                                                                        Some(boxed) => render_math_box(boxed, theme),
+                                                                                        None => div()
+                                                                                            .font_family(MATH_FONT_FAMILY)
+                                                                                            .text_size(px(13.0))
+                                                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                                                            .text_color(to_gpui(m.exact))
+                                                                                            .child(st.after),
+                                                                                    }),
                                                                             )
                                                                             .child(
                                                                                 div()
+                                                                                    .pl(px(18.0))
                                                                                     .text_size(px(
                                                                                         11.5,
                                                                                     ))
@@ -3087,16 +3347,37 @@ impl MathrixWorkspace {
             .decimal_setting
             .localized_label(&self.locale, self.lang);
         let run_label = self.locale.get("chips.evaluate", "Evaluate").to_owned();
+        let preview_tag = if self.lang == LangDto::Tr {
+            "2D Önizleme"
+        } else {
+            "2D Preview"
+        };
 
-        // Compact one-click math helper buttons: (display label, inserted text, caret rewind bytes)
-        let helpers: [(&str, &str, usize); 7] = [
-            ("√( )", "sqrt()", 1),
-            ("x²", "^2", 0),
+        // Live 2D MathView preview as the user types (cleanly hidden when empty or incomplete)
+        let live_text = self.input.read(cx).text().to_owned();
+        let live_preview_box = if !live_text.trim().is_empty() && live_text.len() <= 240 {
+            let preview_cfg = ParseConfig {
+                decimal: self.decimal_setting.resolved_mark(self.lang),
+            };
+            self.math_cache
+                .borrow_mut()
+                .layout_code(&live_text, &preview_cfg, 19.0, ColorRole::Ink)
+        } else {
+            None
+        };
+
+        // Organized quick-insert formula builder pills: (display label, inserted text, caret rewind bytes)
+        let helpers: [(&str, &str, usize); 10] = [
+            ("a/b", "()/()", 4),
+            ("√□", "sqrt()", 1),
+            ("xⁿ", "^()", 1),
+            ("|x|", "abs()", 1),
             ("π", "pi", 0),
             ("θ", "theta", 0),
             ("°", "°", 0),
-            ("diff( , x)", "diff(, x)", 4),
-            ("solve( = 0, x)", "solve( = 0, x)", 8),
+            ("d/dx", "diff(, x)", 4),
+            ("solve", "solve( = 0, x)", 8),
+            ("r(θ)", "r = 1 + cos(theta)", 0),
         ];
 
         div()
@@ -3117,7 +3398,44 @@ impl MathrixWorkspace {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    // Row 1: One-click math symbol & template helper pills
+                    // Live 2D MathView preview strip above the input dock (zero flicker when empty)
+                    .when_some(live_preview_box, |col, boxed| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .px(px(14.0))
+                                .py(px(8.0))
+                                .rounded(px(12.0))
+                                .bg(to_gpui(c.card))
+                                .border_1()
+                                .border_color(to_gpui(c.border))
+                                .shadow(card_shadow(theme))
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(to_gpui(theme.math.exact_badge))
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(to_gpui(theme.math.exact))
+                                        .child(preview_tag),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .child(render_math_box(boxed, theme)),
+                                ),
+                        )
+                    })
+                    // Row 1: Organized modern quick-insert formula pills
                     .child(
                         div()
                             .flex()
@@ -3126,19 +3444,29 @@ impl MathrixWorkspace {
                             .gap(px(6.0))
                             .children(helpers.into_iter().enumerate().map(
                                 |(idx, (label, snippet, rewind))| {
+                                    let is_template = !(4..7).contains(&idx);
                                     div()
                                         .id(("math-helper-pill", idx))
                                         .cursor_pointer()
-                                        .px(px(9.0))
-                                        .py(px(3.0))
-                                        .rounded(px(7.0))
-                                        .bg(to_gpui(c.bg))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(8.0))
+                                        .bg(to_gpui(if is_template { c.card } else { c.bg }))
                                         .border_1()
                                         .border_color(to_gpui(c.border))
-                                        .font_family(CODE_FONT_FAMILY)
-                                        .text_size(px(11.5))
+                                        .hover(move |s| {
+                                            s.bg(to_gpui(theme.math.exact_badge))
+                                                .border_color(to_gpui(c.primary.with_alpha(0.35)))
+                                                .text_color(to_gpui(theme.math.exact))
+                                        })
+                                        .font_family(if is_template {
+                                            MATH_FONT_FAMILY
+                                        } else {
+                                            CODE_FONT_FAMILY
+                                        })
+                                        .text_size(px(12.0))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(to_gpui(c.muted))
+                                        .text_color(to_gpui(c.text))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.input.update(cx, |inp, cx| {
                                                 inp.insert_snippet(snippet, rewind, window, cx);
@@ -3341,27 +3669,34 @@ impl Render for MathrixWorkspace {
                     .flex_row()
                     .child(
                         div()
-                            .id("worksheet-scroll")
                             .flex_1()
+                            .min_w(px(0.0))
                             .min_h(px(0.0))
                             .h_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll_handle)
+                            .relative()
+                            .child(render_canvas_grid(&theme))
                             .child(
                                 div()
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .px(px(28.0))
-                                    .py(px(24.0))
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(16.0))
-                                    .when(is_empty, |area| {
-                                        area.child(self.render_welcome(&theme, cx))
-                                    })
-                                    .children(cell_views)
-                                    .child(div().h(px(12.0)).flex_shrink_0()),
+                                    .id("worksheet-scroll")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll_handle)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .px(px(28.0))
+                                            .py(px(24.0))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap(px(16.0))
+                                            .when(is_empty, |area| {
+                                                area.child(self.render_welcome(&theme, cx))
+                                            })
+                                            .children(cell_views)
+                                            .child(div().h(px(12.0)).flex_shrink_0()),
+                                    ),
                             ),
                     )
                     .when(plot_open, |row| {
@@ -3399,7 +3734,98 @@ enum PaletteCmd {
     ToggleLiveAi,
     ToggleAngle,
     ToggleDomain,
+    CycleOutputFormat,
     SetTheme(ThemeSpec),
+}
+
+/// Paints a whisper-subtle notebook dot-grid (Defter) or ruled graph-paper grid (Gökyüzü/Prizma)
+/// behind the scrollable worksheet stream with strict viewport clipping.
+fn render_canvas_grid(theme: &Theme) -> impl IntoElement {
+    let kind = theme.grid.kind;
+    let spacing = f32::from(theme.grid.spacing_px).max(16.0);
+    let is_dark = theme.mode.is_dark();
+    let dot_alpha = if is_dark { 0.72 } else { 0.58 };
+    let line_alpha = if is_dark { 0.42 } else { 0.36 };
+    let color = to_gpui(theme.colors.canvas_grid.with_alpha(match kind {
+        GridKind::Dot => dot_alpha,
+        GridKind::Line => line_alpha,
+    }));
+
+    canvas(
+        |bounds, _window, _cx| bounds,
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            if width <= 1.0 || height <= 1.0 {
+                return;
+            }
+            let x0 = f32::from(bounds.origin.x);
+            let y0 = f32::from(bounds.origin.y);
+            let cols = ((width / spacing).ceil() as usize).min(240);
+            let rows = ((height / spacing).ceil() as usize).min(160);
+
+            window.with_content_mask(Some(ContentMask { bounds }), |window| match kind {
+                GridKind::Dot => {
+                    let dot_sz = 1.6_f32;
+                    let half = dot_sz * 0.5;
+                    let offset = spacing * 0.5;
+                    for r in 0..=rows {
+                        let py = y0 + offset + (r as f32) * spacing - half;
+                        if py > y0 + height {
+                            break;
+                        }
+                        for c_idx in 0..=cols {
+                            let px_x = x0 + offset + (c_idx as f32) * spacing - half;
+                            if px_x > x0 + width {
+                                break;
+                            }
+                            window.paint_quad(PaintQuad {
+                                bounds: Bounds::new(
+                                    point(px(px_x), px(py)),
+                                    size(px(dot_sz), px(dot_sz)),
+                                ),
+                                corner_radii: Corners::all(px(half)),
+                                background: color.into(),
+                                border_widths: gpui::Edges::default(),
+                                border_color: gpui::transparent_black(),
+                                border_style: gpui::BorderStyle::default(),
+                            });
+                        }
+                    }
+                }
+                GridKind::Line => {
+                    for c_idx in 1..=cols {
+                        let px_x = x0 + (c_idx as f32) * spacing;
+                        if px_x >= x0 + width {
+                            break;
+                        }
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(px_x), bounds.origin.y),
+                                size(px(1.0), bounds.size.height),
+                            ),
+                            color,
+                        ));
+                    }
+                    for r in 1..=rows {
+                        let py = y0 + (r as f32) * spacing;
+                        if py >= y0 + height {
+                            break;
+                        }
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.origin.x, px(py)),
+                                size(bounds.size.width, px(1.0)),
+                            ),
+                            color,
+                        ));
+                    }
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 fn top_pill(

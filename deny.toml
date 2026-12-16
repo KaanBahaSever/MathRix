@@ -13,7 +13,11 @@ no-default-features = false
 feature-depth = 1
 
 [advisories]
-ignore = []
+ignore = [
+    # Transitive dependency of gpui 0.3.0 (and fontdb/cosmic-text) with no upstream upgrade yet;
+    # unmaintained notice only (no CVE/vulnerability). Remove once gpui migrates to skrifa/read-fonts.
+    { id = "RUSTSEC-2026-0192", reason = "Transitive dependency of gpui 0.3.0 (unmaintained notice, no CVE; no safe upgrade yet)" },
+]
 
 [licenses]
 # Allowed SPDX identifiers for the GPL-3.0-or-later root workspace.

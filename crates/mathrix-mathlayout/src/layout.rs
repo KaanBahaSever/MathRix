@@ -1,0 +1,1066 @@
+//! `TeX`-style 2D box layout engine mapping [`DNode`] trees to [`MathBox`] display lists, plus
+//! hit testing and dependency-free SVG serialization.
+
+use std::fmt::Write as _;
+
+use mathrix_ir::{Constant, DNode, RelOp, Sign};
+use mathrix_syntax::{NumberFormat, format_decimal_str};
+
+use crate::box_model::{
+    ColorRole, DelimKind, FontStyle, LayoutItem, MathBox, MathStyle, hbox, kern,
+};
+use crate::metrics::{MathMetrics, sanitize_font_size};
+
+/// Maximum recursion depth before gracefully clamping to an inline ellipsis box (guards against
+/// pathological deeply nested trees).
+const MAX_LAYOUT_DEPTH: u32 = 128;
+
+// Precedence levels matching `mathrix-syntax` for automatic parenthesization inside 2D boxes.
+const P_REL: u8 = 10;
+const P_SUM: u8 = 20;
+const P_PROD: u8 = 30;
+const P_UNARY: u8 = 40;
+const P_POW: u8 = 50;
+const P_POST: u8 = 60;
+
+/// Lays out `dnode` at display `font_size` (pixels) using `metrics` and [`ColorRole::Ink`].
+pub fn layout_dnode(dnode: &DNode, font_size: f32, metrics: &MathMetrics) -> MathBox {
+    layout_dnode_with_role(dnode, font_size, metrics, ColorRole::Ink)
+}
+
+/// Lays out `dnode` at display `font_size` (pixels) using `metrics`, tinting primary value tokens
+/// with `base_role` (e.g. [`ColorRole::Exact`] for exact results or [`ColorRole::Ink`] for input)
+/// while keeping operators and structural bars in [`ColorRole::Operator`].
+pub fn layout_dnode_with_role(
+    dnode: &DNode,
+    font_size: f32,
+    metrics: &MathMetrics,
+    base_role: ColorRole,
+) -> MathBox {
+    let fs = sanitize_font_size(font_size);
+    let ctx = LayoutCtx {
+        root_font_size: fs,
+        metrics,
+        base_role,
+    };
+    ctx.layout_node(dnode, MathStyle::Display, 0, 0)
+}
+
+/// Lays out a labeled equation pair such as `x₁ = (2 − √2)` (useful for Solve root lists and
+/// `y = ...` / `r = ...` headers), automatically parsing subscript suffixes like `x_1`, `x1`, or
+/// Unicode subscripts `x₁`.
+pub fn layout_equation_pair(
+    lhs_label: &str,
+    rhs: &DNode,
+    font_size: f32,
+    metrics: &MathMetrics,
+) -> MathBox {
+    layout_equation_pair_with_role(lhs_label, rhs, font_size, metrics, ColorRole::Exact)
+}
+
+/// Like [`layout_equation_pair`], allowing callers to specify the primary [`ColorRole`].
+pub fn layout_equation_pair_with_role(
+    lhs_label: &str,
+    rhs: &DNode,
+    font_size: f32,
+    metrics: &MathMetrics,
+    base_role: ColorRole,
+) -> MathBox {
+    let fs = sanitize_font_size(font_size);
+    let ctx = LayoutCtx {
+        root_font_size: fs,
+        metrics,
+        base_role,
+    };
+    let lhs_box = ctx.layout_symbol_name(lhs_label, MathStyle::Display);
+    let sp = kern(fs * metrics.thick_space);
+    let eq_box = ctx.glyph(
+        "=",
+        MathStyle::Display,
+        FontStyle::Roman,
+        ColorRole::Operator,
+    );
+    let rhs_box = ctx.layout_node(rhs, MathStyle::Display, 0, 0);
+    hbox(vec![lhs_box, sp.clone(), eq_box, sp, rhs_box])
+}
+
+/// Returns the index into `math_box.items` of the closest leaf item to `(x, y)` (in box-local
+/// pixel coordinates), or `None` if `math_box.items` is empty.
+///
+/// Prefers items whose bounding box strictly contains `(x, y)` (favoring smaller/inner leaf runs
+/// over enclosing delimiters), falling back to Euclidean distance to item bounding boxes.
+pub fn hit_test(math_box: &MathBox, x: f32, y: f32) -> Option<usize> {
+    if math_box.items.is_empty() || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+
+    let mut best_inside: Option<(usize, f32)> = None;
+    let mut best_dist: Option<(usize, f32)> = None;
+
+    for (idx, item) in math_box.items.iter().enumerate() {
+        let [x0, y0, x1, y1] = item.bounds();
+        let dx = if x < x0 {
+            x0 - x
+        } else if x > x1 {
+            x - x1
+        } else {
+            0.0
+        };
+        let dy = if y < y0 {
+            y0 - y
+        } else if y > y1 {
+            y - y1
+        } else {
+            0.0
+        };
+        let dist_sq = dx * dx + dy * dy;
+
+        if dist_sq == 0.0 {
+            let area = (x1 - x0).max(1.0) * (y1 - y0).max(1.0);
+            // Prefer GlyphRuns over enclosing bars/delimiters when both contain the point.
+            let penalty = if matches!(item, LayoutItem::GlyphRun { .. }) {
+                area
+            } else {
+                area + 10_000.0
+            };
+            if best_inside.is_none_or(|(_, best_p)| penalty < best_p) {
+                best_inside = Some((idx, penalty));
+            }
+        } else if best_dist.is_none_or(|(_, best_d)| dist_sq < best_d) {
+            best_dist = Some((idx, dist_sq));
+        }
+    }
+
+    best_inside.or(best_dist).map(|(idx, _)| idx)
+}
+
+/// Serializes `math_box` into a standalone, zero-dependency `<svg>` string using `fg_hex` for
+/// primary mathematical ink and `op_hex` for operators, rules, and delimiters.
+pub fn to_svg(math_box: &MathBox, fg_hex: &str, op_hex: &str) -> String {
+    let pad = 4.0_f32;
+    let w = (math_box.width + 2.0 * pad).max(1.0);
+    let h = (math_box.height() + 2.0 * pad).max(1.0);
+
+    let mut out = String::with_capacity(256 + math_box.items.len() * 96);
+    let _ = writeln!(
+        out,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w:.2}" height="{h:.2}" viewBox="0 0 {w:.2} {h:.2}">"#
+    );
+
+    let resolve_color = |role: ColorRole| -> &str {
+        match role {
+            ColorRole::Operator | ColorRole::Muted => op_hex,
+            ColorRole::Ink | ColorRole::Exact | ColorRole::Approx | ColorRole::Accent => fg_hex,
+        }
+    };
+
+    for item in &math_box.items {
+        match item {
+            LayoutItem::GlyphRun {
+                x,
+                y,
+                font_size,
+                style,
+                role,
+                text,
+                ..
+            } => {
+                let color = resolve_color(*role);
+                let style_attr = match style {
+                    FontStyle::Roman => r#"font-style="normal" font-weight="400""#,
+                    FontStyle::Italic => r#"font-style="italic" font-weight="400""#,
+                    FontStyle::Bold => r#"font-style="normal" font-weight="700""#,
+                };
+                let px = x + pad;
+                let py = y + pad;
+                let escaped = escape_xml(text);
+                let _ = writeln!(
+                    out,
+                    r#"  <text x="{px:.2}" y="{py:.2}" font-family="STIX Two Math, Cambria Math, serif" font-size="{font_size:.2}" fill="{color}" {style_attr}>{escaped}</text>"#
+                );
+            }
+            LayoutItem::RuleRect {
+                x,
+                y,
+                width,
+                height,
+                role,
+            } => {
+                let color = resolve_color(*role);
+                let px = x + pad;
+                let py = y + pad;
+                let _ = writeln!(
+                    out,
+                    r#"  <rect x="{px:.2}" y="{py:.2}" width="{width:.2}" height="{height:.2}" fill="{color}"/>"#
+                );
+            }
+            LayoutItem::RadicalPath {
+                points,
+                stroke_width,
+                role,
+            } => {
+                if points.len() >= 2 {
+                    let color = resolve_color(*role);
+                    let mut d = String::with_capacity(points.len() * 18);
+                    for (idx, &[px, py]) in points.iter().enumerate() {
+                        let cmd = if idx == 0 { 'M' } else { 'L' };
+                        let _ = write!(d, "{cmd}{:.2} {:.2} ", px + pad, py + pad);
+                    }
+                    let _ = writeln!(
+                        out,
+                        r#"  <path d="{}" fill="none" stroke="{color}" stroke-width="{stroke_width:.2}" stroke-linecap="round" stroke-linejoin="round"/>"#,
+                        d.trim_end()
+                    );
+                }
+            }
+            LayoutItem::StretchyDelim {
+                kind,
+                x,
+                y,
+                width,
+                height,
+                stroke_width,
+                role,
+            } => {
+                let color = resolve_color(*role);
+                let px = x + pad;
+                let py = y + pad;
+                let d = delim_svg_path(*kind, px, py, *width, *height);
+                let _ = writeln!(
+                    out,
+                    r#"  <path d="{d}" fill="none" stroke="{color}" stroke-width="{stroke_width:.2}" stroke-linecap="round" stroke-linejoin="round"/>"#
+                );
+            }
+        }
+    }
+
+    out.push_str("</svg>");
+    out
+}
+
+fn delim_svg_path(kind: DelimKind, x: f32, y: f32, w: f32, h: f32) -> String {
+    let x_mid = x + w * 0.5;
+    let y_mid = y + h * 0.5;
+    let y_bot = y + h;
+    match kind {
+        DelimKind::LParen => {
+            let x_r = x + w * 0.82;
+            let x_l = x + w * 0.16;
+            format!("M{x_r:.2} {y:.2} Q{x_l:.2} {y_mid:.2} {x_r:.2} {y_bot:.2}")
+        }
+        DelimKind::RParen => {
+            let x_l = x + w * 0.18;
+            let x_r = x + w * 0.84;
+            format!("M{x_l:.2} {y:.2} Q{x_r:.2} {y_mid:.2} {x_l:.2} {y_bot:.2}")
+        }
+        DelimKind::Pipe => {
+            format!("M{x_mid:.2} {y:.2} L{x_mid:.2} {y_bot:.2}")
+        }
+        DelimKind::LBracket => {
+            let x_r = x + w * 0.84;
+            let x_l = x + w * 0.24;
+            format!("M{x_r:.2} {y:.2} L{x_l:.2} {y:.2} L{x_l:.2} {y_bot:.2} L{x_r:.2} {y_bot:.2}")
+        }
+        DelimKind::RBracket => {
+            let x_l = x + w * 0.16;
+            let x_r = x + w * 0.76;
+            format!("M{x_l:.2} {y:.2} L{x_r:.2} {y:.2} L{x_r:.2} {y_bot:.2} L{x_l:.2} {y_bot:.2}")
+        }
+    }
+}
+
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+struct LayoutCtx<'a> {
+    root_font_size: f32,
+    metrics: &'a MathMetrics,
+    base_role: ColorRole,
+}
+
+impl LayoutCtx<'_> {
+    #[inline]
+    fn style_fs(&self, style: MathStyle) -> f32 {
+        (self.root_font_size
+            * style.scale(self.metrics.script_scale, self.metrics.script_script_scale))
+        .max(6.0)
+    }
+
+    fn glyph(
+        &self,
+        text: impl Into<String>,
+        style: MathStyle,
+        font_style: FontStyle,
+        role: ColorRole,
+    ) -> MathBox {
+        let text = text.into();
+        let fs = self.style_fs(style);
+        let width = self
+            .metrics
+            .measure_text_width(&text, fs, font_style == FontStyle::Italic);
+        let ascent = self.metrics.run_ascent(fs);
+        let descent = self.metrics.run_descent(fs);
+        MathBox {
+            width,
+            ascent,
+            descent,
+            items: vec![LayoutItem::GlyphRun {
+                x: 0.0,
+                y: ascent,
+                width,
+                font_size: fs,
+                style: font_style,
+                role,
+                text,
+            }],
+        }
+    }
+
+    fn layout_node(&self, node: &DNode, style: MathStyle, parent_prec: u8, depth: u32) -> MathBox {
+        if depth >= MAX_LAYOUT_DEPTH {
+            return self.glyph("…", style, FontStyle::Roman, ColorRole::Muted);
+        }
+        let next = depth + 1;
+
+        match node {
+            DNode::Int(i) => {
+                let raw = i.to_string();
+                let formatted = format_grouped_integer(&raw);
+                let b = self.glyph(formatted, style, FontStyle::Roman, self.base_role);
+                if i.is_negative() && parent_prec >= P_POW {
+                    self.wrap_delims(b, DelimKind::LParen, DelimKind::RParen, style)
+                } else {
+                    b
+                }
+            }
+            DNode::Rat(r) => {
+                let neg = r.is_negative();
+                let abs_r = r.abs();
+                let num_node = DNode::Int(abs_r.numer());
+                let den_node = DNode::Int(abs_r.denom());
+                let frac = self.layout_fraction(&num_node, &den_node, style, next);
+                let signed = if neg {
+                    let minus = self.glyph("−", style, FontStyle::Roman, ColorRole::Operator);
+                    hbox(vec![minus, frac])
+                } else {
+                    frac
+                };
+                if parent_prec >= P_POW {
+                    self.wrap_delims(signed, DelimKind::LParen, DelimKind::RParen, style)
+                } else {
+                    signed
+                }
+            }
+            DNode::Decimal(d) => {
+                let formatted =
+                    format_decimal_str(&d.to_canonical_string(), &NumberFormat::default())
+                        .replace('-', "−");
+                self.glyph(formatted, style, FontStyle::Roman, self.base_role)
+            }
+            DNode::Sym(name) => self.layout_symbol_name(name, style),
+            DNode::Const(c) => self.layout_constant(*c, style),
+            DNode::Neg(inner) => {
+                let need_paren = parent_prec > P_UNARY;
+                let minus = self.glyph("−", style, FontStyle::Roman, ColorRole::Operator);
+                let inner_prec = match inner.as_ref() {
+                    DNode::Sum(_) | DNode::Neg(_) => P_UNARY + 1,
+                    _ => P_UNARY,
+                };
+                let body = self.layout_node(inner, style, inner_prec, next);
+                let combined = hbox(vec![minus, body]);
+                if need_paren {
+                    self.wrap_delims(combined, DelimKind::LParen, DelimKind::RParen, style)
+                } else {
+                    combined
+                }
+            }
+            DNode::Sum(terms) => {
+                let need_paren = parent_prec > P_SUM;
+                let fs = self.style_fs(style);
+                let sp = kern(fs * self.metrics.med_space);
+                let mut parts = Vec::with_capacity(terms.len() * 4);
+                for (idx, (sign, term)) in terms.iter().enumerate() {
+                    if idx == 0 {
+                        if *sign == Sign::Minus {
+                            parts.push(self.glyph(
+                                "−",
+                                style,
+                                FontStyle::Roman,
+                                ColorRole::Operator,
+                            ));
+                            parts.push(self.layout_node(term, style, P_UNARY, next));
+                        } else {
+                            parts.push(self.layout_node(term, style, P_SUM, next));
+                        }
+                    } else {
+                        let op_str = match sign {
+                            Sign::Plus => "+",
+                            Sign::Minus => "−",
+                        };
+                        parts.push(sp.clone());
+                        parts.push(self.glyph(
+                            op_str,
+                            style,
+                            FontStyle::Roman,
+                            ColorRole::Operator,
+                        ));
+                        parts.push(sp.clone());
+                        let rhs_prec = if *sign == Sign::Minus {
+                            P_SUM + 1
+                        } else {
+                            P_SUM
+                        };
+                        parts.push(self.layout_node(term, style, rhs_prec, next));
+                    }
+                }
+                let combined = hbox(parts);
+                if need_paren {
+                    self.wrap_delims(combined, DelimKind::LParen, DelimKind::RParen, style)
+                } else {
+                    combined
+                }
+            }
+            DNode::Product(factors) => {
+                let need_paren = parent_prec > P_PROD;
+                let fs = self.style_fs(style);
+                let thin = kern(fs * self.metrics.thin_space);
+                let med = kern(fs * self.metrics.med_space * 0.7);
+                let mut parts = Vec::with_capacity(factors.len() * 3);
+
+                for (idx, f) in factors.iter().enumerate() {
+                    if idx > 0 {
+                        let prev = &factors[idx - 1];
+                        if needs_explicit_dot(prev, f) {
+                            parts.push(med.clone());
+                            parts.push(self.glyph(
+                                "·",
+                                style,
+                                FontStyle::Roman,
+                                ColorRole::Operator,
+                            ));
+                            parts.push(med.clone());
+                        } else {
+                            parts.push(thin.clone());
+                        }
+                    }
+                    let f_prec = if idx > 0 && matches!(f, DNode::Neg(_)) {
+                        P_UNARY + 1
+                    } else {
+                        P_PROD
+                    };
+                    parts.push(self.layout_node(f, style, f_prec, next));
+                }
+                let combined = hbox(parts);
+                if need_paren {
+                    self.wrap_delims(combined, DelimKind::LParen, DelimKind::RParen, style)
+                } else {
+                    combined
+                }
+            }
+            DNode::Frac(num, den) => {
+                let frac = self.layout_fraction(num, den, style, next);
+                if parent_prec >= P_POW {
+                    self.wrap_delims(frac, DelimKind::LParen, DelimKind::RParen, style)
+                } else {
+                    frac
+                }
+            }
+            DNode::Root { index, radicand } => {
+                let rad = self.layout_radical(index.as_deref(), radicand, style, next);
+                if parent_prec > P_POW {
+                    self.wrap_delims(rad, DelimKind::LParen, DelimKind::RParen, style)
+                } else {
+                    rad
+                }
+            }
+            DNode::Pow(base, exp) => {
+                // Recognize un-simplified `x^(1/n)` lowered from `nthroot(n, x)` as a real 2D root!
+                if let DNode::Frac(num, den) = exp.as_ref()
+                    && matches!(num.as_ref(), DNode::Int(k) if k.is_one())
+                {
+                    let idx_opt = match den.as_ref() {
+                        DNode::Int(n) if *n == 2i64 => None,
+                        other => Some(other),
+                    };
+                    let rad = self.layout_radical(idx_opt, base, style, next);
+                    return if parent_prec > P_POW {
+                        self.wrap_delims(rad, DelimKind::LParen, DelimKind::RParen, style)
+                    } else {
+                        rad
+                    };
+                }
+                let pow_box = self.layout_power(base, exp, style, next);
+                if parent_prec > P_POW {
+                    self.wrap_delims(pow_box, DelimKind::LParen, DelimKind::RParen, style)
+                } else {
+                    pow_box
+                }
+            }
+            DNode::Paren(inner) => {
+                let child = self.layout_node(inner, style, 0, next);
+                self.wrap_delims(child, DelimKind::LParen, DelimKind::RParen, style)
+            }
+            DNode::Apply { name, args } => self.layout_apply(name, args, style, next),
+            DNode::Factorial(inner) => {
+                let child = self.layout_node(inner, style, P_POST, next);
+                let bang = self.glyph("!", style, FontStyle::Roman, ColorRole::Operator);
+                hbox(vec![child, bang])
+            }
+            DNode::Rel { op, lhs, rhs } => {
+                let fs = self.style_fs(style);
+                let sp = kern(fs * self.metrics.thick_space);
+                let l = self.layout_node(lhs, style, P_REL, next);
+                let r = self.layout_node(rhs, style, P_REL, next);
+                let op_sym = match op {
+                    RelOp::Eq => "=",
+                    RelOp::Ne => "≠",
+                    RelOp::Lt => "<",
+                    RelOp::Le => "≤",
+                    RelOp::Gt => ">",
+                    RelOp::Ge => "≥",
+                };
+                let op_box = self.glyph(op_sym, style, FontStyle::Roman, ColorRole::Operator);
+                hbox(vec![l, sp.clone(), op_box, sp, r])
+            }
+            DNode::Error(raw) => {
+                self.glyph(raw.clone(), style, FontStyle::Roman, ColorRole::Accent)
+            }
+        }
+    }
+
+    fn layout_symbol_name(&self, name: &str, style: MathStyle) -> MathBox {
+        // Handle explicit `base_sub` notation (e.g. `x_1`, `v_0`, `theta_2`) as real lowered
+        // subscripts, as well as Greek display aliases (`theta` -> `θ`, `alpha` -> `α`, etc.).
+        if let Some((base_raw, sub_raw)) = name.split_once('_')
+            && !base_raw.is_empty()
+            && !sub_raw.is_empty()
+            && !sub_raw.contains('_')
+        {
+            let base_disp = greek_or_ident(base_raw);
+            let base_box = self.glyph(base_disp, style, FontStyle::Italic, self.base_role);
+            let sub_style = style.script_child();
+            let sub_is_num = sub_raw.chars().all(|c| c.is_ascii_digit());
+            let sub_font = if sub_is_num {
+                FontStyle::Roman
+            } else {
+                FontStyle::Italic
+            };
+            let sub_box = self.glyph(sub_raw.to_owned(), sub_style, sub_font, self.base_role);
+            return self.attach_subscript(base_box, sub_box, style);
+        }
+
+        // Convert trailing Unicode subscript digits (e.g. `x₁`, `t₂`) into real script-sized
+        // subscripts so root labels look publication-grade!
+        if let Some(sub_start) = name.find(|c: char| ('₀'..='₉').contains(&c))
+            && sub_start > 0
+            && name[sub_start..].chars().all(|c| ('₀'..='₉').contains(&c))
+        {
+            let base_raw = &name[..sub_start];
+            let sub_ascii: String = name[sub_start..]
+                .chars()
+                .map(|c| char::from(b'0' + (c as u32 - '₀' as u32) as u8))
+                .collect();
+            let base_box = self.glyph(
+                greek_or_ident(base_raw),
+                style,
+                FontStyle::Italic,
+                self.base_role,
+            );
+            let sub_box = self.glyph(
+                sub_ascii,
+                style.script_child(),
+                FontStyle::Roman,
+                self.base_role,
+            );
+            return self.attach_subscript(base_box, sub_box, style);
+        }
+
+        let disp = greek_or_ident(name);
+        self.glyph(disp, style, FontStyle::Italic, self.base_role)
+    }
+
+    fn layout_constant(&self, c: Constant, style: MathStyle) -> MathBox {
+        match c {
+            Constant::Pi => self.glyph("π", style, FontStyle::Roman, self.base_role),
+            Constant::E => self.glyph("e", style, FontStyle::Italic, self.base_role),
+            Constant::I => self.glyph("i", style, FontStyle::Italic, self.base_role),
+            Constant::EulerGamma => self.glyph("γ", style, FontStyle::Italic, self.base_role),
+            Constant::Infinity => self.glyph("∞", style, FontStyle::Roman, self.base_role),
+            Constant::Undefined => {
+                self.glyph("undefined", style, FontStyle::Roman, ColorRole::Accent)
+            }
+        }
+    }
+
+    /// `TeX` Appendix G Rule 15 stacked fraction layout:
+    /// - Numerator and denominator are laid out in `style.fraction_child()`,
+    /// - Horizontal bar (`RuleRect`) sits cleanly centered on `axis_height`,
+    /// - Strict vertical separation guarantees `num_bottom < rule_top` and `rule_bottom < den_top`.
+    fn layout_fraction(&self, num: &DNode, den: &DNode, style: MathStyle, depth: u32) -> MathBox {
+        let fs = self.style_fs(style);
+        let child_style = style.fraction_child();
+
+        let num_box = self.layout_node(num, child_style, 0, depth);
+        let den_box = self.layout_node(den, child_style, 0, depth);
+
+        let axis = fs * self.metrics.axis_height;
+        let rule_h = (fs * self.metrics.fraction_rule_thickness).max(1.0);
+        let gap = (fs * self.metrics.fraction_gap_min).max(1.5);
+        let pad_x = fs * self.metrics.fraction_padding_x;
+
+        // Distance of numerator baseline above outer baseline.
+        let min_num_shift = axis + 0.5 * rule_h + gap + num_box.descent;
+        let num_shift = (fs * self.metrics.fraction_num_shift_up).max(min_num_shift);
+
+        // Distance of denominator baseline below outer baseline.
+        let min_den_shift = (0.5 * rule_h + gap + den_box.ascent) - axis;
+        let den_shift = (fs * self.metrics.fraction_den_shift_down).max(min_den_shift);
+
+        let ascent = (num_shift + num_box.ascent).max(axis + 0.5 * rule_h);
+        let descent = (den_shift + den_box.descent).max((0.5 * rule_h - axis).max(0.0));
+
+        let inner_w = num_box.width.max(den_box.width);
+        let bar_w = inner_w + 2.0 * pad_x;
+        let outer_pad = fs * 0.08;
+        let total_w = bar_w + 2.0 * outer_pad;
+
+        let num_x = outer_pad + (bar_w - num_box.width) * 0.5;
+        let den_x = outer_pad + (bar_w - den_box.width) * 0.5;
+
+        // Baseline of outer box sits at `y = ascent`.
+        let num_y_top = (ascent - num_shift) - num_box.ascent;
+        let den_y_top = (ascent + den_shift) - den_box.ascent;
+        let rule_y_top = ascent - axis - 0.5 * rule_h;
+
+        let mut items = Vec::with_capacity(num_box.items.len() + den_box.items.len() + 1);
+        for mut it in num_box.items {
+            it.translate(num_x, num_y_top);
+            items.push(it);
+        }
+        items.push(LayoutItem::RuleRect {
+            x: outer_pad,
+            y: rule_y_top,
+            width: bar_w,
+            height: rule_h,
+            role: ColorRole::Operator,
+        });
+        for mut it in den_box.items {
+            it.translate(den_x, den_y_top);
+            items.push(it);
+        }
+
+        MathBox {
+            width: total_w,
+            ascent,
+            descent,
+            items,
+        }
+    }
+
+    /// `TeX` Appendix G Rule 11 radical layout (`√radicand` and `ⁿ√radicand`):
+    /// - Draws a crisp vector hook (`RadicalPath`) whose bottom tip reaches the radicand's full
+    ///   depth and whose diagonal stroke rises cleanly to the overbar (`RuleRect`) spanning the
+    ///   full radicand width,
+    /// - Optional index `n` is tucked above the left hook in `ScriptScript` style.
+    fn layout_radical(
+        &self,
+        index: Option<&DNode>,
+        radicand: &DNode,
+        style: MathStyle,
+        depth: u32,
+    ) -> MathBox {
+        let fs = self.style_fs(style);
+        let rad_box = self.layout_node(radicand, style, 0, depth);
+
+        let rule_h = (fs * self.metrics.radical_rule_thickness).max(1.0);
+        let v_gap = (fs * self.metrics.radical_vertical_gap).max(1.5);
+        let extra_asc = (fs * self.metrics.radical_extra_ascender).max(1.0);
+        let rad_pad_l = fs * 0.10;
+        let rad_pad_r = fs * 0.14;
+
+        let hook_w = (fs * 0.62).max(8.0);
+        let overbar_y_above_base = rad_box.ascent + v_gap + rule_h;
+
+        let idx_box = index.map(|idx| self.layout_node(idx, MathStyle::ScriptScript, 0, depth));
+        let idx_kern_x = idx_box
+            .as_ref()
+            .map_or(0.0, |ib| (ib.width - hook_w * 0.35).max(0.0) + fs * 0.04);
+
+        let base_ascent = overbar_y_above_base + extra_asc;
+        let base_descent = rad_box.descent + fs * 0.04;
+
+        // If the optional root index rises taller than the overbar, raise total ascent cleanly.
+        let idx_raise_from_bottom = (base_ascent + base_descent) * 0.56;
+        let idx_top_above_base = idx_box.as_ref().map_or(0.0, |ib| {
+            (idx_raise_from_bottom - base_descent) + ib.height() + fs * 0.04
+        });
+        let ascent = base_ascent.max(idx_top_above_base);
+        let descent = base_descent;
+
+        let overbar_y = ascent - overbar_y_above_base;
+        let hook_left = idx_kern_x;
+        let hook_right = hook_left + hook_w;
+        let rad_x = hook_right + rad_pad_l;
+        let rad_y_top = ascent - rad_box.ascent;
+        let overbar_end_x = rad_x + rad_box.width + rad_pad_r;
+        let total_w = overbar_end_x + fs * 0.05;
+
+        // Vector radical hook geometry (`M -> tick -> dip -> peak`):
+        let box_bot = ascent + descent - rule_h * 0.5;
+        let mid_y = overbar_y + (box_bot - overbar_y) * 0.56;
+        let peak_y = overbar_y + rule_h * 0.5;
+        let points = vec![
+            [hook_left + hook_w * 0.04, mid_y + fs * 0.06],
+            [hook_left + hook_w * 0.24, mid_y],
+            [hook_left + hook_w * 0.52, box_bot],
+            [hook_right, peak_y],
+        ];
+
+        let mut items = Vec::with_capacity(
+            rad_box.items.len() + idx_box.as_ref().map_or(0, |b| b.items.len()) + 2,
+        );
+
+        if let Some(ib) = idx_box {
+            let ix = (hook_left + hook_w * 0.32 - ib.width).max(0.0);
+            let iy = (mid_y - ib.height() - fs * 0.08).max(0.0);
+            for mut it in ib.items {
+                it.translate(ix, iy);
+                items.push(it);
+            }
+        }
+
+        items.push(LayoutItem::RadicalPath {
+            points,
+            stroke_width: rule_h,
+            role: ColorRole::Operator,
+        });
+        items.push(LayoutItem::RuleRect {
+            x: hook_right - rule_h * 0.4,
+            y: overbar_y,
+            width: (overbar_end_x - hook_right + rule_h * 0.4).max(1.0),
+            height: rule_h,
+            role: ColorRole::Operator,
+        });
+
+        for mut it in rad_box.items {
+            it.translate(rad_x, rad_y_top);
+            items.push(it);
+        }
+
+        MathBox {
+            width: total_w,
+            ascent,
+            descent,
+            items,
+        }
+    }
+
+    /// `TeX` Appendix G Rule 18 superscript layout (`base^exp`).
+    fn layout_power(&self, base: &DNode, exp: &DNode, style: MathStyle, depth: u32) -> MathBox {
+        let fs = self.style_fs(style);
+        let base_box = self.layout_node(base, style, P_POW + 1, depth);
+        let exp_box = self.layout_node(exp, style.script_child(), 0, depth);
+
+        // Shift superscript baseline upward enough to clear tall bases (e.g. fractions or nested powers).
+        let base_shift = fs * self.metrics.sup_shift_up;
+        let tall_shift = (base_box.ascent - fs * 0.28).max(0.0) + exp_box.descent;
+        let sup_shift = base_shift.max(tall_shift);
+
+        let ascent = base_box.ascent.max(sup_shift + exp_box.ascent);
+        let descent = base_box.descent;
+        let gap_x = fs * 0.04;
+        let exp_x = base_box.width + gap_x;
+        let total_w = exp_x + exp_box.width + fs * 0.04;
+
+        let base_y_top = ascent - base_box.ascent;
+        let exp_y_top = (ascent - sup_shift) - exp_box.ascent;
+
+        let mut items = Vec::with_capacity(base_box.items.len() + exp_box.items.len());
+        for mut it in base_box.items {
+            it.translate(0.0, base_y_top);
+            items.push(it);
+        }
+        for mut it in exp_box.items {
+            it.translate(exp_x, exp_y_top);
+            items.push(it);
+        }
+
+        MathBox {
+            width: total_w,
+            ascent,
+            descent,
+            items,
+        }
+    }
+
+    fn attach_subscript(&self, base_box: MathBox, sub_box: MathBox, style: MathStyle) -> MathBox {
+        let fs = self.style_fs(style);
+        let sub_shift = (fs * self.metrics.sub_shift_down).max(base_box.descent + fs * 0.06);
+        let ascent = base_box.ascent.max((sub_box.ascent - sub_shift).max(0.0));
+        let descent = base_box.descent.max(sub_shift + sub_box.descent);
+
+        let sub_x = base_box.width + fs * 0.02;
+        let total_w = sub_x + sub_box.width + fs * 0.04;
+
+        let base_y_top = ascent - base_box.ascent;
+        let sub_y_top = (ascent + sub_shift) - sub_box.ascent;
+
+        let mut items = Vec::with_capacity(base_box.items.len() + sub_box.items.len());
+        for mut it in base_box.items {
+            it.translate(0.0, base_y_top);
+            items.push(it);
+        }
+        for mut it in sub_box.items {
+            it.translate(sub_x, sub_y_top);
+            items.push(it);
+        }
+
+        MathBox {
+            width: total_w,
+            ascent,
+            descent,
+            items,
+        }
+    }
+
+    fn layout_apply(&self, name: &str, args: &[DNode], style: MathStyle, depth: u32) -> MathBox {
+        // First-class 2D absolute value `|x|` with auto-stretching vertical bars!
+        if name.eq_ignore_ascii_case("abs") && args.len() == 1 {
+            let inner = self.layout_node(&args[0], style, 0, depth);
+            return self.wrap_delims(inner, DelimKind::Pipe, DelimKind::Pipe, style);
+        }
+        // Handle `log(b, x)` as `log_b(x)` with true 2D subscript base!
+        if name.eq_ignore_ascii_case("log") && args.len() == 2 {
+            let log_box = self.glyph("log", style, FontStyle::Roman, self.base_role);
+            let base_box = self.layout_node(&args[0], style.script_child(), 0, depth);
+            let head = self.attach_subscript(log_box, base_box, style);
+            let arg_box = self.layout_node(&args[1], style, 0, depth);
+            let wrapped = self.wrap_delims(arg_box, DelimKind::LParen, DelimKind::RParen, style);
+            return hbox(vec![head, wrapped]);
+        }
+
+        // Standard upright Roman mathematical operator names (`sin`, `cos`, `ln`, `diff`, `solve`, ...)
+        let fn_style = if is_roman_operator_name(name) {
+            FontStyle::Roman
+        } else {
+            FontStyle::Italic
+        };
+        let fn_box = self.glyph(name.to_owned(), style, fn_style, self.base_role);
+
+        let fs = self.style_fs(style);
+        let mut arg_parts = Vec::with_capacity(args.len() * 3);
+        for (idx, arg) in args.iter().enumerate() {
+            if idx > 0 {
+                arg_parts.push(self.glyph(",", style, FontStyle::Roman, ColorRole::Operator));
+                arg_parts.push(kern(fs * self.metrics.thin_space));
+            }
+            arg_parts.push(self.layout_node(arg, style, 0, depth));
+        }
+        let inner = hbox(arg_parts);
+        let wrapped = self.wrap_delims(inner, DelimKind::LParen, DelimKind::RParen, style);
+        hbox(vec![fn_box, wrapped])
+    }
+
+    /// Wraps `inner` with matching left and right delimiters that automatically stretch to at
+    /// least `inner.height()` (and stay symmetric about the math axis for tall fractions/radicals).
+    fn wrap_delims(
+        &self,
+        inner: MathBox,
+        left: DelimKind,
+        right: DelimKind,
+        style: MathStyle,
+    ) -> MathBox {
+        let fs = self.style_fs(style);
+        let axis = fs * self.metrics.axis_height;
+        let min_asc = self.metrics.run_ascent(fs);
+        let min_desc = self.metrics.run_descent(fs);
+
+        let pad_y = fs * 0.06;
+        let raw_asc = inner.ascent.max(min_asc) + pad_y;
+        let raw_desc = inner.descent.max(min_desc) + pad_y;
+
+        // Keep stretchy delimiters balanced around the mathematical axis when enclosing tall boxes.
+        let half_above = (raw_asc - axis).max(0.0);
+        let half_below = raw_desc + axis;
+        let sym_half = half_above.max(half_below);
+        let (ascent, descent) = if inner.height() > fs * 1.25 {
+            (axis + sym_half, (sym_half - axis).max(raw_desc))
+        } else {
+            (raw_asc, raw_desc)
+        };
+
+        let delim_h = (ascent + descent).max(inner.height()).max(fs);
+        let stroke_w = (fs * self.metrics.fraction_rule_thickness).max(1.1);
+        let delim_w = match left {
+            DelimKind::Pipe => (fs * 0.24).max(4.0),
+            DelimKind::LParen | DelimKind::RParen | DelimKind::LBracket | DelimKind::RBracket => {
+                (fs * 0.34 + (delim_h - fs).max(0.0) * 0.06).clamp(fs * 0.32, fs * 0.58)
+            }
+        };
+        let inner_pad = fs * 0.06;
+
+        let inner_x = delim_w + inner_pad;
+        let right_x = inner_x + inner.width + inner_pad;
+        let total_w = right_x + delim_w;
+        let inner_y_top = ascent - inner.ascent;
+
+        let mut items = Vec::with_capacity(inner.items.len() + 2);
+        items.push(LayoutItem::StretchyDelim {
+            kind: left,
+            x: 0.0,
+            y: 0.0,
+            width: delim_w,
+            height: delim_h,
+            stroke_width: stroke_w,
+            role: ColorRole::Operator,
+        });
+        for mut it in inner.items {
+            it.translate(inner_x, inner_y_top);
+            items.push(it);
+        }
+        items.push(LayoutItem::StretchyDelim {
+            kind: right,
+            x: right_x,
+            y: 0.0,
+            width: delim_w,
+            height: delim_h,
+            stroke_width: stroke_w,
+            role: ColorRole::Operator,
+        });
+
+        MathBox {
+            width: total_w,
+            ascent,
+            descent,
+            items,
+        }
+    }
+}
+
+/// Inserts U+2009 THIN SPACE thousands grouping for integers longer than 12 digits (ADR-0008 §1.3).
+fn format_grouped_integer(raw: &str) -> String {
+    let (neg, digits) = if let Some(rest) = raw.strip_prefix('-') {
+        (true, rest)
+    } else {
+        (false, raw)
+    };
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    if neg {
+        out.push('−');
+    }
+    if digits.len() > 12 {
+        let len = digits.len();
+        for (i, ch) in digits.chars().enumerate() {
+            if i > 0 && (len - i) % 3 == 0 {
+                out.push('\u{2009}');
+            }
+            out.push(ch);
+        }
+    } else {
+        out.push_str(digits);
+    }
+    out
+}
+
+/// Decides when to insert an explicit center dot `·` between adjacent product factors (`2 · 3`,
+/// `x · 2`, `2 · 3^x`) versus clean implicit juxtaposition (`2x`, `2√2`, `3x² sin(x)`).
+fn needs_explicit_dot(prev: &DNode, next: &DNode) -> bool {
+    let next_starts_with_num = matches!(
+        next,
+        DNode::Int(_) | DNode::Rat(_) | DNode::Decimal(_) | DNode::Frac(_, _)
+    ) || matches!(
+        next,
+        DNode::Pow(base, _) if matches!(base.as_ref(), DNode::Int(_) | DNode::Rat(_) | DNode::Decimal(_))
+    );
+    if next_starts_with_num {
+        return true;
+    }
+    matches!(prev, DNode::Apply { .. })
+        && matches!(next, DNode::Sym(_) | DNode::Const(_) | DNode::Apply { .. })
+}
+
+fn is_roman_operator_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sin"
+            | "cos"
+            | "tan"
+            | "cot"
+            | "sec"
+            | "csc"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "ln"
+            | "log"
+            | "exp"
+            | "min"
+            | "max"
+            | "gcd"
+            | "lcm"
+            | "det"
+            | "lim"
+            | "diff"
+            | "solve"
+            | "expand"
+            | "simplify"
+            | "factor"
+            | "sqrt"
+            | "cbrt"
+            | "nthroot"
+    )
+}
+
+fn greek_or_ident(name: &str) -> String {
+    match name {
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "epsilon" => "ε",
+        "zeta" => "ζ",
+        "eta" => "η",
+        "theta" => "θ",
+        "iota" => "ι",
+        "kappa" => "κ",
+        "lambda" => "λ",
+        "mu" => "μ",
+        "nu" => "ν",
+        "xi" => "ξ",
+        "pi" => "π",
+        "rho" => "ρ",
+        "sigma" => "σ",
+        "tau" => "τ",
+        "upsilon" => "υ",
+        "phi" => "φ",
+        "chi" => "χ",
+        "psi" => "ψ",
+        "omega" => "ω",
+        "Delta" => "Δ",
+        "Gamma" => "Γ",
+        "Theta" => "Θ",
+        "Lambda" => "Λ",
+        "Pi" => "Π",
+        "Sigma" => "Σ",
+        "Phi" => "Φ",
+        "Psi" => "Ψ",
+        "Omega" => "Ω",
+        other => other,
+    }
+    .to_owned()
+}

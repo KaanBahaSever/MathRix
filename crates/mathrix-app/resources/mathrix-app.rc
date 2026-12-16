@@ -1,0 +1,2 @@
+// Win32 executable & native window icon resource (#1 matches gpui_platform_windows::load_icon).
+1 ICON "mathrix-icon.ico"
