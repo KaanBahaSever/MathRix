@@ -239,7 +239,15 @@ fn display_mul(
             }
             Node::Pow(base, exp) => {
                 if let Some(pos_exp) = positive_negation_of_exp(arena, *exp) {
-                    den_factors.push(display_pow_positive_exp(arena, syms, *base, pos_exp, opts));
+                    match display_pow_positive_exp(arena, syms, *base, pos_exp, opts) {
+                        DNode::Neg(inner) => {
+                            negative = !negative;
+                            if !matches!(inner.as_ref(), DNode::Int(i) if i.is_one()) {
+                                den_factors.push(*inner);
+                            }
+                        }
+                        other => den_factors.push(other),
+                    }
                 } else {
                     num_factors.push(display_pow(arena, syms, *base, *exp, opts));
                 }
@@ -262,7 +270,7 @@ fn display_mul(
         DNode::Frac(Box::new(num), Box::new(den))
     };
 
-    if negative {
+    if negative && !matches!(&body, DNode::Int(i) if i.is_zero()) {
         DNode::Neg(Box::new(body))
     } else {
         body

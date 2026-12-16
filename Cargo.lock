@@ -2839,10 +2839,13 @@ dependencies = [
  "gpui_platform",
  "mathrix-classify",
  "mathrix-ir",
+ "mathrix-mcp",
+ "mathrix-plot",
  "mathrix-proto",
  "mathrix-syntax",
  "mathrix-theme",
  "mathrix-worker",
+ "serde_json",
  "toml 0.8.23",
 ]
 
@@ -2856,6 +2859,7 @@ dependencies = [
  "mathrix-simplify",
  "mathrix-steps",
  "mathrix-syntax",
+ "proptest",
  "rustc-hash 2.1.5",
  "smallvec",
 ]
@@ -2873,9 +2877,21 @@ name = "mathrix-cli"
 version = "0.1.0-alpha.0"
 dependencies = [
  "clap",
+ "mathrix-mcp",
  "mathrix-proto",
  "mathrix-worker",
  "serde_json",
+]
+
+[[package]]
+name = "mathrix-eval-vm"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-ir",
+ "mathrix-num",
+ "mathrix-syntax",
+ "proptest",
+ "thiserror",
 ]
 
 [[package]]
@@ -2889,6 +2905,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathrix-mcp"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-proto",
+ "mathrix-worker",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "mathrix-num"
 version = "0.1.0-alpha.0"
 dependencies = [
@@ -2897,6 +2925,18 @@ dependencies = [
  "dashu-ratio",
  "proptest",
  "thiserror",
+]
+
+[[package]]
+name = "mathrix-plot"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "gpui",
+ "mathrix-eval-vm",
+ "mathrix-ir",
+ "mathrix-proto",
+ "mathrix-syntax",
+ "mathrix-theme",
 ]
 
 [[package]]
@@ -2926,6 +2966,21 @@ dependencies = [
  "mathrix-ir",
  "mathrix-num",
  "mathrix-rules",
+ "mathrix-steps",
+ "mathrix-syntax",
+ "proptest",
+ "rustc-hash 2.1.5",
+ "smallvec",
+]
+
+[[package]]
+name = "mathrix-solve"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-ir",
+ "mathrix-num",
+ "mathrix-rules",
+ "mathrix-simplify",
  "mathrix-steps",
  "mathrix-syntax",
  "proptest",
@@ -2973,6 +3028,7 @@ dependencies = [
  "mathrix-proto",
  "mathrix-rules",
  "mathrix-simplify",
+ "mathrix-solve",
  "mathrix-steps",
  "mathrix-syntax",
  "rustc-hash 2.1.5",

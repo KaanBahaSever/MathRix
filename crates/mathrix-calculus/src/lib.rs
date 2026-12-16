@@ -12,7 +12,9 @@
 //! - First-class polar tangent slope via [`polar_slope`]:
 //!   `dy/dx = (r'(θ)·sin(θ) + r(θ)·cos(θ)) / (r'(θ)·cos(θ) - r(θ)·sin(θ))`.
 
-use mathrix_ir::{Arena, BuiltinFn, Constant, ExprId, Func, Interrupted, Node, SymbolId};
+use mathrix_ir::{
+    AngleMode, Arena, BuiltinFn, Constant, ExprId, Func, Interrupted, Node, RelOp, SymbolId,
+};
 use mathrix_num::{Integer, Rational};
 use mathrix_rules::RewriteCtx;
 use mathrix_simplify::{SimplifyGoal, simplify};
@@ -165,11 +167,11 @@ pub fn eval_diff_calls(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId,
     }
 }
 
-/// Computes the exact polar tangent slope `dy/dx` for a polar curve `r = r_of_theta(theta)`:
+/// Computes the exact polar tangent slope `dy/dx` for a polar curve `r = r_of_theta(theta)`.
 ///
-/// ```text
-/// dy/dx = (r'(θ)·sin(θ) + r(θ)·cos(θ)) / (r'(θ)·cos(θ) - r(θ)·sin(θ))
-/// ```
+/// - In [`AngleMode::Radian`]: `dy/dx = (r'(θ)·sin(θ) + r(θ)·cos(θ)) / (r'(θ)·cos(θ) - r(θ)·sin(θ))`.
+/// - In [`AngleMode::Degree`]: `x(θ) = r(θ)·cos(kθ)`, `y(θ) = r(θ)·sin(kθ)` with `k = π/180`, so
+///   `dy/dx = (r'(θ)·sin(kθ) + k·r(θ)·cos(kθ)) / (r'(θ)·cos(kθ) - k·r(θ)·sin(kθ))`.
 ///
 /// Post-simplifies via [`SimplifyGoal::Auto`].
 pub fn polar_slope(
@@ -181,15 +183,30 @@ pub fn polar_slope(
     let theta_expr = rcx.arena.sym(theta)?;
     let r_prime = diff(rcx, r_of_theta, theta)?;
 
-    let sin_t = rcx.arena.apply_builtin(BuiltinFn::Sin, vec![theta_expr])?;
-    let cos_t = rcx.arena.apply_builtin(BuiltinFn::Cos, vec![theta_expr])?;
+    let (sin_t, cos_t, num_b, den_b) = if rcx.ctx.angle == AngleMode::Degree {
+        let deg_rat = rcx
+            .arena
+            .rat(Rational::from_i64_pair(1, 180).expect("1/180 is valid"))?;
+        let pi = rcx.arena.constant(Constant::Pi)?;
+        let deg_factor = rcx.arena.mul(vec![deg_rat, pi])?;
+        let theta_rad = rcx.arena.mul(vec![theta_expr, deg_factor])?;
+        let sin_t = rcx.arena.apply_builtin(BuiltinFn::Sin, vec![theta_rad])?;
+        let cos_t = rcx.arena.apply_builtin(BuiltinFn::Cos, vec![theta_rad])?;
+        let num_b = rcx.arena.mul(vec![r_of_theta, deg_factor, cos_t])?;
+        let den_b = rcx.arena.mul(vec![r_of_theta, deg_factor, sin_t])?;
+        (sin_t, cos_t, num_b, den_b)
+    } else {
+        let sin_t = rcx.arena.apply_builtin(BuiltinFn::Sin, vec![theta_expr])?;
+        let cos_t = rcx.arena.apply_builtin(BuiltinFn::Cos, vec![theta_expr])?;
+        let num_b = rcx.arena.mul(vec![r_of_theta, cos_t])?;
+        let den_b = rcx.arena.mul(vec![r_of_theta, sin_t])?;
+        (sin_t, cos_t, num_b, den_b)
+    };
 
     let num_a = rcx.arena.mul(vec![r_prime, sin_t])?;
-    let num_b = rcx.arena.mul(vec![r_of_theta, cos_t])?;
     let numer = rcx.arena.add(vec![num_a, num_b])?;
 
     let den_a = rcx.arena.mul(vec![r_prime, cos_t])?;
-    let den_b = rcx.arena.mul(vec![r_of_theta, sin_t])?;
     let denom = rcx.arena.sub(den_a, den_b)?;
 
     let raw_slope = rcx.arena.div(numer, denom)?;
@@ -474,14 +491,15 @@ fn diff_rec(
         Node::Pow(base, exp) => diff_pow(rcx, expr, base, exp, var, var_expr),
         // 6. Built-in function rules + chain rule.
         Node::Apply(Func::Builtin(bf), args) => diff_builtin(rcx, expr, bf, &args, var, var_expr),
-        // 7. Relations differentiate both sides.
-        Node::Rel(op, lhs, rhs) => {
+        // 7. Equalities differentiate both sides; inequalities and uninterpreted user functions
+        //    stay honestly symbolic (`diff(f(x) <= g(x), x)` does NOT preserve the inequality).
+        Node::Rel(RelOp::Eq, lhs, rhs) => {
             let dl = diff_rec(rcx, lhs, var, var_expr)?;
             let dr = diff_rec(rcx, rhs, var, var_expr)?;
-            rcx.arena.rel(op, dl, dr)
+            rcx.arena.rel(RelOp::Eq, dl, dr)
         }
-        // 8. Uninterpreted user functions remain honestly symbolic: diff(f(x), x).
-        Node::Apply(Func::User(_), _)
+        Node::Rel(_, _, _)
+        | Node::Apply(Func::User(_), _)
         | Node::Symbol(_)
         | Node::Integer(_)
         | Node::Rational(_)
@@ -916,6 +934,7 @@ mod tests {
     use mathrix_simplify::eval_ball;
     use mathrix_steps::{Lang, Localizer, NoopSink, TraceSink};
     use mathrix_syntax::{ParseConfig, parse, print_code};
+    use proptest::prelude::*;
     use rustc_hash::FxHashMap;
 
     use super::*;
@@ -1242,5 +1261,285 @@ mod tests {
             val.add(&Ball::one(), prec).contains_zero(),
             "circle polar slope at pi/4 must equal -1, got {val:?}"
         );
+    }
+
+    #[test]
+    fn audit_regressions_inequality_diff_and_degree_polar_slope() {
+        // #11: Differentiating an inequality MUST stay honestly symbolic (NEVER `cos(x) <= 0`)!
+        for ineq in ["sin(x) <= 1", "x^2 > 0", "x < 5", "x >= 1", "x != 0"] {
+            let (arena, syms, _, out, _) = diff_expr(ineq, "x", AngleMode::Radian);
+            let code = print_code(&to_display(&arena, &syms, out, &DisplayOptions::default()));
+            assert!(
+                code.starts_with("diff("),
+                "inequality `{ineq}` must stay symbolic under diff, got `{code}`"
+            );
+        }
+        // Equality still differentiates both sides cleanly.
+        let (arena, syms, _, out_eq, _) = diff_expr("x^2 = 4", "x", AngleMode::Radian);
+        let code_eq = print_code(&to_display(
+            &arena,
+            &syms,
+            out_eq,
+            &DisplayOptions::default(),
+        ));
+        assert_eq!(code_eq, "2*x = 0");
+
+        // #13: Degree-mode `polar_slope` matches parametric `(y(θ+h)-y(θ-h))/(x(θ+h)-x(θ-h))`!
+        for (src, deg_val) in [
+            ("1 + cos(theta)", 30i64),
+            ("1 + cos(theta)", 60),
+            ("theta", 45),
+            ("2 + sin(2*theta)", 30),
+        ] {
+            let mut syms = SymbolTable::new();
+            let mut arena = Arena::default();
+            let ctx = EvalContext {
+                angle: AngleMode::Degree,
+                ..EvalContext::default()
+            };
+            let parsed = parse(src, &ParseConfig::default());
+            let r_expr = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+            let theta = syms.intern("theta");
+            let budget = Budget::default();
+            let cancel = CancelToken::new();
+            let mut sink = NoopSink;
+            let slope = {
+                let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+                polar_slope(&mut rcx, r_expr, theta).unwrap()
+            };
+            assert_polar_slope_matches_parametric(&arena, r_expr, slope, theta, deg_val, true);
+        }
+    }
+
+    fn assert_polar_slope_matches_parametric(
+        arena: &Arena,
+        r_expr: ExprId,
+        slope_expr: ExprId,
+        theta: SymbolId,
+        t_num: i64,
+        degree_mode: bool,
+    ) {
+        let prec = Precision::clamped(160);
+        let t0 = Ball::from_i64(t_num);
+        let h = Ball::from_rational(&Rational::from_i64_pair(1, 1_000_000).unwrap(), prec);
+        let deg_k = if degree_mode {
+            Ball::pi(prec).div(&Ball::from_i64(180), prec).unwrap()
+        } else {
+            Ball::one()
+        };
+
+        let mut env0 = FxHashMap::default();
+        env0.insert(theta, t0.clone());
+        let Some(exact_slope) = eval_ball(arena, slope_expr, &env0, prec) else {
+            return;
+        };
+        if !exact_slope.is_finite() {
+            return;
+        }
+
+        let tp = t0.add(&h, prec);
+        let tm = t0.sub(&h, prec);
+        let mut env_p = FxHashMap::default();
+        env_p.insert(theta, tp.clone());
+        let mut env_m = FxHashMap::default();
+        env_m.insert(theta, tm.clone());
+        let (Some(rp), Some(rm)) = (
+            eval_ball(arena, r_expr, &env_p, prec),
+            eval_ball(arena, r_expr, &env_m, prec),
+        ) else {
+            return;
+        };
+        let ang_p = tp.mul(&deg_k, prec);
+        let ang_m = tm.mul(&deg_k, prec);
+        let xp = rp.mul(&ang_p.cos(prec), prec);
+        let xm = rm.mul(&ang_m.cos(prec), prec);
+        let yp = rp.mul(&ang_p.sin(prec), prec);
+        let ym = rm.mul(&ang_m.sin(prec), prec);
+
+        let dx = xp.sub(&xm, prec);
+        let dy = yp.sub(&ym, prec);
+        let Some(approx) = dy.div(&dx, prec) else {
+            return;
+        };
+        if !approx.is_finite() {
+            return;
+        }
+        let err = exact_slope.sub(&approx, prec).abs();
+        let tol = Ball::from_rational(&Rational::from_i64_pair(1, 1_000).unwrap(), prec)
+            .mul(&Ball::one().add(&exact_slope.abs(), prec), prec);
+        assert!(
+            err.sub(&tol, prec).is_strictly_negative(),
+            "polar_slope mismatch (deg={degree_mode}, t={t_num}): exact={exact_slope:?}, approx={approx:?}"
+        );
+    }
+
+    #[derive(Clone, Debug)]
+    enum GenDiffExpr {
+        Const(i8),
+        Var,
+        Add(Box<GenDiffExpr>, Box<GenDiffExpr>),
+        Sub(Box<GenDiffExpr>, Box<GenDiffExpr>),
+        Mul(Box<GenDiffExpr>, Box<GenDiffExpr>),
+        Div(Box<GenDiffExpr>, Box<GenDiffExpr>),
+        Sin(Box<GenDiffExpr>),
+        Cos(Box<GenDiffExpr>),
+        Exp(Box<GenDiffExpr>),
+        LnPos(Box<GenDiffExpr>),
+        SqrtPos(Box<GenDiffExpr>),
+        Log10Pos(Box<GenDiffExpr>),
+        PowInt(Box<GenDiffExpr>, i8),
+    }
+
+    impl GenDiffExpr {
+        fn to_code(&self, var: &str) -> String {
+            match self {
+                Self::Const(c) => format!("({c})"),
+                Self::Var => var.to_owned(),
+                Self::Add(a, b) => format!("({} + {})", a.to_code(var), b.to_code(var)),
+                Self::Sub(a, b) => format!("({} - {})", a.to_code(var), b.to_code(var)),
+                Self::Mul(a, b) => format!("({} * {})", a.to_code(var), b.to_code(var)),
+                Self::Div(a, b) => format!("({}) / (({})^2 + 2)", a.to_code(var), b.to_code(var)),
+                Self::Sin(a) => format!("sin({})", a.to_code(var)),
+                Self::Cos(a) => format!("cos({})", a.to_code(var)),
+                Self::Exp(a) => format!("exp(({}) / 12)", a.to_code(var)),
+                Self::LnPos(a) => format!("ln(({})^2 + 2)", a.to_code(var)),
+                Self::SqrtPos(a) => format!("sqrt(({})^2 + 2)", a.to_code(var)),
+                Self::Log10Pos(a) => format!("log(({})^2 + 2)", a.to_code(var)),
+                Self::PowInt(a, k) => format!("({})^({k})", a.to_code(var)),
+            }
+        }
+    }
+
+    fn arb_diff_expr() -> impl Strategy<Value = GenDiffExpr> {
+        let leaf = prop_oneof![
+            (-4i8..=4).prop_map(GenDiffExpr::Const),
+            Just(GenDiffExpr::Var)
+        ];
+        leaf.prop_recursive(3, 14, 2, |inner| {
+            prop_oneof![
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| GenDiffExpr::Add(Box::new(a), Box::new(b))),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| GenDiffExpr::Sub(Box::new(a), Box::new(b))),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| GenDiffExpr::Mul(Box::new(a), Box::new(b))),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| GenDiffExpr::Div(Box::new(a), Box::new(b))),
+                inner.clone().prop_map(|a| GenDiffExpr::Sin(Box::new(a))),
+                inner.clone().prop_map(|a| GenDiffExpr::Cos(Box::new(a))),
+                inner.clone().prop_map(|a| GenDiffExpr::Exp(Box::new(a))),
+                inner.clone().prop_map(|a| GenDiffExpr::LnPos(Box::new(a))),
+                inner
+                    .clone()
+                    .prop_map(|a| GenDiffExpr::SqrtPos(Box::new(a))),
+                inner
+                    .clone()
+                    .prop_map(|a| GenDiffExpr::Log10Pos(Box::new(a))),
+                (inner, 1i8..=3).prop_map(|(a, k)| GenDiffExpr::PowInt(Box::new(a), k)),
+            ]
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// 512 randomized symbolic differentiation cases across both `Radian` and `Degree` modes
+        /// verified against 160-bit Ball central difference!
+        #[test]
+        fn prop_random_diff_matches_ball_central_difference(
+            expr in arb_diff_expr(),
+            deg in any::<bool>(),
+            x0 in prop_oneof![Just(1i64), Just(2), Just(-1), Just(3)],
+        ) {
+            let angle = if deg { AngleMode::Degree } else { AngleMode::Radian };
+            let code = expr.to_code("x");
+            let mut syms = SymbolTable::new();
+            let mut arena = Arena::default();
+            let ctx = EvalContext {
+                angle,
+                ..EvalContext::default()
+            };
+            let parsed = parse(&code, &ParseConfig::default());
+            let f_id = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+            let x_sym = syms.intern("x");
+            let budget = Budget::default();
+            let cancel = CancelToken::new();
+            let mut sink = NoopSink;
+            let df_id = {
+                let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+                let Ok(res) = diff(&mut rcx, f_id, x_sym) else {
+                    return Ok(());
+                };
+                res
+            };
+
+            let prec = Precision::clamped(160);
+            let pt = Ball::from_i64(x0);
+            let h = Ball::from_rational(&Rational::from_i64_pair(1, 1_000_000).unwrap(), prec);
+            let two_h = h.mul(&Ball::from_i64(2), prec);
+
+            let mut env0 = FxHashMap::default();
+            env0.insert(x_sym, pt.clone());
+            let mut env_p = FxHashMap::default();
+            env_p.insert(x_sym, pt.add(&h, prec));
+            let mut env_m = FxHashMap::default();
+            env_m.insert(x_sym, pt.sub(&h, prec));
+
+            if let (Some(exact), Some(fp), Some(fm)) = (
+                eval_ball(&arena, df_id, &env0, prec),
+                eval_ball(&arena, f_id, &env_p, prec),
+                eval_ball(&arena, f_id, &env_m, prec),
+            ) && exact.is_finite()
+                && fp.is_finite()
+                && fm.is_finite()
+                && let Some(approx) = fp.sub(&fm, prec).div(&two_h, prec)
+                && approx.is_finite()
+            {
+                let err = exact.sub(&approx, prec).abs();
+                let scale = Ball::one().add(&exact.abs(), prec);
+                let tol = Ball::from_rational(&Rational::from_i64_pair(1, 500).unwrap(), prec)
+                    .mul(&scale, prec);
+                prop_assert!(
+                    err.sub(&tol, prec).is_strictly_negative(),
+                    "diff mismatch ({angle:?}) for `{code}` at x={x0}: exact={exact:?}, approx={approx:?}"
+                );
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// 256 randomized `polar_slope` cases across both `Radian` and `Degree` modes verified
+        /// against 160-bit parametric central difference!
+        #[test]
+        fn prop_random_polar_slope_matches_parametric_central_diff(
+            expr in arb_diff_expr(),
+            deg in any::<bool>(),
+            t0 in prop_oneof![Just(1i64), Just(2), Just(30), Just(45)],
+        ) {
+            let angle = if deg { AngleMode::Degree } else { AngleMode::Radian };
+            let code = expr.to_code("theta");
+            let mut syms = SymbolTable::new();
+            let mut arena = Arena::default();
+            let ctx = EvalContext {
+                angle,
+                ..EvalContext::default()
+            };
+            let parsed = parse(&code, &ParseConfig::default());
+            let r_expr = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+            let theta = syms.intern("theta");
+            let budget = Budget::default();
+            let cancel = CancelToken::new();
+            let mut sink = NoopSink;
+            let slope = {
+                let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+                let Ok(res) = polar_slope(&mut rcx, r_expr, theta) else {
+                    return Ok(());
+                };
+                res
+            };
+            assert_polar_slope_matches_parametric(&arena, r_expr, slope, theta, t0, deg);
+        }
     }
 }

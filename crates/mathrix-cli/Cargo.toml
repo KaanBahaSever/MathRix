@@ -18,6 +18,7 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+mathrix-mcp.workspace = true
 mathrix-proto.workspace = true
 mathrix-worker.workspace = true
 

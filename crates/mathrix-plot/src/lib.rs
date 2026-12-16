@@ -1,0 +1,14 @@
+#![forbid(unsafe_code)]
+
+//! Reusable 120 FPS GPUI 2D Cartesian and `Polar2D` plotting view (`MIT OR Apache-2.0`).
+//!
+//! Powered by `mathrix-eval-vm` (interval-guarded pole/asymptote splitting + bisection roots) and
+//! `mathrix-theme` (Okabe-Ito colorblind-safe series palettes).
+
+pub mod view;
+pub mod viewport;
+
+pub use view::{
+    PlotLabels, PlotView, RootMarker, SampledScene, compile_plot_program, sample_plot_config,
+};
+pub use viewport::{POLAR_SPOKE_DEGREES, PlotViewport, format_tick_label, nice_ticks, polar_radii};

@@ -18,14 +18,15 @@ use mathrix_ir::{
 use mathrix_num::{Ball, Precision, Rational};
 use mathrix_proto::{
     AngleDto, DiagnosticDto, DomainDto, ErrorDto, ErrorKind, EvalOpts, GoalDto, MetaDto,
-    PrecisionTagDto, ResultDto, SessionLogDto, SizeEstimateDto, SpanDto, VerdictDto,
-    VerificationDto, VerificationStatusDto, ZeroEquivDto,
+    PrecisionTagDto, ResultDto, SessionLogDto, SizeEstimateDto, SolutionSetKindDto, SolveDto,
+    SpanDto, VerdictDto, VerificationDto, VerificationStatusDto, ZeroEquivDto,
 };
 use mathrix_rules::RewriteCtx;
 use mathrix_simplify::{
     SimplifyGoal, detect_huge_power, eval_ball, eval_guaranteed_decimal, simplify,
     substitute_symbols,
 };
+use mathrix_solve::{SolutionSet, solve as solve_equation};
 use mathrix_steps::{
     ExprPath, Lang, Localizer, NoopSink, RuleId, Step, StepKind, StepLevel, StepSink, Template,
     TraceSink,
@@ -124,6 +125,39 @@ pub fn run_eval(
         eval_ctx,
         expr,
     )?;
+
+    // Dispatch top-level inline `solve(eq, var)` or `solve(eq)` directives directly to the exact
+    // equation solver so CLI, MCP, and GUI worksheets all support inline `solve(...)`.
+    if let Node::Apply(Func::User(fn_sym), args) = arena.get(expr).clone()
+        && state.syms.name(fn_sym).eq_ignore_ascii_case("solve")
+        && (args.len() == 1 || args.len() == 2)
+    {
+        let eq_expr = args[0];
+        let var_sym = if args.len() == 2
+            && let Node::Symbol(s) = arena.get(args[1])
+        {
+            *s
+        } else {
+            let mut free = collect_free_symbols(&arena, eq_expr);
+            free.sort_by(|a, b| state.syms.name(*a).cmp(state.syms.name(*b)));
+            free.iter()
+                .copied()
+                .find(|s| state.syms.name(*s) == "x")
+                .or_else(|| free.into_iter().next())
+                .unwrap_or_else(|| state.syms.intern("x"))
+        };
+        return run_solve_lowered(
+            &mut arena,
+            &state.syms,
+            eq_expr,
+            var_sym,
+            eval_ctx,
+            opts,
+            cancel,
+            diagnostics,
+            start,
+        );
+    }
 
     let degree_calculus_hint = eval_ctx.angle == AngleMode::Degree
         && contains_calculus_directive(&arena, &state.syms, expr)
@@ -228,6 +262,7 @@ pub fn run_eval(
         },
         diagnostics,
         degree_calculus_hint,
+        solve: None,
     })
 }
 
@@ -364,7 +399,270 @@ pub fn run_diff(
         },
         diagnostics,
         degree_calculus_hint,
+        solve: None,
     })
+}
+
+/// Executes an explicit `Solve { input, var, opts }` request using `mathrix-solve::solve`.
+pub fn run_solve(
+    state: &mut SessionState,
+    input: &str,
+    var: &str,
+    opts: &EvalOpts,
+    cancel: &CancelToken,
+) -> Result<ResultDto, ErrorDto> {
+    let start = Instant::now();
+    let parsed = parse(input, &ParseConfig::default());
+    let diagnostics = convert_diagnostics(&parsed.diagnostics);
+
+    if parsed.ast.has_errors()
+        || parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error)
+    {
+        return Err(first_syntax_error(&parsed.diagnostics));
+    }
+
+    let var_trimmed = var.trim();
+    if var_trimmed.is_empty() {
+        return Err(ErrorDto {
+            kind: ErrorKind::Syntax,
+            message: "solve variable name cannot be empty".to_owned(),
+            span: None,
+        });
+    }
+
+    let eval_ctx = to_eval_ctx(opts);
+    let mut arena = Arena::default();
+    let mut expr =
+        lower(&parsed.ast, &mut arena, &mut state.syms, &eval_ctx).map_err(map_lower_error)?;
+    expr = apply_definitions(
+        &state.definitions,
+        &mut arena,
+        &mut state.syms,
+        eval_ctx,
+        expr,
+    )?;
+    let var_sym = state.syms.intern(var_trimmed);
+
+    run_solve_lowered(
+        &mut arena,
+        &state.syms,
+        expr,
+        var_sym,
+        eval_ctx,
+        opts,
+        cancel,
+        diagnostics,
+        start,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_solve_lowered(
+    arena: &mut Arena,
+    syms: &SymbolTable,
+    expr: ExprId,
+    var_sym: SymbolId,
+    eval_ctx: EvalContext,
+    opts: &EvalOpts,
+    cancel: &CancelToken,
+    mut diagnostics: Vec<DiagnosticDto>,
+    start: Instant,
+) -> Result<ResultDto, ErrorDto> {
+    let budget = Budget::default();
+    let (outcome, steps, assumptions) = if let Some(min_level) = StepLevel::from_dto(opts.steps) {
+        let mut sink = TraceSink::new(min_level);
+        let mut rcx = RewriteCtx::new(arena, syms, &eval_ctx, &budget, cancel, &mut sink);
+        let out = solve_equation(&mut rcx, expr, var_sym).map_err(map_interrupted)?;
+        let raw_assumptions: Vec<_> = rcx.assumptions().to_vec();
+        let fmt_expr = |id| format_expr_code(arena, syms, id);
+        let localizer = Localizer::load(Lang::from(opts.lang));
+        let step_dtos = sink.to_dtos(&localizer, &fmt_expr);
+        let assumption_strs = format_assumptions(&raw_assumptions, &fmt_expr);
+        (out, step_dtos, assumption_strs)
+    } else {
+        let mut sink = NoopSink;
+        let mut rcx = RewriteCtx::new(arena, syms, &eval_ctx, &budget, cancel, &mut sink);
+        let out = solve_equation(&mut rcx, expr, var_sym).map_err(map_interrupted)?;
+        let raw_assumptions: Vec<_> = rcx.assumptions().to_vec();
+        let fmt_expr = |id| format_expr_code(arena, syms, id);
+        let assumption_strs = format_assumptions(&raw_assumptions, &fmt_expr);
+        (out, Vec::new(), assumption_strs)
+    };
+
+    if cancel.is_cancelled() {
+        return Err(map_interrupted(Interrupted::Cancelled));
+    }
+
+    let var_name = syms.name(var_sym);
+    let extraneous_code: Vec<String> = outcome
+        .extraneous
+        .iter()
+        .map(|&id| format_expr_code(arena, syms, id))
+        .collect();
+    if !extraneous_code.is_empty() {
+        diagnostics.push(DiagnosticDto {
+            code: "ExtraneousRootRejected".to_owned(),
+            message: format!(
+                "Rejected extraneous candidate root(s): {}",
+                extraneous_code.join(", ")
+            ),
+            span: None,
+        });
+    }
+    if outcome.complex_hint {
+        diagnostics.push(DiagnosticDto {
+            code: "ComplexRootsHint".to_owned(),
+            message: "No real solutions exist; switch domain to Complex (ℂ) for complex roots."
+                .to_owned(),
+            span: None,
+        });
+    }
+
+    let mut solutions_code = Vec::new();
+    let mut solutions_latex = Vec::new();
+    let mut solutions_unicode = Vec::new();
+    let mut solutions_decimal = Vec::new();
+
+    let kind = match &outcome.solutions {
+        SolutionSet::Finite(roots) => {
+            for &r in roots {
+                let d = to_display(arena, syms, r, &DisplayOptions::default());
+                solutions_code.push(print_code(&d));
+                solutions_latex.push(print_latex(&d));
+                solutions_unicode.push(print_unicode(&d, &NumberFormat::default()));
+                let dec = if !contains_huge_power(arena, r)
+                    && collect_free_symbols(arena, r).is_empty()
+                {
+                    eval_guaranteed_decimal(arena, r, opts.digits).map(|(s, _)| s)
+                } else {
+                    None
+                };
+                solutions_decimal.push(dec);
+            }
+            SolutionSetKindDto::Finite
+        }
+        SolutionSet::AllReals => SolutionSetKindDto::AllReals,
+        SolutionSet::NoSolution => SolutionSetKindDto::NoSolution,
+        SolutionSet::Unsupported => SolutionSetKindDto::Unsupported,
+    };
+
+    let (exact_code, exact_latex, exact_unicode, decimal_guaranteed) = match kind {
+        SolutionSetKindDto::Finite => {
+            let code_str = if solutions_code.len() == 1 {
+                format!("{var_name} = {}", solutions_code[0])
+            } else {
+                format!("{var_name} = {}", solutions_code.join(", "))
+            };
+            let latex_str = if solutions_latex.len() == 1 {
+                format!("{var_name} = {}", solutions_latex[0])
+            } else {
+                format!("{var_name} = {}", solutions_latex.join(",\\; "))
+            };
+            let unicode_str = if solutions_unicode.len() == 1 {
+                format!("{var_name} = {}", solutions_unicode[0])
+            } else {
+                solutions_unicode
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("{var_name}{} = {s}", subscript_num(i + 1)))
+                    .collect::<Vec<_>>()
+                    .join(",  ")
+            };
+            let dec_summary = if solutions_decimal.iter().any(Option::is_some) {
+                if solutions_decimal.len() == 1 {
+                    solutions_decimal[0].clone()
+                } else {
+                    let parts: Vec<String> = solutions_decimal
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, opt)| {
+                            opt.as_ref()
+                                .map(|d| format!("{var_name}{} ≈ {d}", subscript_num(i + 1)))
+                        })
+                        .collect();
+                    if parts.is_empty() {
+                        None
+                    } else {
+                        Some(parts.join(",  "))
+                    }
+                }
+            } else {
+                None
+            };
+            (code_str, latex_str, unicode_str, dec_summary)
+        }
+        SolutionSetKindDto::AllReals => match eval_ctx.domain {
+            DomainMode::Real => (
+                "all reals".to_owned(),
+                format!("\\forall {var_name} \\in \\mathbb{{R}}"),
+                format!("∀{var_name} ∈ ℝ"),
+                None,
+            ),
+            DomainMode::Complex => (
+                "all complex".to_owned(),
+                format!("\\forall {var_name} \\in \\mathbb{{C}}"),
+                format!("∀{var_name} ∈ ℂ"),
+                None,
+            ),
+        },
+        SolutionSetKindDto::NoSolution => (
+            "no solution".to_owned(),
+            "\\varnothing".to_owned(),
+            "∅".to_owned(),
+            None,
+        ),
+        SolutionSetKindDto::Unsupported => (
+            "unsupported".to_owned(),
+            "\\text{unsupported}".to_owned(),
+            "unsupported".to_owned(),
+            None,
+        ),
+    };
+
+    let solve_dto = SolveDto {
+        kind,
+        solutions_code,
+        solutions_latex,
+        solutions_unicode,
+        solutions_decimal,
+        extraneous_code,
+        complex_hint: outcome.complex_hint,
+    };
+
+    Ok(ResultDto {
+        exact_code,
+        exact_latex,
+        exact_unicode,
+        decimal_guaranteed,
+        error_bound: None,
+        size_estimate: None,
+        zero_equiv: None,
+        verdict: None,
+        counterexample: None,
+        assumptions,
+        steps,
+        verification: None,
+        meta: MetaDto {
+            precision_tag: PrecisionTagDto::Exact,
+            backend_used: "pure_rust".to_owned(),
+            hardware_used: "cpu_worker".to_owned(),
+            timing_ms: start.elapsed().as_secs_f64() * 1000.0,
+        },
+        diagnostics,
+        degree_calculus_hint: false,
+        solve: Some(solve_dto),
+    })
+}
+
+fn subscript_num(n: usize) -> String {
+    const SUBS: [char; 10] = ['₀', '₁', '₂', '₃', '₄', '₅', '₆', '₇', '₈', '₉'];
+    n.to_string()
+        .chars()
+        .map(|ch| ch.to_digit(10).map_or(ch, |d| SUBS[d as usize]))
+        .collect()
 }
 
 /// Evaluates embedded `diff(...)` calls and top-level `polar_slope(r, theta)` directives.
@@ -839,6 +1137,7 @@ fn build_verify_result(
         },
         diagnostics,
         degree_calculus_hint: false,
+        solve: None,
     }
 }
 

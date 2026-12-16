@@ -395,4 +395,178 @@ mod tests {
             assert_eq!(code1, code2, "non-idempotent print_code for `{src}`");
         }
     }
+
+    #[test]
+    fn audit_regression_mixed_degree_and_bare_trig_terms() {
+        // #12: In `AngleMode::Degree`, `sin(30° + 60)` MUST scale `60` by `π/180` without
+        // double-scaling `30°` (yielding the exact same IR as `sin(30° + 60°)`).
+        let mut syms = SymbolTable::new();
+        let mut arena = Arena::default();
+        let deg_ctx = EvalContext {
+            angle: AngleMode::Degree,
+            ..EvalContext::default()
+        };
+
+        let p_mixed = parse_dot("sin(30° + 60)");
+        let p_both = parse_dot("sin(30° + 60°)");
+        let id_mixed = lower(&p_mixed.ast, &mut arena, &mut syms, &deg_ctx).unwrap();
+        let id_both = lower(&p_both.ast, &mut arena, &mut syms, &deg_ctx).unwrap();
+        assert_eq!(id_mixed, id_both);
+
+        // `sin(x + 90°)` scales `x` by `π/180` while keeping `90°` scaled once (identical to `sin(x° + 90°)`).
+        let p_x_mixed = parse_dot("sin(x + 90°)");
+        let p_x_both = parse_dot("sin(x° + 90°)");
+        let id_xm = lower(&p_x_mixed.ast, &mut arena, &mut syms, &deg_ctx).unwrap();
+        let id_xb = lower(&p_x_both.ast, &mut arena, &mut syms, &deg_ctx).unwrap();
+        assert_eq!(id_xm, id_xb);
+    }
+
+    #[derive(Clone, Debug)]
+    enum GenSyntaxExpr {
+        Int(i16),
+        Dec(u16, u8),
+        Sym(&'static str),
+        Pi,
+        Neg(Box<GenSyntaxExpr>),
+        Add(Box<GenSyntaxExpr>, Box<GenSyntaxExpr>),
+        Sub(Box<GenSyntaxExpr>, Box<GenSyntaxExpr>),
+        Mul(Box<GenSyntaxExpr>, Box<GenSyntaxExpr>),
+        Div(Box<GenSyntaxExpr>, Box<GenSyntaxExpr>),
+        Pow(Box<GenSyntaxExpr>, i8),
+        Sin(Box<GenSyntaxExpr>),
+        Sqrt(Box<GenSyntaxExpr>),
+        Abs(Box<GenSyntaxExpr>),
+        LogBase(Box<GenSyntaxExpr>, Box<GenSyntaxExpr>),
+    }
+
+    impl GenSyntaxExpr {
+        fn to_src(&self, comma: bool) -> String {
+            let arg_sep = if comma { "; " } else { ", " };
+            match self {
+                Self::Int(n) => format!("{n}"),
+                Self::Dec(whole, frac) => {
+                    if comma {
+                        format!("{whole},{frac}")
+                    } else {
+                        format!("{whole}.{frac}")
+                    }
+                }
+                Self::Sym(s) => (*s).to_owned(),
+                Self::Pi => "pi".to_owned(),
+                Self::Neg(a) => format!("-({})", a.to_src(comma)),
+                Self::Add(a, b) => format!("({} + {})", a.to_src(comma), b.to_src(comma)),
+                Self::Sub(a, b) => format!("({} - {})", a.to_src(comma), b.to_src(comma)),
+                Self::Mul(a, b) => format!("({} * {})", a.to_src(comma), b.to_src(comma)),
+                Self::Div(a, b) => format!("({}) / ({})", a.to_src(comma), b.to_src(comma)),
+                Self::Pow(a, k) => format!("({})^({k})", a.to_src(comma)),
+                Self::Sin(a) => format!("sin({})", a.to_src(comma)),
+                Self::Sqrt(a) => format!("sqrt({})", a.to_src(comma)),
+                Self::Abs(a) => format!("abs({})", a.to_src(comma)),
+                Self::LogBase(b, x) => {
+                    format!("log({}{arg_sep}{})", b.to_src(comma), x.to_src(comma))
+                }
+            }
+        }
+    }
+
+    fn arb_syntax_expr() -> impl Strategy<Value = GenSyntaxExpr> {
+        let leaf = prop_oneof![
+            (-50i16..=50).prop_map(GenSyntaxExpr::Int),
+            (0u16..=99, 1u8..=99).prop_map(|(w, f)| GenSyntaxExpr::Dec(w, f)),
+            prop_oneof![Just("x"), Just("y"), Just("theta")].prop_map(GenSyntaxExpr::Sym),
+            Just(GenSyntaxExpr::Pi),
+        ];
+        leaf.prop_recursive(3, 18, 2, |inner| {
+            prop_oneof![
+                inner.clone().prop_map(|a| GenSyntaxExpr::Neg(Box::new(a))),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| GenSyntaxExpr::Add(Box::new(a), Box::new(b))),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| GenSyntaxExpr::Sub(Box::new(a), Box::new(b))),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| GenSyntaxExpr::Mul(Box::new(a), Box::new(b))),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| GenSyntaxExpr::Div(Box::new(a), Box::new(b))),
+                (inner.clone(), -3i8..=4).prop_map(|(a, k)| GenSyntaxExpr::Pow(Box::new(a), k)),
+                inner.clone().prop_map(|a| GenSyntaxExpr::Sin(Box::new(a))),
+                inner.clone().prop_map(|a| GenSyntaxExpr::Sqrt(Box::new(a))),
+                inner.clone().prop_map(|a| GenSyntaxExpr::Abs(Box::new(a))),
+                (inner.clone(), inner)
+                    .prop_map(|(b, x)| GenSyntaxExpr::LogBase(Box::new(b), Box::new(x))),
+            ]
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// 512 randomized AST roundtrip cases in BOTH `DecimalMark::Dot` and `DecimalMark::Comma`:
+        /// 1. `Dot` and `Comma` representations of the same expression MUST lower to the exact same
+        ///    `CoreIR` `ExprId` (`id_dot == id_comma`).
+        /// 2. `print_code -> parse -> lower` MUST be idempotent (`code1 == code2` and `id2 == id3`).
+        #[test]
+        fn prop_arbitrary_ast_roundtrip_dot_and_comma(
+            expr in arb_syntax_expr(),
+        ) {
+            let src_dot = expr.to_src(false);
+            let src_comma = expr.to_src(true);
+
+            let mut syms = SymbolTable::new();
+            let mut arena = Arena::default();
+            let ctx = EvalContext::default();
+
+            let p_dot = parse(&src_dot, &ParseConfig { decimal: DecimalMark::Dot });
+            prop_assert!(
+                !p_dot.ast.has_errors(),
+                "dot parse failed on `{}`: {:?}",
+                src_dot,
+                p_dot.diagnostics
+            );
+            let p_comma = parse(&src_comma, &ParseConfig { decimal: DecimalMark::Comma });
+            prop_assert!(
+                !p_comma.ast.has_errors(),
+                "comma parse failed on `{}`: {:?}",
+                src_comma,
+                p_comma.diagnostics
+            );
+
+            let id_dot = lower(&p_dot.ast, &mut arena, &mut syms, &ctx).unwrap();
+            let id_comma = lower(&p_comma.ast, &mut arena, &mut syms, &ctx).unwrap();
+            prop_assert_eq!(
+                id_dot,
+                id_comma,
+                "Dot vs Comma CoreIR mismatch: `{}` vs `{}`",
+                src_dot,
+                src_comma
+            );
+
+            let code1 = print_code(&to_display(&arena, &syms, id_dot, &DisplayOptions::default()));
+            let p2 = parse(&code1, &ParseConfig { decimal: DecimalMark::Dot });
+            prop_assert!(
+                !p2.ast.has_errors(),
+                "reparse failed on `{}` (from `{}`): {:?}",
+                code1,
+                src_dot,
+                p2.diagnostics
+            );
+            let id2 = lower(&p2.ast, &mut arena, &mut syms, &ctx).unwrap();
+            let code2 = print_code(&to_display(&arena, &syms, id2, &DisplayOptions::default()));
+
+            let p3 = parse(&code2, &ParseConfig { decimal: DecimalMark::Dot });
+            prop_assert!(
+                !p3.ast.has_errors(),
+                "reparse2 failed on `{}` (from `{}`): {:?}",
+                code2,
+                src_dot,
+                p3.diagnostics
+            );
+            let id3 = lower(&p3.ast, &mut arena, &mut syms, &ctx).unwrap();
+            let code3 = print_code(&to_display(&arena, &syms, id3, &DisplayOptions::default()));
+            prop_assert_eq!(&code2, &code3, "non-idempotent print_code for `{}` -> `{}`", code1, code2);
+            let p4 = parse(&code3, &ParseConfig { decimal: DecimalMark::Dot });
+            prop_assert!(!p4.ast.has_errors());
+            let id4 = lower(&p4.ast, &mut arena, &mut syms, &ctx).unwrap();
+            prop_assert_eq!(id3, id4, "non-idempotent lowered CoreIR for `{}`", code2);
+        }
+    }
 }

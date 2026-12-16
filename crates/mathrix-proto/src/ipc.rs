@@ -178,6 +178,12 @@ pub enum RequestBody {
         var: String,
         opts: EvalOpts,
     },
+    /// Solve equation or expression `input` for variable `var` (Sprint 3, append-only).
+    Solve {
+        input: String,
+        var: String,
+        opts: EvalOpts,
+    },
 }
 
 /// Internal worker response envelope.
@@ -270,6 +276,30 @@ impl Default for ErrorDto {
     }
 }
 
+/// Symbolic equation solver outcome category (Sprint 3, append-only).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolutionSetKindDto {
+    Finite,
+    AllReals,
+    NoSolution,
+    #[default]
+    Unsupported,
+}
+
+/// Structured equation solver result returned inside [`ResultDto::solve`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SolveDto {
+    pub kind: SolutionSetKindDto,
+    pub solutions_code: Vec<String>,
+    pub solutions_latex: Vec<String>,
+    pub solutions_unicode: Vec<String>,
+    pub solutions_decimal: Vec<Option<String>>,
+    pub extraneous_code: Vec<String>,
+    pub complex_hint: bool,
+}
+
 /// Successful worker computation payload.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -291,4 +321,7 @@ pub struct ResultDto {
     /// Set to `true` when calculus encountered degree-mode trig (`sin(x)` with `AngleMode::Degree`)
     /// so the UI can surface the calm one-line "Switch to radians" chip (ADR-0008).
     pub degree_calculus_hint: bool,
+    /// Structured equation solver payload when computed via `RequestBody::Solve` or `solve(...)`
+    /// (Sprint 3, append-only).
+    pub solve: Option<SolveDto>,
 }

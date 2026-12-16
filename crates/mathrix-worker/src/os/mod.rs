@@ -58,6 +58,18 @@ impl ProcessGuard {
         }
     }
 
+    /// Marks the child process as already reaped (prevents signaling a recycled PID on Unix).
+    pub fn mark_reaped(&mut self) {
+        #[cfg(unix)]
+        {
+            self.inner.mark_reaped();
+        }
+        #[cfg(windows)]
+        {
+            let _ = &self.inner;
+        }
+    }
+
     /// Immediately terminates the worker process (and any descendants on Windows Job Objects).
     pub fn hard_kill(&mut self, child: &mut Child) -> io::Result<()> {
         #[cfg(windows)]

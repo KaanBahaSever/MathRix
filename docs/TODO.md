@@ -40,12 +40,12 @@
 ---
 
 ## Sprint 3 — First 2D Plot, `mathrix-mcp`, Live IPC & Basic Solver (Weeks 5–6)
-- [ ] **`mathrix-eval-vm` (MIT/Apache):** `CoreIR -> FastEvalBytecode` compiler with `f64x4` SIMD + conservative `Interval64` (`f64::next_up`/`next_down`, transcendental margin)
-- [ ] **`mathrix-plot` (MIT/Apache):** `gpui-plot` 2D curve primitives with asymptote/discontinuity breaking (`1/(x-1)`) and parameter sliders
-- [ ] **`mathrix-solve` (GPL-3.0+):** Linear, quadratic, rational, and radical equations with EN/TR steps, extraneous root verification, and `ℝ/ℂ` branch handling
-- [ ] **`mathrix-mcp` (GPL-3.0+):** `stdio` JSON-RPC 2.0 server (`mathrix_evaluate`, `mathrix_solve`, `mathrix_verify`, `mathrix_session`, `mathrix_live_canvas`)
-- [ ] **Live IPC Gate:** Windows Named Pipe (user-SID DACL) / POSIX UDS (`0600`), opt-in via `Ctrl+K` / Settings, top-bar active pill, 256-bit CSPRNG token, 3 scopes (`read_worksheet`, `append_cell`, `render_plot_scene`)
-- [ ] **`.mathrix` Worksheet Persistence ([ADR-0013](adr/ADR-0013.md)):** Canonical deterministic UTF-8 JSON (`mathrix-proto::doc`), crash-safe atomic save/load (with Windows retry backoff), untrusted stamped `cache`, and zero auto-evaluation on open
+- [x] **`mathrix-eval-vm` (MIT/Apache):** `CoreIR -> Program` bytecode compiler with batched `eval_batch_1d` + conservative `Interval64` (`f64::next_up`/`next_down`, exact trig extrema/pole flags, asymptote-safe 2D Cartesian & `Polar2D` samplers)
+- [x] **`mathrix-plot` (MIT/Apache):** Reusable 120 FPS GPUI `PlotView` supporting `Curve2D` (Cartesian grid, axes, pan/zoom, asymptote splitting, bisection + exact root markers, hover `(x, y)`) and `Polar2D` (radial rings, angular spokes, negative `r(θ)` fidelity, hover `(r, θ)`)
+- [x] **`mathrix-solve` (GPL-3.0+):** Exact linear, quadratic, factored, pure-power, biquadratic, rational, radical, and absolute-value equation solver with ascending root ordering, EN/TR steps, mandatory extraneous root verification, and `ℝ/ℂ` branch handling
+- [x] **`mathrix-mcp` (GPL-3.0+):** `stdio` JSON-RPC 2.0 server (`mathrix_evaluate`, `mathrix_solve`, `mathrix_verify`, `mathrix_session`, `mathrix_live_canvas`) wired into `mathrix mcp` + `mathrix solve`
+- [x] **Live IPC Gate:** Windows Named Pipe (protected user-SID DACL + `PIPE_REJECT_REMOTE_CLIENTS`) / POSIX UDS (`0600`), opt-in via `Ctrl+K`, top-bar active pill with token copy & disconnect, 256-bit OS-CSPRNG constant-time token verification, 3 scopes (`read_worksheet`, `append_cell` tagged `[AI]`, `render_plot_scene`)
+- [x] **`.mathrix` Worksheet Persistence ([ADR-0013](adr/ADR-0013.md)):** Canonical deterministic UTF-8 JSON (`mathrix-proto::worksheet`), crash-safe atomic save/load (with Windows ~2 s sharing-violation retry backoff), untrusted stamped `cache`, newer-MAJOR read-only guard, and zero auto-evaluation on open
 
 ---
 

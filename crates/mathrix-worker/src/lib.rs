@@ -16,5 +16,5 @@ pub mod eval;
 pub mod server;
 
 pub use client::{CANCEL_GRACE_PERIOD, CancelHandle, Limits, Supervisor, WorkerHandle, WorkerKind};
-pub use eval::{SessionState, run_diff, run_eval, run_verify};
+pub use eval::{SessionState, run_diff, run_eval, run_solve, run_verify};
 pub use server::run_stdio_worker;

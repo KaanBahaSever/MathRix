@@ -23,7 +23,9 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 
 use mathrix_ir::{Arena, BuiltinFn, Constant, ExprId, Func, Interrupted, Node, SymbolId};
-use mathrix_num::{Ball, Integer, Precision, SizeEstimate, estimate_pow_decimal, pow_result_bits};
+use mathrix_num::{
+    Ball, Integer, Precision, Rational, SizeEstimate, estimate_pow_decimal, pow_result_bits,
+};
 use mathrix_rules::{RewriteCtx, Rule, fixpoint};
 use rustc_hash::FxHashMap;
 
@@ -177,9 +179,43 @@ pub fn eval_ball<S: BuildHasher>(
                 let b = eval_ball(arena, *base, env, prec)?;
                 return b.sqrt(prec);
             }
-            // General positive real power: b^e = exp(e * ln(b)).
+            // Exact odd-denominator rational exponent `b^(p/q)` handles negative real bases cleanly
+            // (e.g., `(-pi)^(1/3)` and `(-pi)^(2/3)`), on both simplified `Rational` and raw lowered
+            // `p * q^(-1)` / `q^(-1)` trees.
+            if let Some(r) = extract_exact_rational(arena, *exp)
+                && !helpers::has_even_denom(&r)
+            {
+                let b = eval_ball(arena, *base, env, prec)?;
+                if b.is_exact_zero() {
+                    return if r.is_positive() {
+                        Some(Ball::zero())
+                    } else {
+                        None
+                    };
+                }
+                let e = Ball::from_rational(&r, prec);
+                if b.is_strictly_positive() {
+                    let ln_b = b.ln(prec)?;
+                    return Some(e.mul(&ln_b, prec).exp(prec));
+                }
+                if b.is_strictly_negative() {
+                    let ln_nb = b.neg().ln(prec)?;
+                    let mag = e.mul(&ln_nb, prec).exp(prec);
+                    let odd_numer = !(&r.numer() % &Integer::from(2i64)).is_zero();
+                    return Some(if odd_numer { mag.neg() } else { mag });
+                }
+                return None;
+            }
+            // General positive real power: `0^(pos) = 0`, otherwise `b^e = exp(e * ln(b))`.
             let b = eval_ball(arena, *base, env, prec)?;
             let e = eval_ball(arena, *exp, env, prec)?;
+            if b.is_exact_zero() {
+                return if e.is_strictly_positive() {
+                    Some(Ball::zero())
+                } else {
+                    None
+                };
+            }
             let ln_b = b.ln(prec)?;
             let prod = e.mul(&ln_b, prec);
             Some(prod.exp(prec))
@@ -215,6 +251,46 @@ pub fn eval_ball<S: BuildHasher>(
             _ => None,
         },
         Node::Apply(Func::User(_), _) | Node::Rel(_, _, _) => None,
+    }
+}
+
+/// Extracts an exact [`Rational`] from either a simplified `Node::Rational` or a raw lowered
+/// rational fraction `q^(-1)` / `p * q^(-1)` (e.g. `1/3` or `2/3` before simplification).
+fn extract_exact_rational(arena: &Arena, id: ExprId) -> Option<Rational> {
+    match arena.get(id) {
+        Node::Rational(r) => Some(r.clone()),
+        Node::Pow(q_node, neg_exp) if matches!(arena.get(*neg_exp), Node::Integer(k) if k.is_neg_one()) =>
+        {
+            let Node::Integer(q) = arena.get(*q_node) else {
+                return None;
+            };
+            if q.is_zero() {
+                return None;
+            }
+            Rational::new(Integer::one(), q.clone()).ok()
+        }
+        Node::Mul(factors) => {
+            let mut acc = Rational::one();
+            for &f in factors {
+                match arena.get(f) {
+                    Node::Integer(k) => acc = acc * Rational::from_integer(k.clone()),
+                    Node::Rational(r) => acc = acc * r.clone(),
+                    Node::Pow(q_node, neg_exp) if matches!(arena.get(*neg_exp), Node::Integer(k) if k.is_neg_one()) =>
+                    {
+                        let Node::Integer(q) = arena.get(*q_node) else {
+                            return None;
+                        };
+                        if q.is_zero() {
+                            return None;
+                        }
+                        acc = acc * Rational::new(Integer::one(), q.clone()).ok()?;
+                    }
+                    _ => return None,
+                }
+            }
+            Some(acc)
+        }
+        _ => None,
     }
 }
 
@@ -801,5 +877,346 @@ mod tests {
             ),
             "(x + 1)^1000"
         );
+    }
+
+    #[test]
+    fn audit_regressions_simplify_soundness_matrix() {
+        let real = mathrix_ir::DomainMode::Real;
+        let complex = mathrix_ir::DomainMode::Complex;
+
+        // #5a: In Complex mode, `exp(z)` and `z^2` are NOT non-negative (`sqrt(exp(i*pi)^2) != exp(i*pi)`).
+        assert_ne!(
+            run_simplify_domain(
+                "sqrt(exp(i*pi)^2)",
+                SimplifyGoal::Radicals,
+                AngleMode::Radian,
+                complex
+            ),
+            "exp(pi*i)"
+        );
+        // #5b: In Real mode, `sqrt(x)*sqrt(x)` and `sqrt(-x^2-1)*sqrt(-x^2-1)` MUST NOT drop domain guard!
+        assert_ne!(
+            run_simplify_domain(
+                "sqrt(x) * sqrt(x)",
+                SimplifyGoal::Auto,
+                AngleMode::Radian,
+                real
+            ),
+            "x"
+        );
+        assert_ne!(
+            run_simplify_domain(
+                "sqrt(-x^2 - 1) * sqrt(-x^2 - 1)",
+                SimplifyGoal::Auto,
+                AngleMode::Radian,
+                real
+            ),
+            "-1 - x^2"
+        );
+        // Positive constant radicands still combine cleanly in Real mode.
+        assert_eq!(
+            run_simplify_domain(
+                "sqrt(2) * sqrt(2)",
+                SimplifyGoal::Auto,
+                AngleMode::Radian,
+                real
+            ),
+            "2"
+        );
+
+        // #6a: Exact `i^k` reduction modulo 4 and Complex `sqrt(-n)` simplification!
+        assert_eq!(
+            run_simplify_domain("i^2", SimplifyGoal::Auto, AngleMode::Radian, complex),
+            "-1"
+        );
+        assert_eq!(
+            run_simplify_domain("i^3", SimplifyGoal::Auto, AngleMode::Radian, complex),
+            "-i"
+        );
+        assert_eq!(
+            run_simplify_domain("i^4", SimplifyGoal::Auto, AngleMode::Radian, complex),
+            "1"
+        );
+        assert_eq!(
+            run_simplify_domain("i^(-1)", SimplifyGoal::Auto, AngleMode::Radian, complex),
+            "-i"
+        );
+        assert_eq!(
+            run_simplify_domain(
+                "sqrt(-1)",
+                SimplifyGoal::Radicals,
+                AngleMode::Radian,
+                complex
+            ),
+            "i"
+        );
+        assert_eq!(
+            run_simplify_domain(
+                "sqrt(-4)",
+                SimplifyGoal::Radicals,
+                AngleMode::Radian,
+                complex
+            ),
+            "2*i"
+        );
+        assert_eq!(
+            run_simplify_domain(
+                "sqrt(-8)",
+                SimplifyGoal::Radicals,
+                AngleMode::Radian,
+                complex
+            ),
+            "2*i*sqrt(2)"
+        );
+
+        // #14a: Domain assumptions recorded on `0*(1/x)`, `(x-1)^2/(x-1)`, and `(1/x)^(-1)`.
+        for (src, expected_out) in [
+            ("0 * (1/x)", "0"),
+            ("(x - 1)^2 / (x - 1)", "x - 1"),
+            ("(1/x)^(-1)", "x"),
+        ] {
+            let mut syms = SymbolTable::new();
+            let mut arena = Arena::default();
+            let ctx = EvalContext::default();
+            let id = lower(
+                &parse(src, &ParseConfig::default()).ast,
+                &mut arena,
+                &mut syms,
+                &ctx,
+            )
+            .unwrap();
+            let budget = Budget::default();
+            let cancel = CancelToken::new();
+            let mut sink = NoopSink;
+            let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+            let out = simplify(&mut rcx, id, SimplifyGoal::Auto).unwrap();
+            let code = print_code(&to_display(
+                rcx.arena,
+                rcx.syms,
+                out,
+                &DisplayOptions::default(),
+            ));
+            assert_eq!(code, expected_out, "for `{src}`");
+            assert!(
+                rcx.assumptions()
+                    .iter()
+                    .any(|a| matches!(a, mathrix_steps::Assume::NonZero(_))),
+                "expected Assume::NonZero for `{src}`, got {:?}",
+                rcx.assumptions()
+            );
+        }
+
+        // #14b: `eval_ball` handles `0^(pos)` and negative odd-denominator powers like `(-pi)^(1/3)`.
+        {
+            let mut syms = SymbolTable::new();
+            let mut arena = Arena::default();
+            let ctx = EvalContext::default();
+            let empty = FxHashMap::default();
+            let prec = Precision::clamped(128);
+
+            let z_third = lower(
+                &parse("0^(1/3)", &ParseConfig::default()).ast,
+                &mut arena,
+                &mut syms,
+                &ctx,
+            )
+            .unwrap();
+            let b_z = eval_ball(&arena, z_third, &empty, prec).expect("0^(1/3) evaluates");
+            assert!(b_z.is_exact_zero());
+
+            let z_pi = lower(
+                &parse("0^pi", &ParseConfig::default()).ast,
+                &mut arena,
+                &mut syms,
+                &ctx,
+            )
+            .unwrap();
+            let b_zp = eval_ball(&arena, z_pi, &empty, prec).expect("0^pi evaluates");
+            assert!(b_zp.is_exact_zero());
+
+            let neg_pi_cbrt = lower(
+                &parse("(-pi)^(1/3)", &ParseConfig::default()).ast,
+                &mut arena,
+                &mut syms,
+                &ctx,
+            )
+            .unwrap();
+            let b_np = eval_ball(&arena, neg_pi_cbrt, &empty, prec).expect("(-pi)^(1/3) evaluates");
+            assert!(b_np.is_strictly_negative());
+            let dec = b_np.to_decimal(6).unwrap().to_canonical_string();
+            assert!(dec.starts_with("-1.46459"), "got {dec}");
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum GenSimpExpr {
+        Int(i8),
+        VarX,
+        Imag,
+        Pi,
+        Add(Box<GenSimpExpr>, Box<GenSimpExpr>),
+        Mul(Box<GenSimpExpr>, Box<GenSimpExpr>),
+        PowInt(Box<GenSimpExpr>, i8),
+        Sqrt(Box<GenSimpExpr>),
+        Cbrt(Box<GenSimpExpr>),
+        Abs(Box<GenSimpExpr>),
+        Sin(Box<GenSimpExpr>),
+        Exp(Box<GenSimpExpr>),
+    }
+
+    impl GenSimpExpr {
+        fn to_code(&self) -> String {
+            match self {
+                Self::Int(n) => format!("({n})"),
+                Self::VarX => "x".to_owned(),
+                Self::Imag => "i".to_owned(),
+                Self::Pi => "pi".to_owned(),
+                Self::Add(a, b) => format!("({} + {})", a.to_code(), b.to_code()),
+                Self::Mul(a, b) => format!("({} * {})", a.to_code(), b.to_code()),
+                Self::PowInt(a, k) => format!("({})^({k})", a.to_code()),
+                Self::Sqrt(a) => format!("sqrt({})", a.to_code()),
+                Self::Cbrt(a) => format!("cbrt({})", a.to_code()),
+                Self::Abs(a) => format!("abs({})", a.to_code()),
+                Self::Sin(a) => format!("sin({})", a.to_code()),
+                Self::Exp(a) => format!("exp(({}) / 4)", a.to_code()),
+            }
+        }
+    }
+
+    fn arb_simp_expr(allow_i: bool) -> impl Strategy<Value = GenSimpExpr> {
+        let leaf = if allow_i {
+            prop_oneof![
+                (-4i8..=4).prop_map(GenSimpExpr::Int),
+                Just(GenSimpExpr::VarX),
+                Just(GenSimpExpr::Imag),
+                Just(GenSimpExpr::Pi),
+            ]
+            .boxed()
+        } else {
+            prop_oneof![
+                (-4i8..=4).prop_map(GenSimpExpr::Int),
+                Just(GenSimpExpr::VarX),
+                Just(GenSimpExpr::Pi),
+            ]
+            .boxed()
+        };
+        leaf.prop_recursive(3, 16, 2, |inner| {
+            prop_oneof![
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| GenSimpExpr::Add(Box::new(a), Box::new(b))),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(a, b)| GenSimpExpr::Mul(Box::new(a), Box::new(b))),
+                (inner.clone(), -2i8..=3).prop_map(|(a, k)| GenSimpExpr::PowInt(Box::new(a), k)),
+                inner.clone().prop_map(|a| GenSimpExpr::Sqrt(Box::new(a))),
+                inner.clone().prop_map(|a| GenSimpExpr::Cbrt(Box::new(a))),
+                inner.clone().prop_map(|a| GenSimpExpr::Abs(Box::new(a))),
+                inner.clone().prop_map(|a| GenSimpExpr::Sin(Box::new(a))),
+                inner.prop_map(|a| GenSimpExpr::Exp(Box::new(a))),
+            ]
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        /// 1,024 randomized DAG simplification tests across `Auto`/`Expand`/`Radicals` ×
+        /// `Real`/`Complex`: verifies idempotence AND Ball value/domain preservation on Real DAGs!
+        #[test]
+        fn prop_arbitrary_dag_idempotent_and_domain_preserving(
+            goal_idx in 0u8..3,
+            complex_mode in any::<bool>(),
+            expr in arb_simp_expr(false),
+            with_imag in any::<bool>(),
+        ) {
+            let goal = match goal_idx {
+                0 => SimplifyGoal::Auto,
+                1 => SimplifyGoal::Expand,
+                _ => SimplifyGoal::Radicals,
+            };
+            let domain = if complex_mode {
+                mathrix_ir::DomainMode::Complex
+            } else {
+                mathrix_ir::DomainMode::Real
+            };
+            let code = if complex_mode && with_imag {
+                format!("({}) + i", expr.to_code())
+            } else {
+                expr.to_code()
+            };
+
+            let mut syms = SymbolTable::new();
+            let mut arena = Arena::default();
+            let ctx = EvalContext {
+                domain,
+                ..EvalContext::default()
+            };
+            let parsed = parse(&code, &ParseConfig::default());
+            let Ok(id) = lower(&parsed.ast, &mut arena, &mut syms, &ctx) else {
+                return Ok(());
+            };
+            let budget = Budget {
+                max_steps: 2_000,
+                ..Budget::default()
+            };
+            let cancel = CancelToken::new();
+            let mut sink = NoopSink;
+
+            let (s1, assumptions) = {
+                let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+                let Ok(res) = simplify(&mut rcx, id, goal) else {
+                    return Ok(());
+                };
+                (res, rcx.assumptions().to_vec())
+            };
+            let s2 = {
+                let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+                let Ok(res) = simplify(&mut rcx, s1, goal) else {
+                    return Ok(());
+                };
+                res
+            };
+            prop_assert_eq!(
+                s1,
+                s2,
+                "non-idempotent simplification ({:?}, {:?}) for `{}`: s1=`{}`, s2=`{}`",
+                goal,
+                domain,
+                code,
+                print_code(&to_display(&arena, &syms, s1, &DisplayOptions::default())),
+                print_code(&to_display(&arena, &syms, s2, &DisplayOptions::default()))
+            );
+
+            // Real value & domain preservation via 128-bit Ball probes.
+            if domain == mathrix_ir::DomainMode::Real {
+                let x_sym = syms.intern("x");
+                let prec = Precision::clamped(128);
+                for probe in [-2i64, 2i64] {
+                    let mut env = FxHashMap::default();
+                    env.insert(x_sym, Ball::from_i64(probe));
+                    // Skip probe if any recorded NonZero assumption could vanish at this point.
+                    let assumption_violated = assumptions.iter().any(|a| match a {
+                        mathrix_steps::Assume::NonZero(aid) => {
+                            eval_ball(&arena, *aid, &env, prec).is_none_or(|b| b.contains_zero())
+                        }
+                        _ => false,
+                    });
+                    if assumption_violated {
+                        continue;
+                    }
+                    if let (Some(b_orig), Some(b_simp)) = (
+                        eval_ball(&arena, id, &env, prec),
+                        eval_ball(&arena, s1, &env, prec),
+                    ) && b_orig.is_finite()
+                        && b_simp.is_finite()
+                    {
+                        prop_assert!(
+                            b_orig.sub(&b_simp, prec).contains_zero(),
+                            "value mismatch at x={probe} ({goal:?}) for `{code}` -> `{}`",
+                            print_code(&to_display(&arena, &syms, s1, &DisplayOptions::default()))
+                        );
+                    }
+                }
+            }
+        }
     }
 }

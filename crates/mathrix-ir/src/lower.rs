@@ -83,8 +83,9 @@ fn lower_node(
         }
         SNodeKind::Neg(inner) => {
             // Preserve exact negative literals directly when negating an integer/decimal literal
-            // without extra Mul(-1, n) wrapper.
-            match &ast.get(*inner).kind {
+            // (including parenthesized literals like `-(0)` or `-(3.5)`) without extra `Mul(-1, n)`.
+            let unwrapped = unwrap_parens(ast, *inner);
+            match &ast.get(unwrapped).kind {
                 SNodeKind::IntLit(s) => {
                     let val = -Integer::parse_decimal(s)?;
                     Ok(arena.int(val)?)
@@ -114,11 +115,22 @@ fn lower_node(
                         work.push((*a, negated));
                     }
                     _ => {
-                        let lowered = lower_node(ast, cur, arena, syms, ctx, next_depth)?;
                         if negated {
-                            terms.push(arena.neg(lowered)?);
+                            let unwrapped = unwrap_parens(ast, cur);
+                            let term = match &ast.get(unwrapped).kind {
+                                SNodeKind::IntLit(s) => arena.int(-Integer::parse_decimal(s)?)?,
+                                SNodeKind::DecimalLit(s) => {
+                                    arena.rat(-Rational::from_decimal_str(s)?)?
+                                }
+                                _ => {
+                                    let lowered =
+                                        lower_node(ast, cur, arena, syms, ctx, next_depth)?;
+                                    arena.neg(lowered)?
+                                }
+                            };
+                            terms.push(term);
                         } else {
-                            terms.push(lowered);
+                            terms.push(lower_node(ast, cur, arena, syms, ctx, next_depth)?);
                         }
                     }
                 }
@@ -229,14 +241,11 @@ fn lower_call(
     if let Some(builtin) = BuiltinFn::from_name_and_arity(&lower_name, args.len()) {
         let mut lowered_args = Vec::with_capacity(args.len());
         for (i, &arg_id) in args.iter().enumerate() {
-            let mut val = lower_node(ast, arg_id, arena, syms, ctx, depth)?;
-            if i == 0
-                && builtin.is_forward_trig()
-                && ctx.angle == AngleMode::Degree
-                && !contains_explicit_degree(ast, arg_id)
-            {
-                val = scale_by_deg_to_rad(arena, val)?;
-            }
+            let val = if i == 0 && builtin.is_forward_trig() && ctx.angle == AngleMode::Degree {
+                lower_degree_trig_arg(ast, arg_id, arena, syms, ctx, depth)?
+            } else {
+                lower_node(ast, arg_id, arena, syms, ctx, depth)?
+            };
             lowered_args.push(val);
         }
         return Ok(arena.apply_builtin(builtin, lowered_args)?);
@@ -248,6 +257,79 @@ fn lower_call(
     }
     let fn_sym = syms.intern(name);
     Ok(arena.apply_user(fn_sym, lowered_args)?)
+}
+
+/// Lowers the argument of a forward trig function when [`AngleMode::Degree`] is active.
+///
+/// Distributes the `π/180` conversion factor term-by-term across top-level additive chains so
+/// mixed expressions like `sin(30° + 60)` or `sin(x + 90°)` scale only the terms that do NOT
+/// already carry an explicit `°` suffix (never double-scaling `30°` or leaving `60` unscaled).
+fn lower_degree_trig_arg(
+    ast: &SurfaceAst,
+    id: SId,
+    arena: &mut Arena,
+    syms: &mut SymbolTable,
+    ctx: EvalContext,
+    depth: u32,
+) -> Result<ExprId, LowerError> {
+    if depth >= MAX_LOWER_DEPTH {
+        return Err(LowerError::Interrupted(Interrupted::BudgetExceeded));
+    }
+    let next_depth = depth + 1;
+    match &ast.get(id).kind {
+        SNodeKind::Paren(inner) | SNodeKind::Pos(inner) => {
+            lower_degree_trig_arg(ast, *inner, arena, syms, ctx, next_depth)
+        }
+        SNodeKind::Neg(inner) => {
+            let inner_val = lower_degree_trig_arg(ast, *inner, arena, syms, ctx, next_depth)?;
+            Ok(arena.neg(inner_val)?)
+        }
+        SNodeKind::Add(_, _) | SNodeKind::Sub(_, _) => {
+            let mut work: Vec<(SId, bool)> = vec![(id, false)];
+            let mut terms: Vec<ExprId> = Vec::new();
+            while let Some((cur, negated)) = work.pop() {
+                match &ast.get(cur).kind {
+                    SNodeKind::Add(a, b) => {
+                        work.push((*b, negated));
+                        work.push((*a, negated));
+                    }
+                    SNodeKind::Sub(a, b) => {
+                        work.push((*b, !negated));
+                        work.push((*a, negated));
+                    }
+                    SNodeKind::Paren(inner) | SNodeKind::Pos(inner) => {
+                        work.push((*inner, negated));
+                    }
+                    _ => {
+                        let mut lowered = lower_node(ast, cur, arena, syms, ctx, next_depth)?;
+                        if !contains_explicit_degree(ast, cur) {
+                            lowered = scale_by_deg_to_rad(arena, lowered)?;
+                        }
+                        if negated {
+                            terms.push(arena.neg(lowered)?);
+                        } else {
+                            terms.push(lowered);
+                        }
+                    }
+                }
+            }
+            Ok(arena.add(terms)?)
+        }
+        _ => {
+            let mut val = lower_node(ast, id, arena, syms, ctx, next_depth)?;
+            if !contains_explicit_degree(ast, id) {
+                val = scale_by_deg_to_rad(arena, val)?;
+            }
+            Ok(val)
+        }
+    }
+}
+
+fn unwrap_parens(ast: &SurfaceAst, mut id: SId) -> SId {
+    while let SNodeKind::Paren(inner) | SNodeKind::Pos(inner) = &ast.get(id).kind {
+        id = *inner;
+    }
+    id
 }
 
 fn scale_by_deg_to_rad(arena: &mut Arena, expr: ExprId) -> Result<ExprId, LowerError> {

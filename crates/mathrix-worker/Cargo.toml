@@ -43,6 +43,7 @@ mathrix-num.workspace = true
 mathrix-proto.workspace = true
 mathrix-rules.workspace = true
 mathrix-simplify.workspace = true
+mathrix-solve.workspace = true
 mathrix-steps.workspace = true
 mathrix-syntax.workspace = true
 rustc-hash.workspace = true

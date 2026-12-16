@@ -5,7 +5,7 @@ use mathrix_steps::{Assume, RuleId, StepLevel, Template};
 use smallvec::SmallVec;
 
 use crate::helpers::{
-    MAX_BINOMIAL_EXP, MAX_FOLD_POW_BITS, as_rational, intern_rational, is_half,
+    MAX_BINOMIAL_EXP, MAX_FOLD_POW_BITS, as_rational, has_even_denom, intern_rational, is_half,
     is_provably_nonnegative, is_provably_nonzero, rebuild_term, split_base_and_exp,
     split_coeff_and_base,
 };
@@ -156,12 +156,26 @@ impl Rule for SimplifyMulRule {
             if let Some(q) = as_rational(cx.arena, f) {
                 if q.is_zero() {
                     // Indeterminate `0 * ∞` must yield `Undefined`, never `0`.
-                    let out = if has_infinity {
-                        cx.arena.constant(Constant::Undefined)?
-                    } else {
-                        cx.arena.int(0i64)?
-                    };
-                    return Ok(Some(Rewrite::simple(out, "arith.fold_mul")));
+                    if has_infinity {
+                        let out = cx.arena.constant(Constant::Undefined)?;
+                        return Ok(Some(Rewrite::simple(out, "arith.fold_mul")));
+                    }
+                    // Record non-zero constraints for any denominator factors annihilated by `0`
+                    // (e.g. `0 * (1/x) -> 0` requires `x != 0`).
+                    for &other in &factors {
+                        if let Node::Pow(b, ex) = cx.arena.get(other)
+                            && as_rational(cx.arena, *ex).is_some_and(|r| r.is_negative())
+                            && !is_provably_nonzero(cx.arena, cx.syms, *b)
+                        {
+                            assumptions.push(Assume::NonZero(*b));
+                        }
+                    }
+                    let out = cx.arena.int(0i64)?;
+                    return Ok(Some(Rewrite {
+                        after: out,
+                        why: Template::simple("arith.fold_mul"),
+                        assumptions,
+                    }));
                 }
                 if q.is_one() {
                     had_one = true;
@@ -183,7 +197,7 @@ impl Rule for SimplifyMulRule {
             }
         }
 
-        let mut combined_bases = base_groups.iter().any(|(_, exps)| exps.len() > 1);
+        let mut combined_bases = false;
         let folded_numeric = num_count > 1 || had_one;
 
         let mut out_factors: Vec<ExprId> = Vec::with_capacity(base_groups.len() + 1);
@@ -201,27 +215,52 @@ impl Rule for SimplifyMulRule {
                 if let Some(rats) = all_rat {
                     let mut sum = Rational::zero();
                     let mut had_neg = false;
+                    let mut had_even_denom = false;
                     for r in rats {
                         if r.is_negative() {
                             had_neg = true;
                         }
+                        if has_even_denom(&r) {
+                            had_even_denom = true;
+                        }
                         sum = sum + r;
                     }
-                    if sum.is_zero() {
-                        // Indeterminate `∞ / ∞` (`∞^1 * ∞^-1`) must yield `Undefined`, never `1`.
-                        if matches!(cx.arena.get(base), Node::Constant(Constant::Infinity)) {
-                            let u = cx.arena.constant(Constant::Undefined)?;
-                            return Ok(Some(Rewrite::simple(u, "arith.fold_mul")));
+                    // In Real mode, never collapse even-denominator fractional powers into a
+                    // non-even-denominator power (e.g. `sqrt(x)*sqrt(x) -> x` or
+                    // `sqrt(x)*x^(-1/2) -> 1`) unless `base` is provably non-negative.
+                    if cx.ctx.domain == DomainMode::Real
+                        && had_even_denom
+                        && !has_even_denom(&sum)
+                        && !is_provably_nonnegative(cx.arena, cx.syms, base, cx.ctx.domain)
+                    {
+                        for ex in exps {
+                            out_factors.push(cx.arena.pow(base, ex)?);
                         }
-                        if had_neg && !is_provably_nonzero(cx.arena, cx.syms, base) {
-                            assumptions.push(Assume::NonZero(base));
-                        }
-                        // base^0 = 1 (dropped from product).
-                    } else {
+                        continue;
+                    }
+                    combined_bases = true;
+                    // Indeterminate `∞ / ∞` (`∞^a * ∞^-b`) must yield `Undefined`.
+                    if had_neg
+                        && !sum.is_negative()
+                        && matches!(cx.arena.get(base), Node::Constant(Constant::Infinity))
+                    {
+                        let u = cx.arena.constant(Constant::Undefined)?;
+                        return Ok(Some(Rewrite::simple(u, "arith.fold_mul")));
+                    }
+                    // Whenever a negative power cancels partially or completely (`x/x -> 1`,
+                    // `(x-1)^2/(x-1) -> x-1`), record `base != 0`.
+                    if had_neg
+                        && !sum.is_negative()
+                        && !is_provably_nonzero(cx.arena, cx.syms, base)
+                    {
+                        assumptions.push(Assume::NonZero(base));
+                    }
+                    if !sum.is_zero() {
                         let sum_id = intern_rational(cx.arena, sum)?;
                         out_factors.push(cx.arena.pow(base, sum_id)?);
                     }
                 } else {
+                    combined_bases = true;
                     let exp_sum = cx.arena.add(exps)?;
                     out_factors.push(cx.arena.pow(base, exp_sum)?);
                 }
@@ -391,25 +430,59 @@ impl Rule for SimplifyPowRule {
             return Ok(None);
         }
 
+        // Exact integer powers of the imaginary unit: `i^k` reduces modulo 4 (`1, i, -1, -i`).
+        if matches!(cx.arena.get(base), Node::Constant(Constant::I))
+            && let Node::Integer(k) = cx.arena.get(exp).clone()
+        {
+            let four = Integer::from(4i64);
+            let mut rem = &k % &four;
+            if rem.is_negative() {
+                rem = rem + four;
+            }
+            let after = match rem.to_i64() {
+                Some(0) => cx.arena.int(1i64)?,
+                Some(1) => cx.arena.constant(Constant::I)?,
+                Some(2) => cx.arena.int(-1i64)?,
+                Some(3) => {
+                    let neg_one = cx.arena.int(-1i64)?;
+                    let imag = cx.arena.constant(Constant::I)?;
+                    cx.arena.mul(vec![neg_one, imag])?
+                }
+                _ => return Ok(None),
+            };
+            return Ok(Some(Rewrite::simple(after, "arith.fold_pow")));
+        }
+
         // `(a^b)^k -> a^(b*k)` for exact integer `k`, ONLY when mathematically sound:
         // - `b` is an exact integer (e.g. `(x^2)^3 = x^6`), OR
-        // - `a` is provably non-negative (e.g. `(sqrt(2))^2 = 2`), OR
+        // - `a` is provably non-negative under the active domain (e.g. `(sqrt(2))^2 = 2`), OR
         // - `b` is an odd-denominator rational in `DomainMode::Real` (e.g. `(cbrt(x))^3 = x`).
         // Never silently collapse `(sqrt(x))^2 -> x` when `x` could be negative in `ℝ`.
-        if let (Node::Pow(inner_base, inner_exp), Node::Integer(_)) =
+        if let (Node::Pow(inner_base, inner_exp), Node::Integer(k)) =
             (cx.arena.get(base).clone(), cx.arena.get(exp).clone())
         {
             let sound = matches!(cx.arena.get(inner_exp), Node::Integer(_))
-                || is_provably_nonnegative(cx.arena, cx.syms, inner_base)
+                || is_provably_nonnegative(cx.arena, cx.syms, inner_base, cx.ctx.domain)
                 || (cx.ctx.domain == DomainMode::Real
                     && matches!(
                         cx.arena.get(inner_exp),
-                        Node::Rational(r) if !(&r.denom() % &Integer::from(2i64)).is_zero()
+                        Node::Rational(r) if !has_even_denom(r)
                     ));
             if sound {
+                let mut assumptions = SmallVec::new();
+                if as_rational(cx.arena, inner_exp).is_some_and(|r| r.is_negative())
+                    && !k.is_positive()
+                    && !is_provably_nonzero(cx.arena, cx.syms, inner_base)
+                {
+                    assumptions.push(Assume::NonZero(inner_base));
+                }
                 let new_exp = cx.arena.mul(vec![inner_exp, exp])?;
                 let after = cx.arena.pow(inner_base, new_exp)?;
-                return Ok(Some(Rewrite::simple(after, "alg.combine_like_bases")));
+                return Ok(Some(Rewrite {
+                    after,
+                    why: Template::simple("alg.combine_like_bases"),
+                    assumptions,
+                }));
             }
         }
 

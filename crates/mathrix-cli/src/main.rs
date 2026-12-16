@@ -15,10 +15,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use mathrix_mcp::{LiveClientConfig, McpConfig, serve_stdio};
 use mathrix_proto::{
     AngleDto, DomainDto, EXIT_RUNTIME_LIMIT, EXIT_SYNTAX_OR_DOMAIN, ErrorDto, ErrorKind, EvalOpts,
-    ExternalEnvelope, GoalDto, LangDto, Request, RequestBody, StepLevelDto, VerdictDto,
-    ZeroEquivDto,
+    ExternalEnvelope, GoalDto, LangDto, Request, RequestBody, SolutionSetKindDto, StepLevelDto,
+    VerdictDto, ZeroEquivDto,
 };
 use mathrix_worker::{Limits, WorkerHandle, WorkerKind};
 
@@ -44,6 +45,17 @@ enum Commands {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// Solve an algebraic, rational, radical, or absolute-value equation symbolically.
+    Solve {
+        /// Equation (e.g. `"x^2 - 4*x + 2 = 0"`) or bare expression treated as `= 0`.
+        #[arg(allow_negative_numbers = true)]
+        equation: String,
+        /// Target variable to solve for (default: `x`).
+        #[arg(long, default_value = "x")]
+        var: String,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
     /// Verify equivalence of two expressions (`verify <lhs> <rhs>` or `verify "<lhs> == <rhs>"`).
     Verify {
         /// Left-hand side expression, or a single `"lhs == rhs"` claim.
@@ -54,6 +66,21 @@ enum Commands {
         rhs: Option<String>,
         #[command(flatten)]
         common: CommonArgs,
+    },
+    /// Run the JSON-RPC 2.0 MCP stdio server for external AI agents (`04-external-ai-mcp-ipc.md`).
+    Mcp {
+        /// Optional local Live GPUI IPC endpoint (`\\.\pipe\...` or Unix socket path; falls back to `MATHRIX_LIVE_PIPE`).
+        #[arg(long)]
+        live_pipe: Option<String>,
+        /// Optional 256-bit Live GPUI IPC session token (falls back to `MATHRIX_LIVE_TOKEN`).
+        #[arg(long)]
+        live_token: Option<String>,
+        /// Per-job hard timeout in seconds (default 15, capped at 120).
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+        /// Worker memory ceiling in `MiB` (default 2048).
+        #[arg(long, alias = "mem-limit-mb", default_value_t = 2048)]
+        mem: u64,
     },
     /// Internal isolated MXP1 worker subprocess (invoked automatically by GUI/CLI/MCP).
     #[command(hide = true)]
@@ -238,7 +265,18 @@ fn main() -> ExitCode {
             }
         }
         Commands::Eval { expr, common } => run_eval(expr, &common),
+        Commands::Solve {
+            equation,
+            var,
+            common,
+        } => run_solve(equation, var, &common),
         Commands::Verify { lhs, rhs, common } => run_verify(lhs, rhs, &common),
+        Commands::Mcp {
+            live_pipe,
+            live_token,
+            timeout,
+            mem,
+        } => run_mcp(live_pipe, live_token, timeout, mem),
     };
     ExitCode::from(code as u8)
 }
@@ -250,6 +288,44 @@ fn run_eval(expr: String, common: &CommonArgs) -> i32 {
         opts: opts.clone(),
     };
     execute_and_print("eval", body, &opts, common)
+}
+
+fn run_solve(equation: String, var: String, common: &CommonArgs) -> i32 {
+    let opts = common.to_eval_opts();
+    let body = RequestBody::Solve {
+        input: equation,
+        var,
+        opts: opts.clone(),
+    };
+    execute_and_print("solve", body, &opts, common)
+}
+
+fn run_mcp(
+    live_pipe: Option<String>,
+    live_token: Option<String>,
+    timeout_secs: u64,
+    mem_mib: u64,
+) -> i32 {
+    let env_live = LiveClientConfig::from_env();
+    let cfg = McpConfig {
+        worker_exe: None,
+        limits: Limits {
+            mem_mib,
+            timeout: Duration::from_secs(timeout_secs.clamp(1, 120)),
+        },
+        live: LiveClientConfig {
+            endpoint: live_pipe.or(env_live.endpoint),
+            token: live_token.or(env_live.token),
+            client_name: "mathrix-mcp".to_owned(),
+        },
+    };
+    match serve_stdio(cfg) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("mcp error: {e}");
+            EXIT_RUNTIME_LIMIT
+        }
+    }
 }
 
 fn run_verify(lhs: String, rhs: Option<String>, common: &CommonArgs) -> i32 {
@@ -350,6 +426,35 @@ fn emit_envelope(env: &ExternalEnvelope, exact_unicode: Option<&str>, as_json: b
             println!("{status}");
             if let Some(ce) = &res.counterexample {
                 println!("counterexample: {ce}");
+            }
+        } else if env.command == "solve"
+            && let Some(solve) = &res.solve
+        {
+            match solve.kind {
+                SolutionSetKindDto::Finite => {
+                    for (idx, sol) in solve.solutions_unicode.iter().enumerate() {
+                        let dec_suffix = solve
+                            .solutions_decimal
+                            .get(idx)
+                            .and_then(|d| d.as_deref())
+                            .map(|d| format!("  (≈ {d})"))
+                            .unwrap_or_default();
+                        println!("x{} = {sol}{dec_suffix}", idx + 1);
+                    }
+                    if !solve.extraneous_code.is_empty() {
+                        println!("rejected extraneous: {}", solve.extraneous_code.join(", "));
+                    }
+                }
+                SolutionSetKindDto::AllReals => println!("All real numbers (ℝ)"),
+                SolutionSetKindDto::NoSolution => {
+                    println!("No solution");
+                    if solve.complex_hint {
+                        println!("hint: complex solutions exist (use --domain complex)");
+                    }
+                }
+                SolutionSetKindDto::Unsupported => {
+                    println!("Unsupported equation class");
+                }
             }
         } else {
             let shown = exact_unicode

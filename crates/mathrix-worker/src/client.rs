@@ -391,8 +391,21 @@ impl WorkerHandle {
                     };
                 }
                 Ok(Err(e)) => {
-                    let err = self.classify_exit(&format!("worker protocol error: {e}"));
-                    self.kill();
+                    let msg = format!("worker protocol error: {e}");
+                    let err = if let Ok(Some(status)) = self.child.try_wait() {
+                        if let Some(guard) = &mut self.guard {
+                            guard.mark_reaped();
+                        }
+                        self.alive = false;
+                        self.classify_exit_status(Some(status), &msg)
+                    } else {
+                        self.kill();
+                        ErrorDto {
+                            kind: ErrorKind::Internal,
+                            message: msg,
+                            span: None,
+                        }
+                    };
                     return Response {
                         job_id,
                         session_rev,
@@ -452,11 +465,23 @@ impl WorkerHandle {
     }
 
     fn classify_exit(&mut self, fallback: &str) -> ErrorDto {
+        let status = self.child.wait().ok();
+        if let Some(guard) = &mut self.guard {
+            guard.mark_reaped();
+        }
+        self.classify_exit_status(status, fallback)
+    }
+
+    fn classify_exit_status(
+        &self,
+        status: Option<std::process::ExitStatus>,
+        fallback: &str,
+    ) -> ErrorDto {
         // Windows Job Object memory termination can yield STATUS_NO_MEMORY / STATUS_STACK_OVERFLOW.
         const STATUS_NO_MEMORY: i32 = -1_073_741_801_i32; // 0xC000_0017
         const STATUS_STACK_OVERFLOW: i32 = -1_073_741_571_i32; // 0xC000_00FD
 
-        let code = self.child.wait().ok().and_then(|st| st.code());
+        let code = status.and_then(|st| st.code());
         if code == Some(MEMORY_LIMIT_EXIT_CODE) {
             return ErrorDto {
                 kind: ErrorKind::MemoryLimit,

@@ -66,11 +66,18 @@ fn subtract_saturating(bytes: usize) {
 fn immediate_oom_exit() -> ! {
     #[cfg(windows)]
     {
-        // SAFETY: `ExitProcess` terminates the current process immediately without running
-        // destructors or allocating memory, which is required inside a global allocator hook.
+        // SAFETY: `TerminateProcess(GetCurrentProcess(), code)` asks the Windows kernel to
+        // terminate this process immediately without acquiring the loader lock, running `DllMain`,
+        // or invoking CRT destructors / heap allocations — matching POSIX `_exit` safely inside a
+        // global allocator hook.
         unsafe {
-            windows_sys::Win32::System::Threading::ExitProcess(MEMORY_LIMIT_EXIT_CODE as u32);
+            let cur = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            windows_sys::Win32::System::Threading::TerminateProcess(
+                cur,
+                MEMORY_LIMIT_EXIT_CODE as u32,
+            );
         }
+        std::process::abort()
     }
     #[cfg(unix)]
     {

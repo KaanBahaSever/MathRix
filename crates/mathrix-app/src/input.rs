@@ -412,8 +412,11 @@ impl EntityInputHandler for ExprInput {
         _cx: &mut Context<'_, Self>,
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
-        actual_range.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_owned())
+        let start = clamp_char_boundary(&self.content, range.start);
+        let end = clamp_char_boundary(&self.content, range.end).max(start);
+        let safe_range = start..end;
+        actual_range.replace(self.range_to_utf16(&safe_range));
+        Some(self.content[safe_range].to_owned())
     }
 
     fn selected_text_range(
@@ -507,9 +510,12 @@ impl EntityInputHandler for ExprInput {
         self.selected_range = new_selected_range_utf16.map_or_else(
             || start + new_text.len()..start + new_text.len(),
             |sel| {
-                self.range_from_utf16(
-                    &(start_u16 + sel.start.min(len_u16)..start_u16 + sel.end.min(len_u16)),
-                )
+                let s = sel.start.min(len_u16);
+                let e = sel.end.min(len_u16).max(s);
+                let r = self.range_from_utf16(&(start_u16 + s..start_u16 + e));
+                let rs = clamp_char_boundary(&self.content, r.start);
+                let re = clamp_char_boundary(&self.content, r.end).max(rs);
+                rs..re
             },
         );
         self.selection_reversed = false;

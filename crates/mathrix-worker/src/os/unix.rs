@@ -45,14 +45,28 @@ impl UnixGuard {
         Self { pid: child.id() }
     }
 
+    /// Marks the child process as already reaped so [`Self::hard_kill`] will never signal a
+    /// potentially recycled PID.
+    pub const fn mark_reaped(&mut self) {
+        self.pid = 0;
+    }
+
     /// Sends `SIGKILL` directly to the worker process and reaps it.
     pub fn hard_kill(&mut self, child: &mut Child) -> io::Result<()> {
-        if let Ok(pid) = i32::try_from(self.pid) {
-            // SAFETY: Sending `SIGKILL` to the child process PID we spawned and have not yet reaped.
+        if child.try_wait().ok().flatten().is_some() {
+            self.pid = 0;
+            return Ok(());
+        }
+        if self.pid > 0
+            && let Ok(pid) = i32::try_from(self.pid)
+        {
+            // SAFETY: `self.pid` is the non-zero PID of the child we spawned and just confirmed
+            // via `try_wait()` has not yet been reaped.
             let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
         }
         let _ = child.kill();
         let _ = child.wait();
+        self.pid = 0;
         Ok(())
     }
 }

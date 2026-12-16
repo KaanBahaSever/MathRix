@@ -1,0 +1,28 @@
+[package]
+name = "mathrix-solve"
+description = "Exact step-by-step equation solver with mandatory extraneous-root verification for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-ir.workspace = true
+mathrix-num.workspace = true
+mathrix-rules.workspace = true
+mathrix-simplify.workspace = true
+mathrix-steps.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+mathrix-syntax.workspace = true
+proptest.workspace = true

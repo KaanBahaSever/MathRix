@@ -689,7 +689,7 @@ impl Ball {
             sin_sum = sin_sum.add(&s_term, work);
             let tm = Mag::from_fbig_abs_up(&s_term.mid).add_up(s_term.rad);
             let next_d = (2 * k + 2) * (2 * k + 3);
-            let next_d_mag = Mag::from_u64_up(next_d, 0);
+            let next_d_mag = Mag::from_ubig_down(&UBig::from(next_d), 0);
             let next_b = tm.mul_up(r2_mag).div_up_by_lower(next_d_mag);
             // Geometric ratio r^2 / next_d <= 1/2 guarantees sum of remaining terms <= 2 * next_b.
             let ratio_ok = r2_mag.mul_up(Mag::from_pow2(1)) <= next_d_mag;
@@ -718,7 +718,7 @@ impl Ball {
             cos_sum = cos_sum.add(&c_term, work);
             let tm = Mag::from_fbig_abs_up(&c_term.mid).add_up(c_term.rad);
             let next_d = (2 * kc + 1) * (2 * kc + 2);
-            let next_d_mag = Mag::from_u64_up(next_d, 0);
+            let next_d_mag = Mag::from_ubig_down(&UBig::from(next_d), 0);
             let next_b = tm.mul_up(r2_mag).div_up_by_lower(next_d_mag);
             let ratio_ok = r2_mag.mul_up(Mag::from_pow2(1)) <= next_d_mag;
             let tail = next_b.mul_up(Mag::from_pow2(1));
@@ -1041,7 +1041,12 @@ fn round_fbig_to_prec(x: &FBig<HalfEven, 2>, prec: Precision) -> (FBig<HalfEven,
     if half_bit && (lower_bits || hi.bit(0)) {
         hi += UBig::ONE;
     }
-    let new_exp = repr.exponent().saturating_add(shift as isize);
+    let Ok(shift_isize) = isize::try_from(shift) else {
+        return (FBig::ZERO, Mag::INF);
+    };
+    let Some(new_exp) = repr.exponent().checked_add(shift_isize) else {
+        return (FBig::ZERO, Mag::INF);
+    };
     let signed = if sig.sign() == Sign::Negative {
         -IBig::from(hi)
     } else {
@@ -1418,6 +1423,171 @@ mod tests {
             if let Some(root_b) = b2.sqrt(prec) {
                 prop_assert!(root_b.contains_rational(&r));
             }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn prop_ball_transcendental_identities(
+            a_n in -40i64..=40,
+            a_d in 1i64..=20,
+            b_n in -40i64..=40,
+            b_d in 1i64..=20,
+            pos_n in 1i64..=200,
+            pos_d in 1i64..=50,
+            k in -4i64..=4,
+            prec_bits in 48u32..=128,
+        ) {
+            let prec = Precision(prec_bits);
+            let ra = Rational::from_i64_pair(a_n, a_d).unwrap();
+            let rb = Rational::from_i64_pair(b_n, b_d).unwrap();
+            let rp = Rational::from_i64_pair(pos_n, pos_d).unwrap();
+            let zero = Rational::zero();
+            let one = Rational::one();
+
+            // 1. exp(ln(x)) encloses x for positive rational x.
+            let bp = Ball::from_rational(&rp, prec);
+            let ln_p = bp.ln(prec).expect("positive rational has finite ln");
+            let exp_ln_p = ln_p.exp(prec);
+            prop_assert!(exp_ln_p.contains_rational(&rp));
+
+            // 2. sin(a)^2 + cos(a)^2 encloses 1.
+            let ba = Ball::from_rational(&ra, prec);
+            let (sa, ca) = ba.sin_cos(prec);
+            let pythag = sa.mul(&sa, prec).add(&ca.mul(&ca, prec), prec);
+            prop_assert!(pythag.contains_rational(&one));
+
+            // 3. tan(a) overlaps sin(a) / cos(a) whenever defined.
+            if let (Some(ta), Some(ratio)) = (ba.tan(prec), sa.div(&ca, prec)) {
+                prop_assert!(ta.sub(&ratio, prec).contains_rational(&zero));
+            }
+
+            // 4. exp(a + b) overlaps exp(a) * exp(b).
+            let bb = Ball::from_rational(&rb, prec);
+            let exp_sum = ba.add(&bb, prec).exp(prec);
+            let exp_prod = ba.exp(prec).mul(&bb.exp(prec), prec);
+            prop_assert!(exp_sum.sub(&exp_prod, prec).contains_rational(&zero));
+
+            // 5. pow_i64 & abs enclosure on exact rational.
+            let pow_r = if k >= 0 {
+                let mut acc = Rational::one();
+                for _ in 0..k {
+                    acc = &acc * &rp;
+                }
+                acc
+            } else {
+                let mut acc = Rational::one();
+                for _ in 0..(-k) {
+                    acc = &acc * &rp;
+                }
+                Rational::one().checked_div(&acc).unwrap()
+            };
+            if let Some(pow_b) = bp.pow_i64(k, prec) {
+                prop_assert!(pow_b.contains_rational(&pow_r));
+            }
+            let abs_ra = if a_n < 0 { -&ra } else { ra.clone() };
+            prop_assert!(ba.abs().contains_rational(&abs_ra));
+
+            // 6. log10(10^k) encloses k (exact integer power of 10).
+            let ten_pow_k = if k >= 0 {
+                let mut acc = Rational::one();
+                let ten = Rational::from(10);
+                for _ in 0..k {
+                    acc = &acc * &ten;
+                }
+                acc
+            } else {
+                let mut acc = Rational::one();
+                let ten = Rational::from(10);
+                for _ in 0..(-k) {
+                    acc = &acc * &ten;
+                }
+                Rational::one().checked_div(&acc).unwrap()
+            };
+            let log10_b = Ball::from_rational(&ten_pow_k, prec).log10(prec).unwrap();
+            prop_assert!(log10_b.contains_rational(&Rational::from(k)));
+
+            // 7. to_decimal monotonicity & consistency for exact non-negative rationals.
+            let lo_r = if ra <= rb { &ra } else { &rb };
+            let hi_r = if ra <= rb { &rb } else { &ra };
+            let d_lo = Ball::from_rational(lo_r, Precision(96)).to_decimal(10);
+            let d_hi = Ball::from_rational(hi_r, Precision(96)).to_decimal(10);
+            if let (Some(dl), Some(dh)) = (d_lo, d_hi) {
+                let pl = Rational::from_decimal_str(&dl.to_plain_string('.')).unwrap();
+                let ph = Rational::from_decimal_str(&dh.to_plain_string('.')).unwrap();
+                prop_assert!(pl <= ph);
+            }
+        }
+
+        #[test]
+        fn prop_mag_outward_rounding_invariants(
+            a_val in 1u64..=1_000_000_000_000u64,
+            a_exp in -60i64..=60,
+            b_val in 1u64..=1_000_000_000_000u64,
+            b_exp in -60i64..=60,
+        ) {
+            let ma_up = Mag::from_u64_up(a_val, a_exp);
+            let ma_dn = Mag::from_ubig_down(&UBig::from(a_val), a_exp);
+            let mb_up = Mag::from_u64_up(b_val, b_exp);
+            let mb_dn = Mag::from_ubig_down(&UBig::from(b_val), b_exp);
+
+            let mag_to_rat = |m: Mag| -> Rational {
+                let f = m.to_fbig_exact().unwrap();
+                let repr = f.repr();
+                let sig = Integer::from_ibig(repr.significand().clone());
+                let exp = repr.exponent();
+                if exp >= 0 {
+                    let pow2 = Integer::from_ibig(IBig::ONE << (exp as usize));
+                    Rational::from_integer(&sig * &pow2)
+                } else {
+                    let pow2 = Integer::from_ibig(IBig::ONE << ((-exp) as usize));
+                    Rational::new(sig, pow2).unwrap()
+                }
+            };
+
+            let u64_pow2_rat = |v: u64, e: i64| -> Rational {
+                let num = Integer::from_ibig(IBig::from(v));
+                if e >= 0 {
+                    let pow2 = Integer::from_ibig(IBig::ONE << (e as usize));
+                    Rational::from_integer(&num * &pow2)
+                } else {
+                    let pow2 = Integer::from_ibig(IBig::ONE << ((-e) as usize));
+                    Rational::new(num, pow2).unwrap()
+                }
+            };
+
+            let ra = u64_pow2_rat(a_val, a_exp);
+            let rb = u64_pow2_rat(b_val, b_exp);
+
+            // from_ubig_down <= exact <= from_u64_up
+            prop_assert!(mag_to_rat(ma_dn) <= ra);
+            prop_assert!(ra <= mag_to_rat(ma_up));
+            prop_assert!(mag_to_rat(mb_dn) <= rb);
+            prop_assert!(rb <= mag_to_rat(mb_up));
+
+            // add_up >= exact sum
+            let sum_m = ma_up.add_up(mb_up);
+            prop_assert!(mag_to_rat(sum_m) >= &mag_to_rat(ma_up) + &mag_to_rat(mb_up));
+
+            // mul_up >= exact product
+            let prod_m = ma_up.mul_up(mb_up);
+            prop_assert!(mag_to_rat(prod_m) >= &mag_to_rat(ma_up) * &mag_to_rat(mb_up));
+
+            // div_up_by_lower >= exact quotient (using lower bound for denominator)
+            if !mb_dn.is_zero() {
+                let div_m = ma_up.div_up_by_lower(mb_dn);
+                let exact_q = ra.checked_div(&rb).unwrap();
+                prop_assert!(mag_to_rat(div_m) >= exact_q);
+            }
+
+            // sqrt_down^2 <= ma_up <= sqrt_up^2
+            let sq_up = mag_to_rat(ma_up.sqrt_up());
+            let sq_dn = mag_to_rat(ma_up.sqrt_down());
+            let ma_r = mag_to_rat(ma_up);
+            prop_assert!(&sq_dn * &sq_dn <= ma_r);
+            prop_assert!(ma_r <= &sq_up * &sq_up);
         }
     }
 }

@@ -1,4 +1,4 @@
-use mathrix_ir::{Arena, ExprId, Interrupted, Node, SymbolTable};
+use mathrix_ir::{Arena, DomainMode, ExprId, Interrupted, Node, SymbolTable};
 use mathrix_num::{Integer, Rational};
 
 /// Maximum bit length allowed when eagerly folding `Integer ^ Integer` (64 Mbit, Contract §6).
@@ -95,22 +95,40 @@ pub(crate) fn is_provably_nonzero(arena: &Arena, syms: &SymbolTable, id: ExprId)
     }
 }
 
-/// Returns `true` if `id` is provably non-negative (`>= 0`).
-pub(crate) fn is_provably_nonnegative(arena: &Arena, syms: &SymbolTable, id: ExprId) -> bool {
+/// Returns `true` if `id` is provably non-negative (`>= 0`) under the active `domain`.
+///
+/// In `DomainMode::Complex`, `exp(z)` and even powers `z^(2k)` are NOT necessarily non-negative
+/// (e.g. `exp(i*pi) = -1` and `i^2 = -1`), so only literal non-negative numbers, positive real
+/// constants, `|...|`, and symbols explicitly assumed non-negative qualify.
+pub(crate) fn is_provably_nonnegative(
+    arena: &Arena,
+    syms: &SymbolTable,
+    id: ExprId,
+    domain: DomainMode,
+) -> bool {
     match arena.get(id) {
         Node::Integer(i) => !i.is_negative(),
         Node::Rational(r) => !r.is_negative(),
         Node::Constant(mathrix_ir::Constant::Pi | mathrix_ir::Constant::E)
-        | Node::Apply(
-            mathrix_ir::Func::Builtin(mathrix_ir::BuiltinFn::Abs | mathrix_ir::BuiltinFn::Exp),
-            _,
-        ) => true,
+        | Node::Apply(mathrix_ir::Func::Builtin(mathrix_ir::BuiltinFn::Abs), _) => true,
+        Node::Apply(mathrix_ir::Func::Builtin(mathrix_ir::BuiltinFn::Exp), _) => {
+            domain == DomainMode::Real
+        }
         Node::Symbol(s) => syms.assumptions(*s).is_nonnegative(),
         Node::Pow(_, exp) => {
-            matches!(arena.get(*exp), Node::Integer(k) if k.to_i64().is_some_and(|v| v > 0 && v % 2 == 0))
+            domain == DomainMode::Real
+                && matches!(
+                    arena.get(*exp),
+                    Node::Integer(k) if k.to_i64().is_some_and(|v| v > 0 && v % 2 == 0)
+                )
         }
         _ => false,
     }
+}
+
+/// Returns `true` if `r`'s reduced denominator is even (e.g., `1/2`, `3/4`).
+pub(crate) fn has_even_denom(r: &Rational) -> bool {
+    (&r.denom() % &Integer::from(2i64)).is_zero()
 }
 
 /// Checks if `id` is the exact rational `1/2`.

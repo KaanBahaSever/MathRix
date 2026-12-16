@@ -1,0 +1,22 @@
+[package]
+name = "mathrix-plot"
+description = "Reusable 120 FPS GPUI 2D Cartesian and Polar2D mathematical plotting view for MathRix"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui.workspace = true
+mathrix-eval-vm.workspace = true
+mathrix-ir.workspace = true
+mathrix-proto.workspace = true
+mathrix-syntax.workspace = true
+mathrix-theme.workspace = true

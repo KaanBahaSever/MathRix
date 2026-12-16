@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ipc::{
     AngleDto, DiagnosticDto, DomainDto, ErrorDto, ErrorKind, MetaDto, ResultDto, SizeEstimateDto,
-    StepDto, VerdictDto, VerificationDto, VerificationStatusDto, ZeroEquivDto,
+    SolveDto, StepDto, VerdictDto, VerificationDto, VerificationStatusDto, ZeroEquivDto,
 };
 
 /// External JSON schema version (`MAJOR.MINOR`).
@@ -46,6 +46,8 @@ pub struct ResultPayloadDto {
     pub zero_equiv: Option<ZeroEquivDto>,
     pub verdict: Option<VerdictDto>,
     pub counterexample: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solve: Option<SolveDto>,
 }
 
 /// Alias for structured error in external JSON 1.0.
@@ -112,6 +114,7 @@ impl ExternalEnvelope {
                 zero_equiv: dto.zero_equiv,
                 verdict: dto.verdict,
                 counterexample: dto.counterexample,
+                solve: dto.solve,
             }),
             steps: dto.steps,
             verification: dto.verification,

@@ -223,6 +223,8 @@ fn fmt_code(node: &DNode, parent_prec: u8, out: &mut String) {
                 }
                 let factor_prec = if idx > 0 && matches!(f, DNode::Neg(_)) {
                     P_UNARY + 1
+                } else if matches!(f, DNode::Frac(_, _)) {
+                    P_PROD + 1
                 } else {
                     P_PROD
                 };
@@ -239,8 +241,13 @@ fn fmt_code(node: &DNode, parent_prec: u8, out: &mut String) {
             }
             fmt_code(num, P_PROD, out);
             out.push('/');
-            // Denominator binds tighter so `a/(b*c)` and `a/(b/c)` stay unambiguous.
-            fmt_code(den, P_PROD + 1, out);
+            // Denominator binds tighter so `a/(b*c)`, `a/(b/c)`, and `a/(-b)` stay unambiguous.
+            let den_prec = if matches!(den.as_ref(), DNode::Neg(_)) {
+                P_UNARY + 1
+            } else {
+                P_PROD + 1
+            };
+            fmt_code(den, den_prec, out);
             if need_paren {
                 out.push(')');
             }

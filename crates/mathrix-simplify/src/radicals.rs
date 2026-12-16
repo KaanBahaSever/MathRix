@@ -65,6 +65,22 @@ impl Rule for ExtractRadicalRule {
                         let u = cx.arena.constant(Constant::Undefined)?;
                         return Ok(Some(Rewrite::simple(u, rule_key)));
                     }
+                    // Principal square root in ℂ: `sqrt(-n) = outer * sqrt(inner) * i`.
+                    if k == 2 && p.is_one() {
+                        let abs_n = n.abs();
+                        let (outer, inner) = extract_perfect_power_factor(&abs_n, 2);
+                        let mut factors = Vec::with_capacity(3);
+                        if !outer.is_one() {
+                            factors.push(cx.arena.int(outer)?);
+                        }
+                        if !inner.is_one() {
+                            let inner_id = cx.arena.int(inner)?;
+                            factors.push(cx.arena.pow(inner_id, exp)?);
+                        }
+                        factors.push(cx.arena.constant(Constant::I)?);
+                        let after = cx.arena.mul(factors)?;
+                        return Ok(Some(Rewrite::simple(after, rule_key)));
+                    }
                     return Ok(None);
                 }
                 // Odd-denominator rational power in ℝ: `(-|n|)^(p/k) = (-1)^p * |n|^(p/k)`
@@ -171,6 +187,13 @@ impl Rule for ExtractRadicalRule {
                         let u = cx.arena.constant(Constant::Undefined)?;
                         return Ok(Some(Rewrite::simple(u, rule_key)));
                     }
+                    if k == 2 && p.is_one() {
+                        let pos_q = cx.arena.rat(-q)?;
+                        let pos_sqrt = cx.arena.pow(pos_q, exp)?;
+                        let imag = cx.arena.constant(Constant::I)?;
+                        let after = cx.arena.mul(vec![pos_sqrt, imag])?;
+                        return Ok(Some(Rewrite::simple(after, rule_key)));
+                    }
                     return Ok(None);
                 }
                 if cx.ctx.domain != DomainMode::Real {
@@ -216,14 +239,14 @@ impl Rule for ExtractRadicalRule {
         }
 
         // Case 3: `sqrt(a^2) -> |a|` (or `a` when `a >= 0`).
-        // Valid in `DomainMode::Real` (in `ℂ`, `sqrt(i^2) = i != |i| = 1`).
+        // Valid in `DomainMode::Real` (in `ℂ`, `sqrt(i^2) = i != |i| = 1`, `sqrt(exp(i*pi)^2) = 1`).
         if k == 2
             && p.is_one()
             && let Node::Pow(inner_base, inner_exp) = cx.arena.get(base).clone()
             && let Node::Integer(pow_n) = cx.arena.get(inner_exp).clone()
             && pow_n == 2i64
         {
-            if is_provably_nonnegative(cx.arena, cx.syms, inner_base) {
+            if is_provably_nonnegative(cx.arena, cx.syms, inner_base, cx.ctx.domain) {
                 return Ok(Some(Rewrite::simple(inner_base, "radical.extract_square")));
             }
             if cx.ctx.domain == DomainMode::Real {
@@ -245,7 +268,7 @@ impl Rule for ExtractRadicalRule {
                     && let Node::Integer(pow_n) = cx.arena.get(fe).clone()
                     && pow_n == 2i64
                 {
-                    let term = if is_provably_nonnegative(cx.arena, cx.syms, fb) {
+                    let term = if is_provably_nonnegative(cx.arena, cx.syms, fb, cx.ctx.domain) {
                         fb
                     } else {
                         cx.arena.apply_builtin(BuiltinFn::Abs, vec![fb])?

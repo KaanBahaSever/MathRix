@@ -14,12 +14,16 @@ members = [
     "crates/mathrix-syntax",
     "crates/mathrix-proto",
     "crates/mathrix-theme",
+    "crates/mathrix-eval-vm",
+    "crates/mathrix-plot",
     "crates/mathrix-steps",
     "crates/mathrix-rules",
     "crates/mathrix-simplify",
     "crates/mathrix-classify",
     "crates/mathrix-calculus",
+    "crates/mathrix-solve",
     "crates/mathrix-worker",
+    "crates/mathrix-mcp",
     "crates/mathrix-cli",
     "crates/mathrix-app",
 ]
@@ -64,12 +68,16 @@ mathrix-ir = { version = "0.1.0-alpha.0", path = "crates/mathrix-ir" }
 mathrix-syntax = { version = "0.1.0-alpha.0", path = "crates/mathrix-syntax" }
 mathrix-proto = { version = "0.1.0-alpha.0", path = "crates/mathrix-proto" }
 mathrix-theme = { version = "0.1.0-alpha.0", path = "crates/mathrix-theme" }
+mathrix-eval-vm = { version = "0.1.0-alpha.0", path = "crates/mathrix-eval-vm" }
+mathrix-plot = { version = "0.1.0-alpha.0", path = "crates/mathrix-plot" }
 mathrix-steps = { version = "0.1.0-alpha.0", path = "crates/mathrix-steps" }
 mathrix-rules = { version = "0.1.0-alpha.0", path = "crates/mathrix-rules" }
 mathrix-simplify = { version = "0.1.0-alpha.0", path = "crates/mathrix-simplify" }
 mathrix-classify = { version = "0.1.0-alpha.0", path = "crates/mathrix-classify" }
 mathrix-calculus = { version = "0.1.0-alpha.0", path = "crates/mathrix-calculus" }
+mathrix-solve = { version = "0.1.0-alpha.0", path = "crates/mathrix-solve" }
 mathrix-worker = { version = "0.1.0-alpha.0", path = "crates/mathrix-worker" }
+mathrix-mcp = { version = "0.1.0-alpha.0", path = "crates/mathrix-mcp" }
 
 # Sprint 1 approved third-party dependencies (all MIT / Apache-2.0 / BSD / ISC / Unicode)
 dashu-int = "0.4"
@@ -87,7 +95,13 @@ unicode-ident = "1.0"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
 ] }

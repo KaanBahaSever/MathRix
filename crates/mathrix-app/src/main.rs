@@ -10,6 +10,7 @@
 
 mod i18n;
 mod input;
+mod persistence;
 mod theme_adapter;
 mod worker_bridge;
 mod workspace;
@@ -35,12 +36,18 @@ fn main() -> ExitCode {
         return run_worker_mode(&args);
     }
 
-    application().run(|cx: &mut App| {
+    let initial_file = args
+        .get(1)
+        .filter(|a| !a.starts_with('-'))
+        .map(std::path::PathBuf::from);
+
+    application().run(move |cx: &mut App| {
         cx.set_global(AppTheme::default_theme());
         bind_input_keys(cx);
         bind_workspace_keys(cx);
 
-        let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.0), px(780.0)), cx);
+        let file_for_window = initial_file.clone();
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -50,7 +57,15 @@ fn main() -> ExitCode {
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| MathrixWorkspace::new(window, cx)),
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut ws = MathrixWorkspace::new(window, cx);
+                    if let Some(path) = file_for_window {
+                        ws.open_worksheet_path(&path, cx);
+                    }
+                    ws
+                })
+            },
         );
 
         cx.spawn(async move |cx| {

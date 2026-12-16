@@ -18,7 +18,7 @@ use mathrix_proto::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::eval::{SessionState, run_diff, run_eval, run_verify};
+use crate::eval::{SessionState, run_diff, run_eval, run_solve, run_verify};
 
 enum WorkerCmd {
     Request(Request, CancelToken),
@@ -124,6 +124,7 @@ pub fn run_stdio_worker() -> Result<(), ProtoError> {
 
     // 3. Main compute loop.
     let mut state = SessionState::new();
+    let mut stdout_broken = false;
     for cmd in rx {
         match cmd {
             WorkerCmd::Shutdown => break,
@@ -143,6 +144,9 @@ pub fn run_stdio_worker() -> Result<(), ProtoError> {
                     RequestBody::Diff { input, var, opts } => {
                         run_diff(&mut state, &input, &var, &opts, &cancel)
                     }
+                    RequestBody::Solve { input, var, opts } => {
+                        run_solve(&mut state, &input, &var, &opts, &cancel)
+                    }
                 };
                 if let Ok(mut map) = cancel_map.lock() {
                     map.remove(&job_id);
@@ -153,13 +157,18 @@ pub fn run_stdio_worker() -> Result<(), ProtoError> {
                     result,
                 }));
                 if send_frame(&stdout, &resp).is_err() {
+                    stdout_broken = true;
                     break;
                 }
             }
         }
     }
 
-    let _ = reader_handle.join();
+    // If stdout broke while stdin is still open, do not block forever waiting on the stdin reader
+    // thread; the process exits immediately after returning from `run_worker_stdio`.
+    if !stdout_broken {
+        let _ = reader_handle.join();
+    }
     Ok(())
 }
 

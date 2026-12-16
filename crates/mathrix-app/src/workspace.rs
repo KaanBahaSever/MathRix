@@ -14,35 +14,56 @@
 //! - **Bottom Expression Input Bar** with native IME [`ExprInput`] and decimal separator toggle
 //!   (`Auto / . / ,`).
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, SharedString, Subscription, Window,
-    actions, div, prelude::*, px,
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, SharedString,
+    Subscription, Window, actions, div, prelude::*, px,
 };
-use mathrix_classify::{ChipAction, ChipSpec, Classification, classify, detect_polar_curve};
+use mathrix_classify::{
+    ChipAction, ChipSpec, Classification, InputKind, classify, detect_polar_curve,
+};
 use mathrix_ir::{AngleMode, DomainMode};
+use mathrix_mcp::{LiveGateConfig, LiveServer, default_live_endpoint, generate_session_token};
+use mathrix_plot::{PlotLabels, PlotView, RootMarker};
 use mathrix_proto::{
-    AngleDto, DomainDto, ErrorDto, ErrorKind, EvalOpts, GoalDto, LangDto, RequestBody, ResultDto,
-    StepLevelDto,
+    AngleDto, CellCacheDto, CellKindDto, DecimalDisplayDto, DomainDto, ErrorDto, ErrorKind,
+    EvalOpts, GoalDto, LIVE_PROTOCOL_VERSION, LangDto, LiveAction, LiveCellSummary, LiveResponse,
+    LiveScope, PlotConfigDto, RequestBody, ResultDto, SceneKind, SolutionSetKindDto, StepLevelDto,
+    WorksheetCellDto, WorksheetDoc, WorksheetSettingsDto, current_build_id, hash_cell_input,
 };
 use mathrix_syntax::{DecimalMark, ParseConfig, parse};
 use mathrix_theme::{Theme, ThemeId, ThemeMode, ThemeSpec};
 
 use crate::i18n::{UiLocale, fold_turkish_search};
 use crate::input::{ExprInput, InputEvent, InputPalette};
+use crate::persistence::{default_worksheet_path, load_worksheet, save_worksheet_atomic};
 use crate::theme_adapter::{AppTheme, to_gpui};
 use crate::worker_bridge::WorkerBridge;
 
-actions!(mathrix_workspace, [OpenCommandPalette, CancelActiveJob]);
+actions!(
+    mathrix_workspace,
+    [
+        OpenCommandPalette,
+        CancelActiveJob,
+        SaveWorksheet,
+        OpenWorksheet
+    ]
+);
 
-/// Registers workspace-level shortcuts (`Ctrl+K` / `Cmd+K` palette, `Esc` cancel).
+/// Registers workspace-level shortcuts (`Ctrl+K`, `Ctrl+S`, `Ctrl+O`, `Esc`).
 pub(crate) fn bind_workspace_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-k", OpenCommandPalette, None),
         KeyBinding::new("cmd-k", OpenCommandPalette, None),
+        KeyBinding::new("ctrl-s", SaveWorksheet, None),
+        KeyBinding::new("cmd-s", SaveWorksheet, None),
+        KeyBinding::new("ctrl-o", OpenWorksheet, None),
+        KeyBinding::new("cmd-o", OpenWorksheet, None),
         KeyBinding::new("escape", CancelActiveJob, None),
     ]);
 }
@@ -95,23 +116,43 @@ impl DecimalSetting {
         }
     }
 
-    const fn short_label(self, lang: LangDto) -> &'static str {
+    fn localized_label(self, locale: &UiLocale, lang: LangDto) -> String {
         match self {
-            Self::Auto => match lang {
-                LangDto::Tr => "Auto (,)",
-                LangDto::En => "Auto (.)",
-            },
-            Self::Dot => "Dot (.)",
-            Self::Comma => "Comma (,)",
+            Self::Auto => {
+                let mark = match lang {
+                    LangDto::Tr => ",",
+                    LangDto::En => ".",
+                };
+                let auto = locale.get("settings.decimal_auto", "Auto");
+                let short = auto.split('(').next().unwrap_or(auto).trim();
+                format!("{short} ({mark})")
+            }
+            Self::Dot => locale.get("settings.decimal_dot", "Dot (.)").to_owned(),
+            Self::Comma => locale.get("settings.decimal_comma", "Comma (,)").to_owned(),
         }
     }
 }
+
+/// Hard cap on queued incoming Live AI IPC actions between 50 ms UI drain ticks.
+const MAX_LIVE_QUEUE: usize = 64;
 
 #[derive(Clone, Debug)]
 struct SolutionEntry {
     action_label: String,
     result: Result<ResultDto, ErrorDto>,
     steps_expanded: bool,
+    from_cache: bool,
+}
+
+#[derive(Clone, Debug)]
+enum IncomingLiveEvent {
+    AppendCell {
+        stable_id: String,
+        input_code: String,
+    },
+    RenderPlotScene {
+        config: PlotConfigDto,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -128,21 +169,31 @@ enum CellStatus {
 #[derive(Clone, Debug)]
 struct WorksheetCell {
     id: u64,
+    stable_id: String,
+    kind: CellKindDto,
     input_raw: String,
     input_canonical: String,
+    note_markdown: Option<String>,
     classification: Classification,
     solutions: Vec<SolutionEntry>,
     status: CellStatus,
     stale: bool,
     overflow_open: bool,
     last_action: Option<ChipAction>,
+    ai_authored: bool,
+    plot_config: Option<PlotConfigDto>,
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Root GPUI view for the MathRix desktop window.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct MathrixWorkspace {
     focus_handle: FocusHandle,
     input: Entity<ExprInput>,
     palette_input: Entity<ExprInput>,
+    plot_view: Entity<PlotView>,
+    plot_drawer_open: bool,
+    active_plot_cell_id: Option<u64>,
     _subscriptions: Vec<Subscription>,
     bridge: WorkerBridge,
     cells: Vec<WorksheetCell>,
@@ -156,6 +207,28 @@ pub(crate) struct MathrixWorkspace {
     locale: UiLocale,
     palette_open: bool,
     palette_query: String,
+    // `.mathrix` persistence state & lossless round-trip metadata (ADR-0013)
+    current_file: Option<PathBuf>,
+    read_only_doc: bool,
+    doc_title: String,
+    doc_definitions: Vec<(String, String)>,
+    doc_assumptions: Vec<String>,
+    doc_digits: u32,
+    doc_extra: BTreeMap<String, serde_json::Value>,
+    settings_extra: BTreeMap<String, serde_json::Value>,
+    status_banner: Option<String>,
+    // Opt-in Live AI IPC state (OFF by default!)
+    live_server: Option<LiveServer>,
+    live_active: bool,
+    live_scope_read: bool,
+    live_scope_append: bool,
+    live_scope_plot: bool,
+    live_token: String,
+    live_endpoint: String,
+    live_queue: Arc<Mutex<Vec<IncomingLiveEvent>>>,
+    live_cells_snapshot: Arc<Mutex<Vec<LiveCellSummary>>>,
+    live_ai_seq: Arc<AtomicU64>,
+    live_poll_gen: Arc<AtomicBool>,
 }
 
 impl Focusable for MathrixWorkspace {
@@ -188,6 +261,15 @@ impl MathrixWorkspace {
             .to_owned();
         let palette_input = cx.new(|cx| ExprInput::new(palette_placeholder, input_palette, cx));
 
+        let plot_theme = theme.clone();
+        let init_plot_labels = build_plot_labels(&locale);
+        let plot_view = cx.new(|cx| {
+            let mut pv = PlotView::new(plot_theme);
+            pv.set_angle_mode(AngleMode::Degree, cx);
+            pv.set_labels(init_plot_labels, cx);
+            pv
+        });
+
         let sub_input = cx.subscribe_in(&input, window, Self::on_input_event);
         let sub_palette = cx.subscribe_in(&palette_input, window, Self::on_palette_input_event);
 
@@ -195,6 +277,9 @@ impl MathrixWorkspace {
             focus_handle: cx.focus_handle(),
             input,
             palette_input,
+            plot_view,
+            plot_drawer_open: false,
+            active_plot_cell_id: None,
             _subscriptions: vec![sub_input, sub_palette],
             bridge: WorkerBridge::new(),
             cells: Vec::new(),
@@ -207,6 +292,26 @@ impl MathrixWorkspace {
             locale,
             palette_open: false,
             palette_query: String::new(),
+            current_file: None,
+            read_only_doc: false,
+            doc_title: "Untitled Worksheet".to_owned(),
+            doc_definitions: Vec::new(),
+            doc_assumptions: Vec::new(),
+            doc_digits: 20,
+            doc_extra: BTreeMap::new(),
+            settings_extra: BTreeMap::new(),
+            status_banner: None,
+            live_server: None,
+            live_active: false,
+            live_scope_read: false,
+            live_scope_append: false,
+            live_scope_plot: false,
+            live_token: String::new(),
+            live_endpoint: default_live_endpoint(),
+            live_queue: Arc::new(Mutex::new(Vec::new())),
+            live_cells_snapshot: Arc::new(Mutex::new(Vec::new())),
+            live_ai_seq: Arc::new(AtomicU64::new(1)),
+            live_poll_gen: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -277,6 +382,588 @@ impl MathrixWorkspace {
         self.cancel_or_close(window, cx);
     }
 
+    fn on_save_worksheet(
+        &mut self,
+        _: &SaveWorksheet,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.save_worksheet(cx);
+    }
+
+    fn on_open_worksheet(
+        &mut self,
+        _: &OpenWorksheet,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let path = self
+            .current_file
+            .clone()
+            .unwrap_or_else(default_worksheet_path);
+        self.open_worksheet_path(&path, cx);
+    }
+
+    /// Pulls any pan/zoom edits from the active `PlotView` back into its owning cell before saving.
+    fn sync_active_plot_config(&mut self, cx: &Context<'_, Self>) {
+        if let Some(cell_id) = self.active_plot_cell_id
+            && let Some(cfg) = self.plot_view.read(cx).current_config()
+            && let Some(cell) = self.cells.iter_mut().find(|c| c.id == cell_id)
+        {
+            cell.plot_config = Some(cfg);
+        }
+    }
+
+    /// Exports the current workspace to a deterministic `.mathrix` document (`ADR-0013`),
+    /// preserving document metadata, note cells, definitions, assumptions, and unknown `extra` fields.
+    pub(crate) fn to_worksheet_doc(&self) -> WorksheetDoc {
+        let build_id = current_build_id();
+        let decimal_display = match self.decimal_setting {
+            DecimalSetting::Auto => DecimalDisplayDto::Auto,
+            DecimalSetting::Dot => DecimalDisplayDto::Dot,
+            DecimalSetting::Comma => DecimalDisplayDto::Comma,
+        };
+        let cells = self
+            .cells
+            .iter()
+            .map(|c| {
+                let cache = if c.kind == CellKindDto::Math {
+                    c.solutions.last().and_then(|sol| {
+                        let dto = sol.result.as_ref().ok()?;
+                        let candidate = CellCacheDto {
+                            build_id: build_id.to_owned(),
+                            input_hash: hash_cell_input(&c.input_canonical),
+                            exact_code: Some(dto.exact_code.clone()),
+                            exact_unicode: Some(dto.exact_unicode.clone()),
+                            decimal_guaranteed: dto.decimal_guaranteed.clone(),
+                            ..CellCacheDto::default()
+                        };
+                        if candidate.is_valid_for(build_id, &c.input_canonical) {
+                            Some(candidate)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                WorksheetCellDto {
+                    id: c.stable_id.clone(),
+                    kind: c.kind,
+                    input_code: c.input_canonical.clone(),
+                    note_markdown: c.note_markdown.clone(),
+                    ai_authored: c.ai_authored,
+                    plot: c.plot_config.clone(),
+                    cache,
+                    extra: c.extra.clone(),
+                }
+            })
+            .collect();
+
+        WorksheetDoc {
+            title: self.doc_title.clone(),
+            settings: WorksheetSettingsDto {
+                angle: self.angle,
+                domain: self.domain,
+                decimal_display,
+                digits: self.doc_digits,
+                extra: self.settings_extra.clone(),
+            },
+            definitions: self.doc_definitions.clone(),
+            assumptions: self.doc_assumptions.clone(),
+            cells,
+            extra: self.doc_extra.clone(),
+            ..WorksheetDoc::default()
+        }
+    }
+
+    /// Atomically saves the current worksheet as `.mathrix` on a background executor thread so
+    /// disk fsync and Windows sharing-violation retries NEVER block the 120 FPS GPUI UI thread.
+    pub(crate) fn save_worksheet(&mut self, cx: &mut Context<'_, Self>) {
+        if self.read_only_doc {
+            self.status_banner = Some(
+                self.locale
+                    .get(
+                        "file.read_only_newer",
+                        "Opened read-only: file format version is newer than this MathRix build",
+                    )
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        self.sync_active_plot_config(cx);
+        let target = self
+            .current_file
+            .clone()
+            .unwrap_or_else(default_worksheet_path);
+        let doc = self.to_worksheet_doc();
+        self.status_banner = Some(
+            self.locale
+                .get("file.saving", "Saving worksheet…")
+                .to_owned(),
+        );
+        cx.notify();
+
+        let target_bg = target.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { save_worksheet_atomic(&target_bg, &doc) })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                match res {
+                    Ok(()) => {
+                        ws.current_file = Some(target.clone());
+                        let tpl = ws.locale.get("file.saved_path", "Saved to {path}");
+                        ws.status_banner =
+                            Some(tpl.replace("{path}", &target.display().to_string()));
+                    }
+                    Err(err) => {
+                        let tpl = ws
+                            .locale
+                            .get("file.save_error", "Could not save worksheet: {reason}");
+                        ws.status_banner = Some(tpl.replace("{reason}", &err.to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens a `.mathrix` worksheet on a background executor thread **without evaluating any cell
+    /// or sampling any plot** (`ADR-0013` DoS-by-document safe).
+    pub(crate) fn open_worksheet_path(&mut self, path: &Path, cx: &mut Context<'_, Self>) {
+        let path_owned = path.to_path_buf();
+        let build_id = current_build_id().to_owned();
+        self.status_banner = Some(
+            self.locale
+                .get("file.opening", "Opening worksheet…")
+                .to_owned(),
+        );
+        cx.notify();
+
+        let path_bg = path_owned.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { load_worksheet(&path_bg, &build_id) })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                match res {
+                    Ok(parsed) => {
+                        ws.current_file = Some(path_owned.clone());
+                        ws.read_only_doc = parsed.read_only;
+                        ws.doc_title = parsed.doc.title;
+                        ws.doc_definitions = parsed.doc.definitions;
+                        ws.doc_assumptions = parsed.doc.assumptions;
+                        ws.doc_digits = parsed.doc.settings.digits.clamp(1, 10_000);
+                        ws.doc_extra = parsed.doc.extra;
+                        ws.settings_extra = parsed.doc.settings.extra;
+                        ws.angle = parsed.doc.settings.angle;
+                        ws.domain = parsed.doc.settings.domain;
+                        ws.decimal_setting = match parsed.doc.settings.decimal_display {
+                            DecimalDisplayDto::Auto => DecimalSetting::Auto,
+                            DecimalDisplayDto::Dot => DecimalSetting::Dot,
+                            DecimalDisplayDto::Comma => DecimalSetting::Comma,
+                        };
+                        ws.sync_plot_angle(cx);
+                        ws.cells.clear();
+                        ws.active_plot_cell_id = None;
+                        ws.next_cell_id = 1;
+
+                        for cell_dto in parsed.doc.cells {
+                            let id = ws.next_cell_id;
+                            ws.next_cell_id += 1;
+                            let parsed_expr =
+                                parse(&cell_dto.input_code, &ParseConfig::default());
+                            let classification = classify(&parsed_expr.ast);
+                            let default_action = choose_default_runnable_action(&classification);
+                            let mut solutions = Vec::new();
+                            if cell_dto.kind == CellKindDto::Math
+                                && let Some(cache) = cell_dto.cache
+                            {
+                                solutions.push(SolutionEntry {
+                                    action_label: ws
+                                        .locale
+                                        .get("cell.cached_badge", "From cache")
+                                        .to_owned(),
+                                    result: Ok(ResultDto {
+                                        exact_code: cache.exact_code.unwrap_or_default(),
+                                        exact_unicode: cache.exact_unicode.unwrap_or_default(),
+                                        decimal_guaranteed: cache.decimal_guaranteed,
+                                        ..ResultDto::default()
+                                    }),
+                                    steps_expanded: false,
+                                    from_cache: true,
+                                });
+                            }
+                            let stable_id = if cell_dto.id.is_empty() {
+                                format!("cell-{id:04}")
+                            } else {
+                                cell_dto.id
+                            };
+                            let is_math = cell_dto.kind == CellKindDto::Math;
+                            ws.cells.push(WorksheetCell {
+                                id,
+                                stable_id,
+                                kind: cell_dto.kind,
+                                input_raw: cell_dto.input_code.clone(),
+                                input_canonical: cell_dto.input_code,
+                                note_markdown: cell_dto.note_markdown,
+                                classification,
+                                solutions,
+                                status: CellStatus::Idle,
+                                stale: is_math,
+                                overflow_open: false,
+                                last_action: is_math.then_some(default_action),
+                                ai_authored: cell_dto.ai_authored,
+                                plot_config: cell_dto.plot,
+                                extra: cell_dto.extra,
+                            });
+                        }
+
+                        // ADR-0013 zero-eval-on-open: NEVER evaluate CAS or compile/sample plot
+                        // expressions automatically during open; plots remain passive until clicked.
+                        ws.status_banner = Some(if parsed.read_only {
+                            ws.locale
+                                .get(
+                                    "file.read_only_newer",
+                                    "Opened read-only: file format version is newer than this MathRix build",
+                                )
+                                .to_owned()
+                        } else {
+                            ws.locale
+                                .get(
+                                    "file.opened_no_eval",
+                                    "Worksheet loaded (not evaluated — press Update all to recompute)",
+                                )
+                                .to_owned()
+                        });
+                        ws.refresh_live_snapshot();
+                    }
+                    Err(err) => {
+                        let tpl = ws
+                            .locale
+                            .get("file.open_error", "Could not open worksheet: {reason}");
+                        ws.status_banner = Some(tpl.replace("{reason}", &err.to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_live_ai(&mut self, cx: &mut Context<'_, Self>) {
+        if self.live_active {
+            self.disconnect_live_ai(cx);
+            return;
+        }
+        let Ok(token) = generate_session_token() else {
+            let tpl = self
+                .locale
+                .get("live.start_error", "Could not start Live AI: {reason}");
+            self.status_banner = Some(tpl.replace("{reason}", "CSPRNG error"));
+            cx.notify();
+            return;
+        };
+        let endpoint = default_live_endpoint();
+        let cfg = LiveGateConfig {
+            enabled: true,
+            read_worksheet: true,
+            append_cell: true,
+            render_plot_scene: true,
+            token: token.clone(),
+            endpoint: endpoint.clone(),
+            last_client: None,
+        };
+        self.refresh_live_snapshot();
+        let queue = Arc::clone(&self.live_queue);
+        let snap = Arc::clone(&self.live_cells_snapshot);
+        let ai_seq = Arc::clone(&self.live_ai_seq);
+        let handler: mathrix_mcp::live_ipc::LiveActionHandler =
+            Arc::new(move |action, _client| match action {
+                LiveAction::ReadWorksheet => {
+                    let cells = snap.lock().map(|g| g.clone()).unwrap_or_default();
+                    LiveResponse {
+                        protocol_version: LIVE_PROTOCOL_VERSION.to_owned(),
+                        applied: true,
+                        cells: Some(cells),
+                        ..LiveResponse::default()
+                    }
+                }
+                LiveAction::AppendCell { input_code } => {
+                    let trimmed = input_code.trim();
+                    if trimmed.is_empty() {
+                        return LiveResponse::err("append_cell `input_code` must be non-empty");
+                    }
+                    let Ok(mut q) = queue.lock() else {
+                        return LiveResponse::err("live AI queue lock poisoned");
+                    };
+                    if q.len() >= MAX_LIVE_QUEUE {
+                        return LiveResponse::err("live AI event queue is full");
+                    }
+                    let seq = ai_seq.fetch_add(1, Ordering::Relaxed);
+                    let stable_id = format!("ai-cell-{seq:04}");
+                    q.push(IncomingLiveEvent::AppendCell {
+                        stable_id: stable_id.clone(),
+                        input_code: trimmed.to_owned(),
+                    });
+                    LiveResponse {
+                        protocol_version: LIVE_PROTOCOL_VERSION.to_owned(),
+                        applied: true,
+                        cell_id: Some(stable_id),
+                        ..LiveResponse::default()
+                    }
+                }
+                LiveAction::RenderPlotScene { config } => {
+                    if !matches!(config.kind, SceneKind::Curve2D | SceneKind::Polar2D) {
+                        return LiveResponse::err(
+                            "unsupported plot scene kind (only Curve2D and Polar2D are supported)",
+                        );
+                    }
+                    if config.expr.trim().is_empty() {
+                        return LiveResponse::err("render_plot_scene `expr` must be non-empty");
+                    }
+                    let Ok(mut q) = queue.lock() else {
+                        return LiveResponse::err("live AI queue lock poisoned");
+                    };
+                    if q.len() >= MAX_LIVE_QUEUE {
+                        return LiveResponse::err("live AI event queue is full");
+                    }
+                    let scene_tag = match config.kind {
+                        SceneKind::Polar2D => "polar_2d".to_owned(),
+                        _ => "curve_2d".to_owned(),
+                    };
+                    q.push(IncomingLiveEvent::RenderPlotScene { config });
+                    LiveResponse {
+                        protocol_version: LIVE_PROTOCOL_VERSION.to_owned(),
+                        applied: true,
+                        scene_id: Some(scene_tag),
+                        ..LiveResponse::default()
+                    }
+                }
+            });
+
+        match LiveServer::start(cfg, handler) {
+            Ok(server) => {
+                self.live_server = Some(server);
+                self.live_active = true;
+                self.live_scope_read = true;
+                self.live_scope_append = true;
+                self.live_scope_plot = true;
+                self.live_token = token;
+                self.live_endpoint = endpoint;
+                let poll_flag = Arc::new(AtomicBool::new(true));
+                self.live_poll_gen = Arc::clone(&poll_flag);
+                Self::spawn_live_event_poller(poll_flag, cx);
+                let tpl = self
+                    .locale
+                    .get("live.connected", "Live AI listening on {pipe}");
+                self.status_banner = Some(tpl.replace("{pipe}", &self.live_endpoint));
+            }
+            Err(err) => {
+                let tpl = self
+                    .locale
+                    .get("live.start_error", "Could not start Live AI: {reason}");
+                self.status_banner = Some(tpl.replace("{reason}", &err.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_live_scope(&mut self, scope: LiveScope, cx: &mut Context<'_, Self>) {
+        let next = match scope {
+            LiveScope::ReadWorksheet => {
+                self.live_scope_read = !self.live_scope_read;
+                self.live_scope_read
+            }
+            LiveScope::AppendCell => {
+                self.live_scope_append = !self.live_scope_append;
+                self.live_scope_append
+            }
+            LiveScope::RenderPlotScene => {
+                self.live_scope_plot = !self.live_scope_plot;
+                self.live_scope_plot
+            }
+        };
+        if let Some(srv) = &self.live_server {
+            srv.gate().set_scope(scope, next);
+        }
+        cx.notify();
+    }
+
+    fn disconnect_live_ai(&mut self, cx: &mut Context<'_, Self>) {
+        self.live_poll_gen.store(false, Ordering::Release);
+        if let Some(mut srv) = self.live_server.take() {
+            // Wake the overlapped IPC listener immediately, then finish joining off the UI thread.
+            srv.request_shutdown();
+            cx.background_executor()
+                .spawn(async move {
+                    srv.shutdown();
+                })
+                .detach();
+        }
+        self.live_active = false;
+        self.live_scope_read = false;
+        self.live_scope_append = false;
+        self.live_scope_plot = false;
+        self.live_token.clear();
+        self.status_banner = Some(
+            self.locale
+                .get("live.disconnected", "Live AI disconnected")
+                .to_owned(),
+        );
+        cx.notify();
+    }
+
+    fn copy_live_token(&mut self, cx: &mut Context<'_, Self>) {
+        if self.live_active && !self.live_token.is_empty() {
+            #[cfg(windows)]
+            let snippet = format!(
+                "$env:MATHRIX_LIVE_PIPE='{}'; $env:MATHRIX_LIVE_TOKEN='{}'",
+                self.live_endpoint, self.live_token
+            );
+            #[cfg(not(windows))]
+            let snippet = format!(
+                "export MATHRIX_LIVE_PIPE='{}' MATHRIX_LIVE_TOKEN='{}'",
+                self.live_endpoint, self.live_token
+            );
+            cx.write_to_clipboard(ClipboardItem::new_string(snippet));
+            self.status_banner = Some(
+                self.locale
+                    .get("live.token_copied", "Token copied")
+                    .to_owned(),
+            );
+            cx.notify();
+        }
+    }
+
+    fn spawn_live_event_poller(active: Arc<AtomicBool>, cx: &mut Context<'_, Self>) {
+        cx.spawn(async move |this, cx| {
+            while active.load(Ordering::Acquire) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                if !active.load(Ordering::Acquire) {
+                    break;
+                }
+                let ok = this
+                    .update(cx, |ws, cx| {
+                        ws.drain_live_events(cx);
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn drain_live_events(&mut self, cx: &mut Context<'_, Self>) {
+        let events: Vec<IncomingLiveEvent> = {
+            let Ok(mut q) = self.live_queue.lock() else {
+                return;
+            };
+            if q.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *q)
+        };
+        for ev in events {
+            match ev {
+                IncomingLiveEvent::AppendCell {
+                    stable_id,
+                    input_code,
+                } => {
+                    self.append_ai_cell(stable_id, &input_code, cx);
+                }
+                IncomingLiveEvent::RenderPlotScene { config } => {
+                    self.active_plot_cell_id = None;
+                    self.open_plot_config(&config, Vec::new(), cx);
+                }
+            }
+        }
+        self.refresh_live_snapshot();
+        cx.notify();
+    }
+
+    fn append_ai_cell(&mut self, stable_id: String, input_code: &str, cx: &mut Context<'_, Self>) {
+        let trimmed = input_code.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let parsed = parse(&trimmed, &ParseConfig::default());
+        let classification = classify(&parsed.ast);
+        let default_action = choose_default_runnable_action(&classification);
+        let cell_id = self.next_cell_id;
+        self.next_cell_id += 1;
+        self.cells.push(WorksheetCell {
+            id: cell_id,
+            stable_id,
+            kind: CellKindDto::Math,
+            input_raw: trimmed.clone(),
+            input_canonical: trimmed,
+            note_markdown: None,
+            classification,
+            solutions: Vec::new(),
+            status: CellStatus::Idle,
+            stale: false,
+            overflow_open: false,
+            last_action: Some(default_action.clone()),
+            ai_authored: true,
+            plot_config: None,
+            extra: BTreeMap::new(),
+        });
+        self.dispatch_cell_action(cell_id, &default_action, cx);
+    }
+
+    fn refresh_live_snapshot(&self) {
+        if let Ok(mut snap) = self.live_cells_snapshot.lock() {
+            *snap = self
+                .cells
+                .iter()
+                .map(|c| {
+                    let last_ok = c.solutions.last().and_then(|s| s.result.as_ref().ok());
+                    LiveCellSummary {
+                        id: c.stable_id.clone(),
+                        input_code: c.input_canonical.clone(),
+                        exact_code: last_ok.map(|r| r.exact_code.clone()),
+                        decimal_guaranteed: last_ok.and_then(|r| r.decimal_guaranteed.clone()),
+                        ai_authored: c.ai_authored,
+                    }
+                })
+                .collect();
+        }
+    }
+
+    fn sync_plot_angle(&self, cx: &mut Context<'_, Self>) {
+        let mode = match self.angle {
+            AngleDto::Deg => AngleMode::Degree,
+            AngleDto::Rad => AngleMode::Radian,
+        };
+        self.plot_view.update(cx, |pv, cx| {
+            pv.set_angle_mode(mode, cx);
+        });
+    }
+
+    fn open_plot_config(
+        &mut self,
+        cfg: &PlotConfigDto,
+        roots: Vec<RootMarker>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.plot_drawer_open = true;
+        self.sync_plot_angle(cx);
+        self.plot_view.update(cx, |pv, cx| {
+            pv.apply_config_with_roots(cfg, roots, cx);
+        });
+        cx.notify();
+    }
+
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.palette_open = !self.palette_open;
         if self.palette_open {
@@ -333,11 +1020,23 @@ impl MathrixWorkspace {
         self.palette_input.update(cx, |inp, cx| {
             inp.set_appearance(pal, pal_placeholder, cx);
         });
+        let plot_labels = build_plot_labels(&self.locale);
+        let plot_angle = match self.angle {
+            AngleDto::Deg => AngleMode::Degree,
+            AngleDto::Rad => AngleMode::Radian,
+        };
+        self.plot_view.update(cx, |pv, cx| {
+            pv.set_theme(theme, cx);
+            pv.set_angle_mode(plot_angle, cx);
+            pv.set_labels(plot_labels, cx);
+        });
     }
 
     fn mark_cells_stale(&mut self) {
         for cell in &mut self.cells {
-            if !cell.solutions.is_empty() {
+            if cell.kind == CellKindDto::Math
+                && (!cell.solutions.is_empty() || cell.plot_config.is_some())
+            {
                 cell.stale = true;
             }
         }
@@ -361,12 +1060,15 @@ impl MathrixWorkspace {
             AngleDto::Deg => AngleDto::Rad,
             AngleDto::Rad => AngleDto::Deg,
         };
+        self.sync_plot_angle(cx);
         self.mark_cells_stale();
         cx.notify();
     }
 
     fn switch_to_radians_and_rerun(&mut self, cell_id: u64, cx: &mut Context<'_, Self>) {
         self.angle = AngleDto::Rad;
+        self.sync_plot_angle(cx);
+        self.mark_cells_stale();
         let action = self
             .cells
             .iter()
@@ -429,20 +1131,27 @@ impl MathrixWorkspace {
 
         self.cells.push(WorksheetCell {
             id: cell_id,
+            stable_id: format!("cell-{cell_id:04}"),
+            kind: CellKindDto::Math,
             input_raw: trimmed,
             input_canonical: canonical,
+            note_markdown: None,
             classification,
             solutions: Vec::new(),
             status: CellStatus::Idle,
             stale: false,
             overflow_open: false,
             last_action: Some(default_action.clone()),
+            ai_authored: false,
+            plot_config: None,
+            extra: BTreeMap::new(),
         });
 
         self.input.update(cx, |inp, cx| {
             inp.clear(window, cx);
         });
 
+        self.refresh_live_snapshot();
         self.dispatch_cell_action(cell_id, &default_action, cx);
         cx.notify();
     }
@@ -459,11 +1168,89 @@ impl MathrixWorkspace {
         }
         if matches!(action, ChipAction::ComputeInComplex) {
             self.domain = DomainDto::Complex;
-            self.dispatch_cell_action(cell_id, &ChipAction::Evaluate, cx);
+            self.mark_cells_stale();
+            let rerun_action = self
+                .cells
+                .iter()
+                .find(|c| c.id == cell_id)
+                .and_then(|c| c.last_action.clone())
+                .unwrap_or(ChipAction::Evaluate);
+            self.dispatch_cell_action(cell_id, &rerun_action, cx);
+            return;
+        }
+        if matches!(
+            action,
+            ChipAction::Plot2D { .. } | ChipAction::PlotPolar2D { .. }
+        ) {
+            let kind = match action {
+                ChipAction::PlotPolar2D { .. } => SceneKind::Polar2D,
+                _ => SceneKind::Curve2D,
+            };
+            let unsupported_plot_msg = self
+                .locale
+                .get("plot.unsupported_scene", "Unsupported plot scene type")
+                .to_owned();
+            let plot_target = {
+                let Some(cell) = self.cells.iter_mut().find(|c| c.id == cell_id) else {
+                    return;
+                };
+                if kind == SceneKind::Curve2D
+                    && matches!(
+                        cell.classification.kind,
+                        InputKind::Point2D | InputKind::Ode | InputKind::DefiniteIntegral
+                    )
+                {
+                    cell.stale = false;
+                    Err(unsupported_plot_msg)
+                } else {
+                    // For `diff(...)`, plot the computed symbolic derivative if available!
+                    let expr = if kind == SceneKind::Curve2D
+                        && cell.classification.kind == InputKind::DerivativeCall
+                    {
+                        cell.solutions
+                            .iter()
+                            .rev()
+                            .find_map(|s| s.result.as_ref().ok().map(|r| r.exact_code.clone()))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| cell.input_canonical.clone())
+                    } else {
+                        cell.input_canonical.clone()
+                    };
+                    let roots = extract_solver_root_markers(cell);
+                    let cfg = match &cell.plot_config {
+                        Some(existing) if existing.kind == kind && existing.expr == expr => {
+                            existing.clone()
+                        }
+                        _ => PlotConfigDto {
+                            kind,
+                            expr,
+                            ..PlotConfigDto::default()
+                        },
+                    };
+                    cell.plot_config = Some(cfg.clone());
+                    cell.stale = false;
+                    cell.last_action = Some(action.clone());
+                    Ok((cfg, roots))
+                }
+            };
+            match plot_target {
+                Ok((cfg, roots)) => {
+                    self.active_plot_cell_id = Some(cell_id);
+                    self.open_plot_config(&cfg, roots, cx);
+                }
+                Err(msg) => {
+                    self.status_banner = Some(msg);
+                    cx.notify();
+                }
+            }
             return;
         }
 
         let action_label = self.format_action_title(action);
+        let stub_msg = self
+            .locale
+            .get("palette.stub_upcoming", "Scheduled for a later milestone")
+            .to_owned();
         let Some(cell) = self.cells.iter_mut().find(|c| c.id == cell_id) else {
             return;
         };
@@ -471,7 +1258,7 @@ impl MathrixWorkspace {
         let canonical = cell.input_canonical.clone();
 
         let opts = EvalOpts {
-            digits: 20,
+            digits: self.doc_digits.clamp(1, 10_000),
             steps: StepLevelDto::Student,
             angle: self.angle,
             domain: self.domain,
@@ -482,7 +1269,7 @@ impl MathrixWorkspace {
             },
         };
 
-        let body = match build_request_body(&canonical, action, opts) {
+        let body = match build_request_body(&canonical, action, opts, &stub_msg) {
             Ok(b) => b,
             Err(note) => {
                 cell.solutions.push(SolutionEntry {
@@ -493,6 +1280,7 @@ impl MathrixWorkspace {
                         span: None,
                     }),
                     steps_expanded: false,
+                    from_cache: false,
                 });
                 cell.status = CellStatus::Done;
                 cell.stale = false;
@@ -552,13 +1340,37 @@ impl MathrixWorkspace {
                     if was_cancelled {
                         cell.status = CellStatus::Cancelled;
                     } else {
+                        let solved_roots_plot = if let Ok(dto) = &resp.result
+                            && let Some(solve) = &dto.solve
+                            && solve.kind == SolutionSetKindDto::Finite
+                            && !solve.solutions_code.is_empty()
+                        {
+                            Some(cell.input_canonical.clone())
+                        } else {
+                            None
+                        };
                         cell.solutions.push(SolutionEntry {
                             action_label,
                             result: resp.result,
                             steps_expanded: false,
+                            from_cache: false,
                         });
                         cell.status = CellStatus::Done;
+                        let roots = extract_solver_root_markers(cell);
+                        if let Some(expr) = solved_roots_plot
+                            && !roots.is_empty()
+                        {
+                            let cfg = PlotConfigDto {
+                                kind: SceneKind::Curve2D,
+                                expr,
+                                ..PlotConfigDto::default()
+                            };
+                            cell.plot_config = Some(cfg.clone());
+                            ws.active_plot_cell_id = Some(cell_id);
+                            ws.open_plot_config(&cfg, roots, cx);
+                        }
                     }
+                    ws.refresh_live_snapshot();
                     cx.notify();
                 }
             });
@@ -585,9 +1397,24 @@ impl MathrixWorkspace {
                 .locale
                 .get("chips.differentiate_wrt", "Diff d/d{var}")
                 .replace("{var}", var),
+            ChipAction::Integrate { .. } => {
+                self.locale.get("chips.integral", "Integral").to_owned()
+            }
+            ChipAction::Limit { .. } => self.locale.get("chips.limit", "Limit").to_owned(),
+            ChipAction::TaylorSeries { .. } => {
+                self.locale.get("chips.taylor", "Taylor Series").to_owned()
+            }
+            ChipAction::Factor => self.locale.get("chips.factor", "Factor").to_owned(),
             ChipAction::PolarSlope { .. } => self
                 .locale
                 .get("chips.polar_slope", "Slope dy/dx")
+                .to_owned(),
+            ChipAction::PolarArea { .. } => {
+                self.locale.get("chips.polar_area", "Polar Area").to_owned()
+            }
+            ChipAction::PolarToCartesian => self
+                .locale
+                .get("chips.polar_to_cartesian", "To Cartesian")
                 .to_owned(),
             ChipAction::PlotPolar2D { .. } => {
                 self.locale.get("chips.polar_plot", "Plot Polar").to_owned()
@@ -597,20 +1424,102 @@ impl MathrixWorkspace {
                 .locale
                 .get("chips.solve_for", "Solve for {var}")
                 .replace("{var}", var),
-            _ => format!("{action:?}"),
+            ChipAction::IsPrime => self.locale.get("chips.is_prime", "Is Prime?").to_owned(),
+            ChipAction::PrimeFactors => self
+                .locale
+                .get("chips.prime_factors", "Prime Factors")
+                .to_owned(),
+            ChipAction::Divisors => self.locale.get("chips.divisors", "Divisors").to_owned(),
+            ChipAction::SolveOde => self.locale.get("chips.solve_ode", "Solve ODE").to_owned(),
+            ChipAction::ComputeInComplex => self
+                .locale
+                .get("warnings.compute_in_complex", "Compute in ℂ")
+                .to_owned(),
+            ChipAction::SwitchToRadians => self
+                .locale
+                .get("warnings.switch_to_rad", "Switch to Radians")
+                .to_owned(),
         }
+    }
+
+    fn error_kind_label(&self, kind: ErrorKind) -> String {
+        match kind {
+            ErrorKind::Syntax => self.locale.get("errors.syntax", "Syntax error"),
+            ErrorKind::Domain => self.locale.get("errors.domain", "Domain error"),
+            ErrorKind::Unsupported => self
+                .locale
+                .get("errors.unsupported", "Unsupported operation"),
+            ErrorKind::Cancelled => self.locale.get("errors.cancelled", "Cancelled"),
+            ErrorKind::Timeout => self.locale.get("errors.timeout", "Time limit exceeded"),
+            ErrorKind::MemoryLimit => self.locale.get("errors.memory", "Memory limit exceeded"),
+            ErrorKind::BackendUnavailable => self.locale.get("errors.worker", "Worker error"),
+            ErrorKind::Internal => self.locale.get("errors.internal", "Engine error"),
+        }
+        .to_owned()
     }
 
     fn filtered_palette_items(&self) -> Vec<PaletteItem> {
         let is_tr = self.lang == LangDto::Tr;
+        let hint_solve = self
+            .locale
+            .get("palette.hint_solve", "Solve equation")
+            .to_owned();
+        let hint_plot = self.locale.get("palette.hint_plot", "Plot 2D").to_owned();
+        let hint_diff = self
+            .locale
+            .get("palette.hint_diff", "Differentiate")
+            .to_owned();
+        let hint_eval = self.locale.get("palette.hint_eval", "Evaluate").to_owned();
+        let hint_live = self.locale.get("palette.hint_live", "Live IPC").to_owned();
+        let hint_theme = self.locale.get("topbar.theme", "Theme").to_owned();
+        let hint_mode = if is_tr { "Mod" } else { "Mode" }.to_owned();
         let all = vec![
+            PaletteItem {
+                title: if is_tr {
+                    "Denklem çöz: x^2 - 4*x + 2 = 0".to_owned()
+                } else {
+                    "Solve quadratic: x^2 - 4*x + 2 = 0".to_owned()
+                },
+                hint: hint_solve,
+                cmd: PaletteCmd::RunExpr("x^2 - 4*x + 2 = 0".to_owned()),
+            },
+            PaletteItem {
+                title: if is_tr {
+                    "Asimptotlu grafik: 1/(x - 1)".to_owned()
+                } else {
+                    "Plot asymptote: 1/(x - 1)".to_owned()
+                },
+                hint: hint_plot.clone(),
+                cmd: PaletteCmd::PlotExpr(SceneKind::Curve2D, "1/(x - 1)".to_owned()),
+            },
+            PaletteItem {
+                title: self.locale.get("file.save", "Save (.mathrix)").to_owned(),
+                hint: "Ctrl+S".to_owned(),
+                cmd: PaletteCmd::SaveWorksheet,
+            },
+            PaletteItem {
+                title: self.locale.get("file.open", "Open (.mathrix)").to_owned(),
+                hint: "Ctrl+O".to_owned(),
+                cmd: PaletteCmd::OpenWorksheet,
+            },
+            PaletteItem {
+                title: if self.live_active {
+                    self.locale
+                        .get("live.disable", "Disable Live AI")
+                        .to_owned()
+                } else {
+                    self.locale.get("live.enable", "Enable Live AI").to_owned()
+                },
+                hint: hint_live,
+                cmd: PaletteCmd::ToggleLiveAi,
+            },
             PaletteItem {
                 title: if is_tr {
                     "Türev al: diff(x^3 * sin(x), x)".to_owned()
                 } else {
                     "Differentiate: diff(x^3 * sin(x), x)".to_owned()
                 },
-                hint: "Calculus".to_owned(),
+                hint: hint_diff,
                 cmd: PaletteCmd::RunExpr("diff(x^3 * sin(x), x)".to_owned()),
             },
             PaletteItem {
@@ -619,7 +1528,7 @@ impl MathrixWorkspace {
                 } else {
                     "Polar cardioid: r = 1 + cos(theta)".to_owned()
                 },
-                hint: "Polar2D".to_owned(),
+                hint: hint_plot,
                 cmd: PaletteCmd::RunExpr("r = 1 + cos(theta)".to_owned()),
             },
             PaletteItem {
@@ -628,7 +1537,7 @@ impl MathrixWorkspace {
                 } else {
                     "Simplify radical: sqrt(8) + 2".to_owned()
                 },
-                hint: "Exact + 20d".to_owned(),
+                hint: hint_eval.clone(),
                 cmd: PaletteCmd::RunExpr("sqrt(8) + 2".to_owned()),
             },
             PaletteItem {
@@ -637,7 +1546,7 @@ impl MathrixWorkspace {
                 } else {
                     "Huge power guard: 2^(2^30)".to_owned()
                 },
-                hint: "Zero OOM".to_owned(),
+                hint: hint_eval,
                 cmd: PaletteCmd::RunExpr("2^(2^30)".to_owned()),
             },
             PaletteItem {
@@ -646,7 +1555,7 @@ impl MathrixWorkspace {
                 } else {
                     "Toggle Angle Mode (Deg / Rad)".to_owned()
                 },
-                hint: "Mode".to_owned(),
+                hint: hint_mode.clone(),
                 cmd: PaletteCmd::ToggleAngle,
             },
             PaletteItem {
@@ -655,7 +1564,7 @@ impl MathrixWorkspace {
                 } else {
                     "Toggle Domain (ℝ Real / ℂ Complex)".to_owned()
                 },
-                hint: "Mode".to_owned(),
+                hint: hint_mode,
                 cmd: PaletteCmd::ToggleDomain,
             },
             PaletteItem {
@@ -664,7 +1573,7 @@ impl MathrixWorkspace {
                 } else {
                     "Theme: Notebook (Light)".to_owned()
                 },
-                hint: "Theme".to_owned(),
+                hint: hint_theme.clone(),
                 cmd: PaletteCmd::SetTheme(ThemeSpec::new(ThemeId::Defter, ThemeMode::Light)),
             },
             PaletteItem {
@@ -673,7 +1582,7 @@ impl MathrixWorkspace {
                 } else {
                     "Theme: Night Notebook (Dark)".to_owned()
                 },
-                hint: "Theme".to_owned(),
+                hint: hint_theme.clone(),
                 cmd: PaletteCmd::SetTheme(ThemeSpec::new(ThemeId::Defter, ThemeMode::Dark)),
             },
             PaletteItem {
@@ -682,7 +1591,7 @@ impl MathrixWorkspace {
                 } else {
                     "Theme: Sky (Light)".to_owned()
                 },
-                hint: "Theme".to_owned(),
+                hint: hint_theme.clone(),
                 cmd: PaletteCmd::SetTheme(ThemeSpec::new(ThemeId::Gokyuzu, ThemeMode::Light)),
             },
             PaletteItem {
@@ -691,7 +1600,7 @@ impl MathrixWorkspace {
                 } else {
                     "Theme: Night Sky (Dark)".to_owned()
                 },
-                hint: "Theme".to_owned(),
+                hint: hint_theme.clone(),
                 cmd: PaletteCmd::SetTheme(ThemeSpec::new(ThemeId::Gokyuzu, ThemeMode::Dark)),
             },
             PaletteItem {
@@ -700,7 +1609,7 @@ impl MathrixWorkspace {
                 } else {
                     "Theme: Prism (Light)".to_owned()
                 },
-                hint: "Theme".to_owned(),
+                hint: hint_theme.clone(),
                 cmd: PaletteCmd::SetTheme(ThemeSpec::new(ThemeId::Prizma, ThemeMode::Light)),
             },
             PaletteItem {
@@ -709,7 +1618,7 @@ impl MathrixWorkspace {
                 } else {
                     "Theme: Night Prism (Dark)".to_owned()
                 },
-                hint: "Theme".to_owned(),
+                hint: hint_theme,
                 cmd: PaletteCmd::SetTheme(ThemeSpec::new(ThemeId::Prizma, ThemeMode::Dark)),
             },
         ];
@@ -735,6 +1644,23 @@ impl MathrixWorkspace {
         self.palette_open = false;
         match cmd {
             PaletteCmd::RunExpr(expr) => self.submit_expression(&expr, window, cx),
+            PaletteCmd::PlotExpr(kind, expr) => {
+                let cfg = PlotConfigDto {
+                    kind,
+                    expr,
+                    ..PlotConfigDto::default()
+                };
+                self.open_plot_config(&cfg, Vec::new(), cx);
+            }
+            PaletteCmd::SaveWorksheet => self.save_worksheet(cx),
+            PaletteCmd::OpenWorksheet => {
+                let path = self
+                    .current_file
+                    .clone()
+                    .unwrap_or_else(default_worksheet_path);
+                self.open_worksheet_path(&path, cx);
+            }
+            PaletteCmd::ToggleLiveAi => self.toggle_live_ai(cx),
             PaletteCmd::ToggleAngle => self.toggle_angle(cx),
             PaletteCmd::ToggleDomain => self.toggle_domain(cx),
             PaletteCmd::SetTheme(spec) => self.set_theme(spec, cx),
@@ -770,6 +1696,21 @@ impl MathrixWorkspace {
             .locale
             .get("topbar.update_all", "Update all")
             .to_owned();
+        let live_active = self.live_active;
+        let live_label = self
+            .locale
+            .get("topbar.live_ai_active", "Live AI")
+            .to_owned();
+        let copy_tok_label = self.locale.get("live.copy_token", "Copy token").to_owned();
+        let disconnect_label = self
+            .locale
+            .get("topbar.live_ai_disconnect", "Disconnect")
+            .to_owned();
+        let plot_toggle_label = if self.plot_drawer_open {
+            self.locale.get("topbar.view_split", "Split").to_owned()
+        } else {
+            self.locale.get("topbar.view_plot", "Plot").to_owned()
+        };
 
         div()
             .h(px(42.0))
@@ -868,6 +1809,138 @@ impl MathrixWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .when(live_active, |row| {
+                        let scope_read = self.live_scope_read;
+                        let scope_append = self.live_scope_append;
+                        let scope_plot = self.live_scope_plot;
+                        let (lbl_r, lbl_a, lbl_p) = if is_tr {
+                            ("Oku", "Ekle", "Grafik")
+                        } else {
+                            ("Read", "Append", "Plot")
+                        };
+                        row.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(to_gpui(theme.math.exact_badge))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(to_gpui(theme.math.exact))
+                                        .child(format!("● {live_label}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-live-scope-read")
+                                        .cursor_pointer()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(5.0))
+                                        .bg(to_gpui(if scope_read {
+                                            c.chip_primary_bg
+                                        } else {
+                                            c.card
+                                        }))
+                                        .text_size(px(10.0))
+                                        .text_color(to_gpui(if scope_read {
+                                            c.chip_primary_text
+                                        } else {
+                                            c.muted
+                                        }))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_live_scope(LiveScope::ReadWorksheet, cx);
+                                        }))
+                                        .child(lbl_r),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-live-scope-append")
+                                        .cursor_pointer()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(5.0))
+                                        .bg(to_gpui(if scope_append {
+                                            c.chip_primary_bg
+                                        } else {
+                                            c.card
+                                        }))
+                                        .text_size(px(10.0))
+                                        .text_color(to_gpui(if scope_append {
+                                            c.chip_primary_text
+                                        } else {
+                                            c.muted
+                                        }))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_live_scope(LiveScope::AppendCell, cx);
+                                        }))
+                                        .child(lbl_a),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-live-scope-plot")
+                                        .cursor_pointer()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(5.0))
+                                        .bg(to_gpui(if scope_plot {
+                                            c.chip_primary_bg
+                                        } else {
+                                            c.card
+                                        }))
+                                        .text_size(px(10.0))
+                                        .text_color(to_gpui(if scope_plot {
+                                            c.chip_primary_text
+                                        } else {
+                                            c.muted
+                                        }))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_live_scope(LiveScope::RenderPlotScene, cx);
+                                        }))
+                                        .child(lbl_p),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-live-copy")
+                                        .cursor_pointer()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(6.0))
+                                        .bg(to_gpui(c.card))
+                                        .text_size(px(10.0))
+                                        .text_color(to_gpui(c.text))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.copy_live_token(cx);
+                                        }))
+                                        .child(copy_tok_label),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-live-disconnect")
+                                        .cursor_pointer()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(6.0))
+                                        .bg(to_gpui(c.card))
+                                        .text_size(px(10.0))
+                                        .text_color(to_gpui(c.secondary_text))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.disconnect_live_ai(cx);
+                                        }))
+                                        .child(disconnect_label),
+                                ),
+                        )
+                    })
+                    .child(top_pill("btn-plot-drawer", plot_toggle_label, &c).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.plot_drawer_open = !this.plot_drawer_open;
+                            cx.notify();
+                        }),
+                    ))
                     .when(show_update_all, |row| {
                         row.child(
                             div()
@@ -1069,6 +2142,15 @@ impl MathrixWorkspace {
             .get("cell.exact_badge", "= Exact Result")
             .to_owned();
         let stale_label = self.locale.get("cell.stale_badge", "Outdated").to_owned();
+        let cached_label = self
+            .locale
+            .get("cell.cached_badge", "From cache")
+            .to_owned();
+        let ai_badge_label = self.locale.get("cell.ai_badge", "AI").to_owned();
+        let compute_complex_label = self
+            .locale
+            .get("warnings.compute_in_complex", "Compute in ℂ")
+            .to_owned();
         let cancel_label = self.locale.get("cell.cancel", "Cancel").to_owned();
         let cancelled_msg = self
             .locale
@@ -1115,6 +2197,42 @@ impl MathrixWorkspace {
         );
         let is_cancelled = matches!(cell.status, CellStatus::Cancelled);
 
+        // Render Markdown Note cells calmly without math smart chips or worker execution.
+        if cell.kind == CellKindDto::Note {
+            let note_text = cell
+                .note_markdown
+                .clone()
+                .unwrap_or_else(|| cell.input_raw.clone());
+            return div()
+                .w_full()
+                .max_w(px(820.0))
+                .p(px(14.0))
+                .rounded(px(theme.radii.card))
+                .bg(to_gpui(c.step_bg))
+                .border_1()
+                .border_color(to_gpui(c.border))
+                .text_size(px(14.0))
+                .text_color(to_gpui(c.text))
+                .child(note_text);
+        }
+
+        let computing_worker_label = self
+            .locale
+            .get("cell.computing_worker", "Computing in isolated worker…")
+            .to_owned();
+        let digits_tpl = self
+            .locale
+            .get("cell.digits_collapsed", "{digits} digits")
+            .to_owned();
+        let extraneous_tpl = self
+            .locale
+            .get("solve.extraneous_rejected", "Extraneous rejected: {roots}")
+            .to_owned();
+        let no_real_sol_label = self
+            .locale
+            .get("solve.no_real_solution", "No real solution")
+            .to_owned();
+
         div()
             .w_full()
             .max_w(px(820.0))
@@ -1150,6 +2268,19 @@ impl MathrixWorkspace {
                                             .text_color(to_gpui(c.muted))
                                             .child(format!("#{cell_id}")),
                                     )
+                                    .when(cell.ai_authored, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(to_gpui(m.exact_badge))
+                                                .text_size(px(10.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(to_gpui(m.exact))
+                                                .child(ai_badge_label.clone()),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(17.0))
@@ -1273,7 +2404,7 @@ impl MathrixWorkspace {
                             div()
                                 .text_size(px(12.0))
                                 .text_color(to_gpui(c.muted))
-                                .child("Computing in isolated worker…"),
+                                .child(computing_worker_label),
                         )
                         .child(
                             div()
@@ -1313,6 +2444,8 @@ impl MathrixWorkspace {
                 let hide_steps = hide_steps_label.clone();
                 let deg_warn = deg_warn_text.clone();
                 let switch_rad = switch_rad_label.clone();
+                let cached_badge = cached_label.clone();
+                let complex_btn_label = compute_complex_label.clone();
 
                 match &sol.result {
                     Ok(dto) => {
@@ -1330,228 +2463,340 @@ impl MathrixWorkspace {
                         let deg_hint = dto.degree_calculus_hint;
                         let size_est = dto.size_estimate.clone();
                         let dec_val = dto.decimal_guaranteed.clone();
+                        let from_cache = sol.from_cache;
+                        let solve_info = dto.solve.clone();
+                        let complex_hint = solve_info.as_ref().is_some_and(|s| s.complex_hint);
+                        let extraneous_list = solve_info
+                            .as_ref()
+                            .map(|s| s.extraneous_code.clone())
+                            .unwrap_or_default();
 
+                        let digits_tpl_card = digits_tpl.clone();
+                        let extraneous_tpl_card = extraneous_tpl.clone();
+                        let no_real_sol_card = no_real_sol_label.clone();
+
+                        // Connected Solution Card with crisp 3 px `c.primary` left accent stripe
                         div()
                             .w_full()
-                            .p(px(16.0))
                             .rounded(px(theme.radii.card))
                             .bg(to_gpui(c.card))
                             .border_1()
                             .border_color(to_gpui(c.border))
-                            .border_l(px(3.0))
+                            .overflow_hidden()
                             .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            // Header pill: action + Exact Result badge
+                            .flex_row()
+                            .child(div().w(px(3.0)).flex_shrink_0().bg(to_gpui(c.primary)))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .p(px(16.0))
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    // Header pill: action + Exact Result badge
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(8.0))
+                                            .justify_between()
                                             .child(
-                                                div()
-                                                    .px(px(8.0))
-                                                    .py(px(2.0))
-                                                    .rounded_full()
-                                                    .bg(to_gpui(m.exact_badge))
-                                                    .text_size(px(11.0))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(to_gpui(m.exact))
-                                                    .child(exact_badge),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(to_gpui(c.muted))
-                                                    .child(sol.action_label.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(to_gpui(c.muted))
-                                            .child(format!("{:.1} ms", dto.meta.timing_ms)),
-                                    ),
-                            )
-                            // Primary Exact Unicode Result (24 px — largest thing on screen!)
-                            .when(show_exact_line, |card| {
-                                card.child(
-                                    div()
-                                        .text_size(px(24.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(to_gpui(m.exact))
-                                        .child(shown_exact),
-                                )
-                            })
-                            // Guaranteed Decimal Approximation
-                            .when_some(
-                                if show_dec_line { dec_val } else { None },
-                                |card, dec| {
-                                    card.child(
-                                        div()
-                                            .text_size(px(15.0))
-                                            .text_color(to_gpui(m.approx))
-                                            .child(format!("≈ {dec}")),
-                                    )
-                                },
-                            )
-                            // Unmaterialized Huge Power SizeEstimate Card (e.g. 2^(2^30))
-                            .when_some(size_est, |card, est| {
-                                card.child(
-                                    div()
-                                        .px(px(12.0))
-                                        .py(px(8.0))
-                                        .rounded(px(8.0))
-                                        .bg(to_gpui(c.step_bg))
-                                        .text_size(px(13.0))
-                                        .text_color(to_gpui(m.approx))
-                                        .child(format!(
-                                            "{} digits · {}… × 10^{}",
-                                            format_grouped_u64(est.digits),
-                                            est.leading,
-                                            est.exp10
-                                        )),
-                                )
-                            })
-                            // Calm one-line Degree-mode calculus warning + Switch to Radians chip
-                            .when(deg_hint, |card| {
-                                card.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .rounded(px(8.0))
-                                        .bg(to_gpui(c.step_bg))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .text_color(to_gpui(c.secondary_text))
-                                                .child(deg_warn),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "rad-hint-{cell_id}-{sol_idx}"
-                                                )))
-                                                .cursor_pointer()
-                                                .px(px(10.0))
-                                                .py(px(3.0))
-                                                .rounded_full()
-                                                .bg(to_gpui(c.chip_primary_bg))
-                                                .text_size(px(11.0))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(to_gpui(c.chip_primary_text))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.switch_to_radians_and_rerun(cell_id, cx);
-                                                }))
-                                                .child(switch_rad),
-                                        ),
-                                )
-                            })
-                            // Expandable Step-by-Step Pedagogical Drawer (EN / TR)
-                            .when(step_count > 0, |card| {
-                                card.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "steps-btn-{cell_id}-{sol_idx}"
-                                        )))
-                                        .cursor_pointer()
-                                        .text_size(px(12.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(to_gpui(c.primary))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(target) =
-                                                this.cells.iter_mut().find(|x| x.id == cell_id)
-                                                && let Some(s) = target.solutions.get_mut(sol_idx)
-                                            {
-                                                s.steps_expanded = !s.steps_expanded;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(if steps_expanded {
-                                            format!("{hide_steps} ▴")
-                                        } else {
-                                            format!("{show_steps} ({step_count}) ▾")
-                                        }),
-                                )
-                            })
-                            .when(steps_expanded && !steps_clone.is_empty(), |card| {
-                                card.child(
-                                    div()
-                                        .w_full()
-                                        .p(px(12.0))
-                                        .rounded(px(10.0))
-                                        .bg(to_gpui(c.step_bg))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(8.0))
-                                        .children(steps_clone.into_iter().enumerate().map(
-                                            |(i, st)| {
                                                 div()
                                                     .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
+                                                    .items_center()
+                                                    .gap(px(8.0))
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.0))
+                                                            .px(px(8.0))
+                                                            .py(px(2.0))
+                                                            .rounded_full()
+                                                            .bg(to_gpui(m.exact_badge))
+                                                            .text_size(px(11.0))
                                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                                            .text_color(to_gpui(c.text))
-                                                            .child(format!(
-                                                                "{}. {}  →  {}",
-                                                                i + 1,
-                                                                st.before,
-                                                                st.after
-                                                            )),
+                                                            .text_color(to_gpui(m.exact))
+                                                            .child(exact_badge),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_size(px(11.0))
                                                             .text_color(to_gpui(c.muted))
-                                                            .child(st.why),
+                                                            .child(sol.action_label.clone()),
                                                     )
-                                            },
-                                        )),
-                                )
-                            })
+                                                    .when(from_cache, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .px(px(6.0))
+                                                                .py(px(1.0))
+                                                                .rounded_full()
+                                                                .bg(to_gpui(c.bg))
+                                                                .text_size(px(10.0))
+                                                                .text_color(to_gpui(c.muted))
+                                                                .child(cached_badge),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(to_gpui(c.muted))
+                                                    .child(format!("{:.1} ms", dto.meta.timing_ms)),
+                                            ),
+                                    )
+                                    // Primary Exact Unicode Result (24 px — largest thing on screen!)
+                                    .when(show_exact_line, |card| {
+                                        card.child(
+                                            div()
+                                                .text_size(px(24.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(to_gpui(m.exact))
+                                                .child(shown_exact),
+                                        )
+                                    })
+                                    // Guaranteed Decimal Approximation (never double-prefix `≈`)
+                                    .when_some(
+                                        if show_dec_line { dec_val } else { None },
+                                        |card, dec| {
+                                            let display_dec = if dec.contains('≈') {
+                                                dec
+                                            } else {
+                                                format!("≈ {dec}")
+                                            };
+                                            card.child(
+                                                div()
+                                                    .text_size(px(15.0))
+                                                    .text_color(to_gpui(m.approx))
+                                                    .child(display_dec),
+                                            )
+                                        },
+                                    )
+                                    // Unmaterialized Huge Power SizeEstimate Card (e.g. 2^(2^30))
+                                    .when_some(size_est, |card, est| {
+                                        let digits_lbl = digits_tpl_card.replace(
+                                            "{digits}",
+                                            &format_grouped_u64(est.digits),
+                                        );
+                                        card.child(
+                                            div()
+                                                .px(px(12.0))
+                                                .py(px(8.0))
+                                                .rounded(px(8.0))
+                                                .bg(to_gpui(c.step_bg))
+                                                .text_size(px(13.0))
+                                                .text_color(to_gpui(m.approx))
+                                                .child(format!(
+                                                    "{digits_lbl} · {}… × 10^{}",
+                                                    est.leading, est.exp10
+                                                )),
+                                        )
+                                    })
+                                    // Calm extraneous-root note when solver rejected invalid candidate roots
+                                    .when(!extraneous_list.is_empty(), |card| {
+                                        card.child(
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(8.0))
+                                                .bg(to_gpui(c.step_bg))
+                                                .text_size(px(12.0))
+                                                .text_color(to_gpui(c.muted))
+                                                .child(extraneous_tpl_card.replace(
+                                                    "{roots}",
+                                                    &extraneous_list.join(", "),
+                                                )),
+                                        )
+                                    })
+                                    // Calm `Compute in ℂ` hint chip when Δ < 0 in Real domain
+                                    .when(complex_hint, |card| {
+                                        card.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(8.0))
+                                                .bg(to_gpui(c.step_bg))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(to_gpui(c.secondary_text))
+                                                        .child(no_real_sol_card),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "complex-hint-{cell_id}-{sol_idx}"
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .px(px(10.0))
+                                                        .py(px(3.0))
+                                                        .rounded_full()
+                                                        .bg(to_gpui(c.chip_primary_bg))
+                                                        .text_size(px(11.0))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(to_gpui(c.chip_primary_text))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.dispatch_cell_action(
+                                                                    cell_id,
+                                                                    &ChipAction::ComputeInComplex,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(complex_btn_label),
+                                                ),
+                                        )
+                                    })
+                                    // Calm one-line Degree-mode calculus warning + Switch to Radians chip
+                                    .when(deg_hint, |card| {
+                                        card.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(8.0))
+                                                .bg(to_gpui(c.step_bg))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(to_gpui(c.secondary_text))
+                                                        .child(deg_warn),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "rad-hint-{cell_id}-{sol_idx}"
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .px(px(10.0))
+                                                        .py(px(3.0))
+                                                        .rounded_full()
+                                                        .bg(to_gpui(c.chip_primary_bg))
+                                                        .text_size(px(11.0))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(to_gpui(c.chip_primary_text))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.switch_to_radians_and_rerun(
+                                                                    cell_id, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(switch_rad),
+                                                ),
+                                        )
+                                    })
+                                    // Expandable Step-by-Step Pedagogical Drawer (EN / TR)
+                                    .when(step_count > 0, |card| {
+                                        card.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "steps-btn-{cell_id}-{sol_idx}"
+                                                )))
+                                                .cursor_pointer()
+                                                .text_size(px(12.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(to_gpui(c.primary))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(target) = this
+                                                        .cells
+                                                        .iter_mut()
+                                                        .find(|x| x.id == cell_id)
+                                                        && let Some(s) =
+                                                            target.solutions.get_mut(sol_idx)
+                                                    {
+                                                        s.steps_expanded = !s.steps_expanded;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(if steps_expanded {
+                                                    format!("{hide_steps} ▴")
+                                                } else {
+                                                    format!("{show_steps} ({step_count}) ▾")
+                                                }),
+                                        )
+                                    })
+                                    .when(steps_expanded && !steps_clone.is_empty(), |card| {
+                                        card.child(
+                                            div()
+                                                .w_full()
+                                                .p(px(12.0))
+                                                .rounded(px(10.0))
+                                                .bg(to_gpui(c.step_bg))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(8.0))
+                                                .children(steps_clone.into_iter().enumerate().map(
+                                                    |(i, st)| {
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(to_gpui(c.text))
+                                                                    .child(format!(
+                                                                        "{}. {}  →  {}",
+                                                                        i + 1,
+                                                                        st.before,
+                                                                        st.after
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(to_gpui(c.muted))
+                                                                    .child(st.why),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                    }),
+                            )
                     }
-                    Err(err) => div()
-                        .w_full()
-                        .p(px(14.0))
-                        .rounded(px(theme.radii.card))
-                        .bg(to_gpui(c.card))
-                        .border_1()
-                        .border_color(to_gpui(c.border))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(to_gpui(m.error))
-                                .child(format!("{} · {:?}", sol.action_label, err.kind)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(to_gpui(c.text))
-                                .child(err.message.clone()),
-                        ),
+                    Err(err) => {
+                        let kind_label = self.error_kind_label(err.kind);
+                        div()
+                            .w_full()
+                            .p(px(14.0))
+                            .rounded(px(theme.radii.card))
+                            .bg(to_gpui(c.card))
+                            .border_1()
+                            .border_color(to_gpui(c.border))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui(m.error))
+                                    .child(format!("{} · {kind_label}", sol.action_label)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(to_gpui(c.text))
+                                    .child(err.message.clone()),
+                            )
+                    }
                 }
             }))
     }
 
     fn render_bottom_bar(&self, theme: &Theme, cx: &mut Context<'_, Self>) -> gpui::Div {
         let c = theme.colors;
-        let dec_label = self.decimal_setting.short_label(self.lang);
+        let dec_label = self
+            .decimal_setting
+            .localized_label(&self.locale, self.lang);
         let run_label = self.locale.get("chips.evaluate", "Evaluate").to_owned();
 
         div()
@@ -1685,6 +2930,9 @@ impl Render for MathrixWorkspace {
             .map(|cell| self.render_cell(cell, &theme, cx))
             .collect();
 
+        let status_banner = self.status_banner.clone();
+        let plot_open = self.plot_drawer_open;
+
         div()
             .size_full()
             .flex()
@@ -1695,21 +2943,73 @@ impl Render for MathrixWorkspace {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_cancel_action))
+            .on_action(cx.listener(Self::on_save_worksheet))
+            .on_action(cx.listener(Self::on_open_worksheet))
             .child(self.render_top_bar(&theme, cx))
+            .when_some(status_banner, |root, msg| {
+                root.child(
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(5.0))
+                        .bg(to_gpui(c.step_bg))
+                        .border_b_1()
+                        .border_color(to_gpui(c.border))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(to_gpui(c.muted))
+                                .child(msg),
+                        )
+                        .child(
+                            div()
+                                .id("dismiss-status-banner")
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(to_gpui(c.muted))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.status_banner = None;
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+            })
+            // Split Main Area: Worksheet Stream (left/center) + Collapsible 2D/Polar2D Plot Drawer (right)
             .child(
                 div()
-                    .id("worksheet-scroll")
                     .flex_1()
                     .w_full()
-                    .overflow_y_scroll()
-                    .px(px(24.0))
-                    .py(px(20.0))
+                    .min_h(px(0.0))
                     .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(16.0))
-                    .when(is_empty, |area| area.child(self.render_welcome(&theme, cx)))
-                    .children(cell_views),
+                    .flex_row()
+                    .child(
+                        div()
+                            .id("worksheet-scroll")
+                            .flex_1()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .px(px(24.0))
+                            .py(px(20.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(16.0))
+                            .when(is_empty, |area| area.child(self.render_welcome(&theme, cx)))
+                            .children(cell_views),
+                    )
+                    .when(plot_open, |row| {
+                        row.child(
+                            div()
+                                .w(px(440.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .child(self.plot_view.clone()),
+                        )
+                    }),
             )
             .child(self.render_bottom_bar(&theme, cx))
             .when(self.palette_open, |root| {
@@ -1728,6 +3028,10 @@ struct PaletteItem {
 #[derive(Clone, Debug)]
 enum PaletteCmd {
     RunExpr(String),
+    PlotExpr(SceneKind, String),
+    SaveWorksheet,
+    OpenWorksheet,
+    ToggleLiveAi,
     ToggleAngle,
     ToggleDomain,
     SetTheme(ThemeSpec),
@@ -1773,22 +3077,37 @@ fn choose_default_runnable_action(classification: &Classification) -> ChipAction
             | ChipAction::Expand
             | ChipAction::Decimal
             | ChipAction::Differentiate { .. }
-            | ChipAction::PolarSlope { .. } => return primary.action.clone(),
-            ChipAction::PlotPolar2D { var } => {
-                // Polar curve starter: immediately compute exact polar tangent slope `dy/dx`
-                // while Plot2D/Polar2D drawer arrives in Sprint 3!
-                return ChipAction::PolarSlope { var: var.clone() };
-            }
+            | ChipAction::Solve { .. }
+            | ChipAction::PolarSlope { .. }
+            | ChipAction::PlotPolar2D { .. } => return primary.action.clone(),
             _ => {}
         }
     }
     ChipAction::Evaluate
 }
 
+fn build_plot_labels(locale: &UiLocale) -> PlotLabels {
+    PlotLabels {
+        title_2d: locale.get("plot.title_2d", "2D Plot").to_owned(),
+        title_polar: locale.get("plot.title_polar", "Polar Plot").to_owned(),
+        reset_label: locale.get("plot.reset_view", "Reset view").to_owned(),
+        empty_label: locale
+            .get("plot.no_plot", "Select a function or polar curve to plot")
+            .to_owned(),
+        hint_pan_zoom: locale
+            .get("plot.controls_hint", "drag to pan · scroll to zoom")
+            .to_owned(),
+        unsupported_scene: locale
+            .get("plot.unsupported_scene", "Unsupported plot scene type")
+            .to_owned(),
+    }
+}
+
 fn build_request_body(
     canonical: &str,
     action: &ChipAction,
     opts: EvalOpts,
+    stub_msg: &str,
 ) -> Result<RequestBody, String> {
     match action {
         ChipAction::Evaluate | ChipAction::Simplify | ChipAction::Expand | ChipAction::Decimal => {
@@ -1802,6 +3121,11 @@ fn build_request_body(
             var: var.clone(),
             opts,
         }),
+        ChipAction::Solve { var } => Ok(RequestBody::Solve {
+            input: canonical.to_owned(),
+            var: var.clone(),
+            opts,
+        }),
         ChipAction::PolarSlope { var } => {
             // If input is `r = f(theta)`, extract the RHS `f(theta)` cleanly.
             let rhs = extract_polar_rhs(canonical).unwrap_or_else(|| canonical.to_owned());
@@ -1810,18 +3134,58 @@ fn build_request_body(
                 opts,
             })
         }
-        ChipAction::Plot2D { .. } | ChipAction::PlotPolar2D { .. } => Err(
-            "Interactive 2D / Polar2D plotting drawer lands in Sprint 3 (`mathrix-plot`)."
-                .to_owned(),
-        ),
-        ChipAction::Solve { .. } => {
-            Err("Symbolic equation solver (`mathrix-solve`) lands in Sprint 3.".to_owned())
-        }
-        ChipAction::IsPrime | ChipAction::PrimeFactors | ChipAction::Divisors => {
-            Err("Number theory operations (`mathrix-ops-nt`) land in v0.2.".to_owned())
-        }
-        _ => Err("This operation is scheduled for an upcoming sprint.".to_owned()),
+        _ => Err(stub_msg.to_owned()),
     }
+}
+
+fn extract_solver_root_markers(cell: &WorksheetCell) -> Vec<RootMarker> {
+    const SUBS: [char; 10] = ['₀', '₁', '₂', '₃', '₄', '₅', '₆', '₇', '₈', '₉'];
+    let Some(sol) = cell.solutions.iter().rev().find_map(|s| {
+        s.result
+            .as_ref()
+            .ok()
+            .and_then(|dto| dto.solve.as_ref())
+            .filter(|sd| sd.kind == SolutionSetKindDto::Finite)
+    }) else {
+        return Vec::new();
+    };
+    let var_name = match &cell.last_action {
+        Some(ChipAction::Solve { var }) if !var.is_empty() => var.as_str(),
+        _ => cell
+            .classification
+            .primary
+            .as_ref()
+            .and_then(|p| match &p.action {
+                ChipAction::Solve { var } => Some(var.as_str()),
+                _ => None,
+            })
+            .unwrap_or("x"),
+    };
+    sol.solutions_decimal
+        .iter()
+        .enumerate()
+        .filter_map(|(i, dec_opt)| {
+            let x = dec_opt.as_deref()?.parse::<f64>().ok()?;
+            if !x.is_finite() {
+                return None;
+            }
+            let sub: String = (i + 1)
+                .to_string()
+                .chars()
+                .map(|ch| ch.to_digit(10).map_or(ch, |d| SUBS[d as usize]))
+                .collect();
+            let sym = sol
+                .solutions_unicode
+                .get(i)
+                .or_else(|| sol.solutions_code.get(i))
+                .cloned()
+                .unwrap_or_else(|| format!("{x:.4}"));
+            Some(RootMarker {
+                label: format!("{var_name}{sub} = {sym}"),
+                x,
+            })
+        })
+        .collect()
 }
 
 fn extract_polar_rhs(canonical: &str) -> Option<String> {

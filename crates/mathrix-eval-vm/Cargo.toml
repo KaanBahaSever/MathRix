@@ -1,0 +1,23 @@
+[package]
+name = "mathrix-eval-vm"
+description = "Fast bytecode evaluator, conservative Interval64 arithmetic, and asymptote-safe 2D Cartesian & Polar curve samplers for MathRix"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-ir.workspace = true
+mathrix-num.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+mathrix-syntax.workspace = true
+proptest.workspace = true
