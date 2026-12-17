@@ -734,20 +734,31 @@ pub fn export_worksheet(doc: &WorksheetDoc, format: ExportFormat) -> Result<Stri
             Ok(wrap_html_doc(&doc.title, &body))
         }
         ExportFormat::Svg => {
-            let first_code = doc
+            if let Some(first_code) = doc
                 .cells
                 .iter()
                 .find(|c| c.kind == CellKindDto::Math && !c.input_code.trim().is_empty())
                 .map(|c| c.input_code.as_str())
-                .ok_or_else(|| ExportError::Parse("worksheet contains no math cells".to_owned()))?;
-            export_expression(first_code, ExportFormat::Svg)
+            {
+                export_expression(first_code, ExportFormat::Svg)
+            } else {
+                Ok(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"></svg>"#
+                        .to_owned(),
+                )
+            }
         }
         ExportFormat::Csv => {
             let mut out = String::from("id,kind,input,exact,decimal\n");
             for cell in &doc.cells {
-                let kind = match cell.kind {
-                    CellKindDto::Math => "math",
-                    CellKindDto::Note => "note",
+                let (kind, input_text) = match cell.kind {
+                    CellKindDto::Math => ("math", cell.input_code.as_str()),
+                    CellKindDto::Note => (
+                        "note",
+                        cell.note_markdown
+                            .as_deref()
+                            .unwrap_or(cell.input_code.as_str()),
+                    ),
                 };
                 let exact = cell
                     .cache
@@ -764,7 +775,7 @@ pub fn export_worksheet(doc: &WorksheetDoc, format: ExportFormat) -> Result<Stri
                     "{},{},{},{},{}",
                     csv_escape(&cell.id),
                     kind,
-                    csv_escape(&cell.input_code),
+                    csv_escape(input_text),
                     csv_escape(exact),
                     csv_escape(dec)
                 );

@@ -26,3 +26,4 @@ thiserror.workspace = true
 [dev-dependencies]
 mathrix-simplify.workspace = true
 mathrix-syntax.workspace = true
+proptest.workspace = true

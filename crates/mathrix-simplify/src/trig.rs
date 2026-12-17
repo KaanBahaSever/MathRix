@@ -258,6 +258,9 @@ fn eval_inverse_or_hyperbolic_exact(
         }
         BuiltinFn::Asin => {
             if let Some(q) = rat {
+                if cx.ctx.domain == mathrix_ir::DomainMode::Real && q.abs() > Rational::one() {
+                    return Ok(Some(cx.arena.constant(Constant::Undefined)?));
+                }
                 if q.is_zero() {
                     return Ok(Some(cx.arena.int(0i64)?));
                 }
@@ -278,6 +281,9 @@ fn eval_inverse_or_hyperbolic_exact(
         }
         BuiltinFn::Acos => {
             if let Some(q) = rat {
+                if cx.ctx.domain == mathrix_ir::DomainMode::Real && q.abs() > Rational::one() {
+                    return Ok(Some(cx.arena.constant(Constant::Undefined)?));
+                }
                 if q.is_one() {
                     return Ok(Some(cx.arena.int(0i64)?));
                 }
@@ -289,6 +295,9 @@ fn eval_inverse_or_hyperbolic_exact(
                 }
                 if q == Rational::from_i64_pair(1, 2).expect("1/2") {
                     return Ok(Some(pi_frac(cx.arena, 1, 3)?));
+                }
+                if q == Rational::from_i64_pair(-1, 2).expect("-1/2") {
+                    return Ok(Some(pi_frac(cx.arena, 2, 3)?));
                 }
             }
             Ok(None)

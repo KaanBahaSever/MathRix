@@ -783,9 +783,49 @@ impl Ball {
         ep.add(&em, work).mul_pow2(-1).round_to(prec)
     }
 
-    /// Rigorous `tanh(x) = sinh(x) / cosh(x)` (zero platform `libm`).
+    /// Rigorous overflow-free `tanh(x)` (zero platform `libm`).
+    ///
+    /// Uses `(1 - exp(-2x)) / (1 + exp(-2x))` for positive arguments and symmetry `tanh(-x) = -tanh(x)`
+    /// for negative arguments, with a tight asymptotic enclosure `[1 - 2^(-prec-8), 1]` when `x` is
+    /// so large that `2*exp(-2x) < 2^(-prec-8)` (preventing `exp(2x)` overflow on e.g. `tanh(1000)`).
     pub fn tanh(&self, prec: Precision) -> Option<Self> {
+        if !self.is_finite() {
+            return None;
+        }
+        if self.is_exact_zero() {
+            return Some(Self::zero());
+        }
         let work = Precision::clamped(prec.0.saturating_add(24));
+        if self.is_strictly_negative() {
+            return self.neg().tanh(prec).map(|b| b.neg());
+        }
+        if self.is_strictly_positive() {
+            // Threshold `T = work.0 + 16`: for `x >= T`, `2*exp(-2x) < 2*2^(-2x) < 2^(-work.0 - 16)`.
+            let thresh = Self::from_i64(i64::from(work.0) + 16);
+            if self.sub(&thresh, work).is_strictly_positive() {
+                return Some(
+                    Self {
+                        mid: FBig::ONE,
+                        rad: Mag::from_pow2(-(i64::from(work.0) + 8)),
+                    }
+                    .round_to(prec),
+                );
+            }
+            // Stable form `tanh(x) = (1 - exp(-2x)) / (1 + exp(-2x))` with `-2x < 0` (never overflows!).
+            let e_neg_2x = self.mul_pow2(1).neg().exp(work);
+            let one = Self::one();
+            let num = one.sub(&e_neg_2x, work);
+            let den = one.add(&e_neg_2x, work);
+            return num.div(&den, prec);
+        }
+        // Interval straddles 0: `|x|` is bounded near 0; check if wide enough to cap within `[-1, 1]`.
+        let mag = Mag::from_fbig_abs_up(&self.mid).add_up(self.rad);
+        if mag > Mag::from_pow2(8) {
+            return Some(Self {
+                mid: FBig::ZERO,
+                rad: Mag::from_pow2(0),
+            });
+        }
         let ep = self.exp(work);
         let em = self.neg().exp(work);
         let num = ep.sub(&em, work);

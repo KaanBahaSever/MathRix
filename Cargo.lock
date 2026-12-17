@@ -2943,6 +2943,7 @@ dependencies = [
  "mathrix-ir",
  "mathrix-num",
  "mathrix-syntax",
+ "proptest",
  "thiserror",
 ]
 
@@ -2981,6 +2982,7 @@ dependencies = [
  "mathrix-simplify",
  "mathrix-steps",
  "mathrix-syntax",
+ "proptest",
  "smallvec",
  "thiserror",
 ]

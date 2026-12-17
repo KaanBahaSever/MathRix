@@ -662,15 +662,12 @@ fn pow_mod_ubig(
     Ok(result)
 }
 
-/// Modular multiplicative inverse `a^(-1) mod m` normalized to `[0, m - 1]`.
+/// Modular multiplicative inverse `a^(-1) mod m` normalized to `[1, m - 1]`.
 ///
-/// Returns `None` when `m <= 0` or `gcd(a, m) != 1`.
+/// Returns `None` when `m <= 1` or `gcd(a, m) != 1`.
 pub fn mod_inv(a: &Integer, modulus: &Integer) -> Option<Integer> {
-    if !modulus.is_positive() {
+    if !modulus.is_positive() || modulus.is_one() {
         return None;
-    }
-    if modulus.is_one() {
-        return Some(Integer::zero());
     }
     let (g, x, _) = extended_gcd(a, modulus);
     if !g.is_one() {
