@@ -88,7 +88,7 @@ impl MathStyle {
     pub const fn scale(self, script_scale: f32, script_script_scale: f32) -> f32 {
         match self {
             Self::Display => 1.0,
-            Self::Text => 0.88,
+            Self::Text => 0.92,
             Self::Script => script_scale,
             Self::ScriptScript => script_script_scale,
         }

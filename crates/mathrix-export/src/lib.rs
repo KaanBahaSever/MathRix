@@ -1,0 +1,745 @@
+#![forbid(unsafe_code)]
+
+//! Deterministic multi-format exporter (`MIT OR Apache-2.0`) for MathRix.
+//!
+//! Strictly permissive (`MIT OR Apache-2.0`, zero GPUI, zero GPL) so downstream notebooks,
+//! scientific pipelines, CLI workflows, and rocket/engineering tools can export expressions and
+//! `.mathrix` worksheets into:
+//! - **LaTeX** (`\frac{...}{...}`, `\sqrt{...}`, `\binom{n}{k}`),
+//! - **Typst** (`frac(a, b)`, `sqrt(x)`, `root(n, x)`, `binom(n, k)`, `pi`, `theta`),
+//! - **Markdown** (`$$...$$` display math blocks),
+//! - **HTML + Presentation MathML** (standalone UTF-8 HTML5 with `<math>`),
+//! - **2D Math SVG** (via [`mathrix_mathlayout::layout_to_svg`]),
+//! - **CSV** (numeric curve samples via `mathrix-eval-vm` or tabular worksheet summary),
+//! - **JSON** (structured canonical export payload).
+
+use std::fmt::Write as _;
+
+use mathrix_eval_vm::Program;
+use mathrix_ir::{
+    Arena, Constant, DNode, DisplayOptions, EvalContext, RelOp, Sign, SymbolTable, lower,
+    to_display,
+};
+use mathrix_mathlayout::{MathMetrics, layout_dnode, layout_to_svg};
+use mathrix_proto::{CellKindDto, WorksheetDoc};
+use mathrix_syntax::{ParseConfig, parse, print_latex};
+use serde::Serialize;
+use thiserror::Error;
+
+/// Supported deterministic export formats.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ExportFormat {
+    /// Raw LaTeX mathematical expression or document section.
+    Latex,
+    /// Native Typst mathematical syntax (`frac`, `sqrt`, `binom`, `pi`, `theta`).
+    Typst,
+    /// GitHub/Pandoc-compatible Markdown with `$$...$$` display equations.
+    Markdown,
+    /// Standalone UTF-8 HTML5 document with real Presentation MathML (`<math>`).
+    HtmlMathMl,
+    /// Standalone 2D mathematical vector SVG produced by `mathrix-mathlayout`.
+    Svg,
+    /// Comma-separated values (`x,y` sampled points for an expression, or cell table for worksheets).
+    Csv,
+    /// Structured UTF-8 JSON payload.
+    Json,
+}
+
+impl ExportFormat {
+    /// Canonical file extension (without leading dot).
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Latex => "tex",
+            Self::Typst => "typ",
+            Self::Markdown => "md",
+            Self::HtmlMathMl => "html",
+            Self::Svg => "svg",
+            Self::Csv => "csv",
+            Self::Json => "json",
+        }
+    }
+}
+
+/// Errors produced during deterministic export.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ExportError {
+    /// Input mathematical expression could not be parsed cleanly.
+    #[error("syntax error while parsing expression: {0}")]
+    Parse(String),
+    /// Expression failed IR lowering.
+    #[error("lowering error: {0}")]
+    Lower(String),
+    /// Expression cannot be sampled numerically as a 1D curve for CSV export.
+    #[error("CSV sampling error: {0}")]
+    Sample(String),
+    /// Serialization error.
+    #[error("serialization error: {0}")]
+    Serialize(String),
+}
+
+/// Parses and lowers a canonical dot-decimal MathRix expression into [`DNode`].
+pub fn parse_to_dnode(code: &str) -> Result<DNode, ExportError> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return Err(ExportError::Parse("empty expression".to_owned()));
+    }
+    let parsed = parse(trimmed, &ParseConfig::default());
+    if parsed.ast.has_errors() {
+        let msg = parsed
+            .diagnostics
+            .first()
+            .map_or_else(|| "invalid syntax".to_owned(), |d| d.message.clone());
+        return Err(ExportError::Parse(msg));
+    }
+    let mut syms = SymbolTable::new();
+    let mut arena = Arena::default();
+    let ctx = EvalContext::default();
+    let id = lower(&parsed.ast, &mut arena, &mut syms, &ctx)
+        .map_err(|e| ExportError::Lower(e.to_string()))?;
+    Ok(to_display(&arena, &syms, id, &DisplayOptions::default()))
+}
+
+/// Formats a [`DNode`] as clean LaTeX (`\frac`, `\sqrt`, `\binom`, etc.).
+pub fn to_latex(node: &DNode) -> String {
+    match node {
+        DNode::Apply { name, args } if name == "comb" && args.len() == 2 => {
+            format!(
+                r"\binom{{{}}}{{{}}}",
+                to_latex(&args[0]),
+                to_latex(&args[1])
+            )
+        }
+        DNode::Apply { name, args } if name == "perm" && args.len() == 2 => {
+            format!(
+                r"P\left({}, {}\right)",
+                to_latex(&args[0]),
+                to_latex(&args[1])
+            )
+        }
+        _ => print_latex(node),
+    }
+}
+
+/// Formats a [`DNode`] into genuine Typst math syntax (`frac`, `sqrt`, `root`, `binom`, `pi`, `theta`).
+pub fn to_typst(node: &DNode) -> String {
+    typst_node(node, 0)
+}
+
+const TP_REL: u8 = 10;
+const TP_SUM: u8 = 20;
+const TP_PROD: u8 = 30;
+const TP_UNARY: u8 = 40;
+const TP_POW: u8 = 50;
+
+fn typst_node(node: &DNode, parent_prec: u8) -> String {
+    let wrap = |s: String, prec: u8| -> String {
+        if prec < parent_prec {
+            format!("({s})")
+        } else {
+            s
+        }
+    };
+
+    match node {
+        DNode::Int(i) => i.to_string(),
+        DNode::Rat(r) => format!("frac({}, {})", r.numer(), r.denom()),
+        DNode::Decimal(d) => d.to_canonical_string(),
+        DNode::Sym(name) => typst_ident(name),
+        DNode::Const(c) => match c {
+            Constant::Pi => "pi".to_owned(),
+            Constant::E => "e".to_owned(),
+            Constant::I => "i".to_owned(),
+            Constant::EulerGamma => "gamma".to_owned(),
+            Constant::Infinity => "infinity".to_owned(),
+            Constant::Undefined => r#""undefined""#.to_owned(),
+        },
+        DNode::Neg(inner) => wrap(format!("-{}", typst_node(inner, TP_UNARY)), TP_UNARY),
+        DNode::Sum(terms) => {
+            let mut out = String::new();
+            for (idx, (sign, t)) in terms.iter().enumerate() {
+                if idx == 0 {
+                    if *sign == Sign::Minus {
+                        out.push('-');
+                        out.push_str(&typst_node(t, TP_UNARY));
+                    } else {
+                        out.push_str(&typst_node(t, TP_SUM));
+                    }
+                } else {
+                    match sign {
+                        Sign::Plus => out.push_str(" + "),
+                        Sign::Minus => out.push_str(" - "),
+                    }
+                    let prec = if *sign == Sign::Minus {
+                        TP_SUM + 1
+                    } else {
+                        TP_SUM
+                    };
+                    out.push_str(&typst_node(t, prec));
+                }
+            }
+            wrap(out, TP_SUM)
+        }
+        DNode::Product(factors) => {
+            let parts: Vec<String> = factors.iter().map(|f| typst_node(f, TP_PROD)).collect();
+            wrap(parts.join(" dot.c "), TP_PROD)
+        }
+        DNode::Frac(n, d) => {
+            let s = format!("frac({}, {})", typst_node(n, 0), typst_node(d, 0));
+            if parent_prec >= TP_POW {
+                format!("({s})")
+            } else {
+                s
+            }
+        }
+        DNode::Root { index, radicand } => match index {
+            None => format!("sqrt({})", typst_node(radicand, 0)),
+            Some(idx) => format!("root({}, {})", typst_node(idx, 0), typst_node(radicand, 0)),
+        },
+        DNode::Pow(base, exp) => {
+            let b = typst_node(base, TP_POW + 1);
+            let e = typst_node(exp, 0);
+            let e_fmt = if e.chars().all(|c| c.is_ascii_alphanumeric()) {
+                e
+            } else {
+                format!("({e})")
+            };
+            wrap(format!("{b}^{e_fmt}"), TP_POW)
+        }
+        DNode::Paren(inner) => format!("({})", typst_node(inner, 0)),
+        DNode::Apply { name, args } => {
+            let low = name.to_ascii_lowercase();
+            match (low.as_str(), args.as_slice()) {
+                ("abs", [x]) => format!("abs({})", typst_node(x, 0)),
+                ("comb", [n, k]) => format!("binom({}, {})", typst_node(n, 0), typst_node(k, 0)),
+                ("perm", [n, k]) => format!("P({}, {})", typst_node(n, 0), typst_node(k, 0)),
+                ("sqrt", [x]) => format!("sqrt({})", typst_node(x, 0)),
+                ("cbrt", [x]) => format!("root(3, {})", typst_node(x, 0)),
+                ("nthroot", [n, x]) => {
+                    format!("root({}, {})", typst_node(n, 0), typst_node(x, 0))
+                }
+                ("log", [b, x]) => format!("log_({})({})", typst_node(b, 0), typst_node(x, 0)),
+                _ => {
+                    let head = match low.as_str() {
+                        "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "ln" | "log" | "exp"
+                        | "det" | "gcd" | "lcm" | "min" | "max" | "lim" => low,
+                        _ => format!(r#"op("{name}")"#),
+                    };
+                    let joined: Vec<String> = args.iter().map(|a| typst_node(a, 0)).collect();
+                    format!("{head}({})", joined.join(", "))
+                }
+            }
+        }
+        DNode::Factorial(inner) => format!("{}!", typst_node(inner, TP_POW + 1)),
+        DNode::Rel { op, lhs, rhs } => {
+            let op_s = match op {
+                RelOp::Eq => "=",
+                RelOp::Ne => "!=",
+                RelOp::Lt => "<",
+                RelOp::Le => "<=",
+                RelOp::Gt => ">",
+                RelOp::Ge => ">=",
+            };
+            wrap(
+                format!(
+                    "{} {op_s} {}",
+                    typst_node(lhs, TP_REL),
+                    typst_node(rhs, TP_REL)
+                ),
+                TP_REL,
+            )
+        }
+        DNode::Error(raw) => format!(r#""{}""#, raw.replace('"', r#"\""#)),
+    }
+}
+
+fn typst_ident(name: &str) -> String {
+    match name {
+        "α" => "alpha".to_owned(),
+        "β" => "beta".to_owned(),
+        "γ" => "gamma".to_owned(),
+        "δ" => "delta".to_owned(),
+        "θ" => "theta".to_owned(),
+        "λ" => "lambda".to_owned(),
+        "π" => "pi".to_owned(),
+        "φ" => "phi".to_owned(),
+        "ω" => "omega".to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+/// Formats a [`DNode`] as standalone Presentation MathML (`<math display="block">...</math>`).
+pub fn to_mathml(node: &DNode) -> String {
+    format!(
+        r#"<math xmlns="http://www.w3.org/1998/Math/MathML" display="block">{}</math>"#,
+        mathml_node(node, 0)
+    )
+}
+
+fn mathml_node(node: &DNode, parent_prec: u8) -> String {
+    let wrap = |inner: String, prec: u8| -> String {
+        if prec < parent_prec {
+            format!("<mrow><mo>(</mo>{inner}<mo>)</mo></mrow>")
+        } else {
+            inner
+        }
+    };
+
+    match node {
+        DNode::Int(i) => format!("<mn>{}</mn>", escape_xml(&i.to_string())),
+        DNode::Rat(r) => format!(
+            "<mfrac><mn>{}</mn><mn>{}</mn></mfrac>",
+            escape_xml(&r.numer().to_string()),
+            escape_xml(&r.denom().to_string())
+        ),
+        DNode::Decimal(d) => format!("<mn>{}</mn>", escape_xml(&d.to_canonical_string())),
+        DNode::Sym(s) => format!("<mi>{}</mi>", escape_xml(s)),
+        DNode::Const(c) => match c {
+            Constant::Pi => "<mi>π</mi>".to_owned(),
+            Constant::E => "<mi>e</mi>".to_owned(),
+            Constant::I => "<mi>i</mi>".to_owned(),
+            Constant::EulerGamma => "<mi>γ</mi>".to_owned(),
+            Constant::Infinity => "<mi>∞</mi>".to_owned(),
+            Constant::Undefined => "<mtext>undefined</mtext>".to_owned(),
+        },
+        DNode::Neg(inner) => wrap(
+            format!("<mrow><mo>−</mo>{}</mrow>", mathml_node(inner, TP_UNARY)),
+            TP_UNARY,
+        ),
+        DNode::Sum(terms) => {
+            let mut out = String::from("<mrow>");
+            for (idx, (sign, t)) in terms.iter().enumerate() {
+                if idx == 0 {
+                    if *sign == Sign::Minus {
+                        out.push_str("<mo>−</mo>");
+                        out.push_str(&mathml_node(t, TP_UNARY));
+                    } else {
+                        out.push_str(&mathml_node(t, TP_SUM));
+                    }
+                } else {
+                    match sign {
+                        Sign::Plus => out.push_str("<mo>+</mo>"),
+                        Sign::Minus => out.push_str("<mo>−</mo>"),
+                    }
+                    out.push_str(&mathml_node(
+                        t,
+                        if *sign == Sign::Minus {
+                            TP_SUM + 1
+                        } else {
+                            TP_SUM
+                        },
+                    ));
+                }
+            }
+            out.push_str("</mrow>");
+            wrap(out, TP_SUM)
+        }
+        DNode::Product(factors) => {
+            let mut out = String::from("<mrow>");
+            for (i, f) in factors.iter().enumerate() {
+                if i > 0 {
+                    out.push_str("<mo>·</mo>");
+                }
+                out.push_str(&mathml_node(f, TP_PROD));
+            }
+            out.push_str("</mrow>");
+            wrap(out, TP_PROD)
+        }
+        DNode::Frac(n, d) => format!("<mfrac>{}{}</mfrac>", mathml_node(n, 0), mathml_node(d, 0)),
+        DNode::Root { index, radicand } => match index {
+            None => format!("<msqrt>{}</msqrt>", mathml_node(radicand, 0)),
+            Some(idx) => format!(
+                "<mroot>{}{}</mroot>",
+                mathml_node(radicand, 0),
+                mathml_node(idx, 0)
+            ),
+        },
+        DNode::Pow(base, exp) => format!(
+            "<msup>{}{}</msup>",
+            mathml_node(base, TP_POW + 1),
+            mathml_node(exp, 0)
+        ),
+        DNode::Paren(inner) => {
+            format!("<mrow><mo>(</mo>{}<mo>)</mo></mrow>", mathml_node(inner, 0))
+        }
+        DNode::Apply { name, args } => {
+            let low = name.to_ascii_lowercase();
+            match (low.as_str(), args.as_slice()) {
+                ("abs", [x]) => {
+                    format!("<mrow><mo>|</mo>{}<mo>|</mo></mrow>", mathml_node(x, 0))
+                }
+                ("comb", [n, k]) => format!(
+                    r#"<mrow><mo>(</mo><mfrac linethickness="0">{}{}</mfrac><mo>)</mo></mrow>"#,
+                    mathml_node(n, 0),
+                    mathml_node(k, 0)
+                ),
+                _ => {
+                    let mut out = format!("<mrow><mi>{}</mi><mo>(</mo>", escape_xml(name));
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str("<mo>,</mo>");
+                        }
+                        out.push_str(&mathml_node(a, 0));
+                    }
+                    out.push_str("<mo>)</mo></mrow>");
+                    out
+                }
+            }
+        }
+        DNode::Factorial(inner) => {
+            format!("<mrow>{}<mo>!</mo></mrow>", mathml_node(inner, TP_POW + 1))
+        }
+        DNode::Rel { op, lhs, rhs } => {
+            let sym = match op {
+                RelOp::Eq => "=",
+                RelOp::Ne => "≠",
+                RelOp::Lt => "&lt;",
+                RelOp::Le => "≤",
+                RelOp::Gt => "&gt;",
+                RelOp::Ge => "≥",
+            };
+            wrap(
+                format!(
+                    "<mrow>{}<mo>{sym}</mo>{}</mrow>",
+                    mathml_node(lhs, TP_REL),
+                    mathml_node(rhs, TP_REL)
+                ),
+                TP_REL,
+            )
+        }
+        DNode::Error(raw) => format!("<merror><mtext>{}</mtext></merror>", escape_xml(raw)),
+    }
+}
+
+/// Renders a [`DNode`] to standalone 2D vector SVG via [`mathrix_mathlayout::layout_to_svg`].
+pub fn to_svg(node: &DNode, font_size: f32, fg_hex: &str, op_hex: &str) -> String {
+    let metrics = MathMetrics::default_tex();
+    let mbox = layout_dnode(node, font_size, &metrics);
+    layout_to_svg(&mbox, fg_hex, op_hex)
+}
+
+#[derive(Serialize)]
+struct ExprJsonExport {
+    schema_version: &'static str,
+    input: String,
+    latex: String,
+    typst: String,
+    mathml: String,
+}
+
+/// Exports a single MathRix expression string to the requested deterministic [`ExportFormat`].
+pub fn export_expression(code: &str, format: ExportFormat) -> Result<String, ExportError> {
+    let dnode = parse_to_dnode(code)?;
+    match format {
+        ExportFormat::Latex => Ok(to_latex(&dnode)),
+        ExportFormat::Typst => Ok(to_typst(&dnode)),
+        ExportFormat::Markdown => Ok(format!("$$\n{}\n$$\n", to_latex(&dnode))),
+        ExportFormat::HtmlMathMl => {
+            let mml = to_mathml(&dnode);
+            Ok(wrap_html_doc(
+                "MathRix Export",
+                &format!("<section class=\"expr\">{mml}</section>"),
+            ))
+        }
+        ExportFormat::Svg => Ok(to_svg(&dnode, 24.0, "#0F172A", "#334155")),
+        ExportFormat::Csv => export_expression_csv(code),
+        ExportFormat::Json => {
+            let payload = ExprJsonExport {
+                schema_version: "1.0",
+                input: code.trim().to_owned(),
+                latex: to_latex(&dnode),
+                typst: to_typst(&dnode),
+                mathml: to_mathml(&dnode),
+            };
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| ExportError::Serialize(e.to_string()))
+        }
+    }
+}
+
+fn export_expression_csv(code: &str) -> Result<String, ExportError> {
+    let parsed = parse(code.trim(), &ParseConfig::default());
+    if parsed.ast.has_errors() {
+        return Err(ExportError::Parse(
+            "invalid expression for CSV sampling".to_owned(),
+        ));
+    }
+    let mut syms = SymbolTable::new();
+    let mut arena = Arena::default();
+    let ctx = EvalContext::default();
+    let id = lower(&parsed.ast, &mut arena, &mut syms, &ctx)
+        .map_err(|e| ExportError::Lower(e.to_string()))?;
+    let var_sym = syms.intern("x");
+    let prog = Program::compile(&arena, &syms, id, &[var_sym])
+        .map_err(|e| ExportError::Sample(e.to_string()))?;
+
+    let n = 101usize;
+    let xs: Vec<f64> = (0..n)
+        .map(|i| -10.0 + 20.0 * (i as f64) / ((n - 1) as f64))
+        .collect();
+    let mut ys = vec![0.0_f64; n];
+    prog.eval_batch_1d(&xs, &mut ys);
+
+    let mut out = String::from("x,y\n");
+    for (x, y) in xs.into_iter().zip(ys) {
+        if y.is_finite() {
+            let _ = writeln!(out, "{x:.6},{y:.12}");
+        } else {
+            let _ = writeln!(out, "{x:.6},");
+        }
+    }
+    Ok(out)
+}
+
+/// Exports a full `.mathrix` [`WorksheetDoc`] to the requested deterministic [`ExportFormat`].
+pub fn export_worksheet(doc: &WorksheetDoc, format: ExportFormat) -> Result<String, ExportError> {
+    match format {
+        ExportFormat::Json => {
+            serde_json::to_string_pretty(doc).map_err(|e| ExportError::Serialize(e.to_string()))
+        }
+        ExportFormat::Markdown => {
+            let mut out = format!("# {}\n\n", doc.title);
+            for (idx, cell) in doc.cells.iter().enumerate() {
+                if cell.kind == CellKindDto::Note {
+                    let note = cell.note_markdown.as_deref().unwrap_or(&cell.input_code);
+                    let _ = writeln!(out, "{note}\n");
+                    continue;
+                }
+                let in_tex = parse_to_dnode(&cell.input_code)
+                    .map_or_else(|_| cell.input_code.clone(), |d| to_latex(&d));
+                let _ = writeln!(out, "### Cell {}\n\n$$\n{in_tex}\n$$\n", idx + 1);
+                if let Some(cache) = &cell.cache {
+                    if let Some(exact) = &cache.exact_code {
+                        let ex_tex =
+                            parse_to_dnode(exact).map_or_else(|_| exact.clone(), |d| to_latex(&d));
+                        let _ = writeln!(out, "$$\n= {ex_tex}\n$$\n");
+                    }
+                    if let Some(dec) = &cache.decimal_guaranteed {
+                        let _ = writeln!(out, "> `≈ {dec}`\n");
+                    }
+                }
+            }
+            Ok(out)
+        }
+        ExportFormat::Latex => {
+            let mut out = format!("\\section*{{{}}}\n\n", doc.title);
+            for cell in &doc.cells {
+                if cell.kind == CellKindDto::Note {
+                    let note = cell.note_markdown.as_deref().unwrap_or(&cell.input_code);
+                    let _ = writeln!(out, "{note}\n");
+                    continue;
+                }
+                let in_tex = parse_to_dnode(&cell.input_code)
+                    .map_or_else(|_| cell.input_code.clone(), |d| to_latex(&d));
+                if let Some(exact) = cell.cache.as_ref().and_then(|c| c.exact_code.as_deref()) {
+                    let ex_tex =
+                        parse_to_dnode(exact).map_or_else(|_| exact.to_owned(), |d| to_latex(&d));
+                    let _ = writeln!(out, "\\[{in_tex} = {ex_tex}\\]\n");
+                } else {
+                    let _ = writeln!(out, "\\[{in_tex}\\]\n");
+                }
+            }
+            Ok(out)
+        }
+        ExportFormat::Typst => {
+            let mut out = format!("= {}\n\n", doc.title);
+            for cell in &doc.cells {
+                if cell.kind == CellKindDto::Note {
+                    let note = cell.note_markdown.as_deref().unwrap_or(&cell.input_code);
+                    let _ = writeln!(out, "{note}\n");
+                    continue;
+                }
+                let in_typ = parse_to_dnode(&cell.input_code)
+                    .map_or_else(|_| cell.input_code.clone(), |d| to_typst(&d));
+                if let Some(exact) = cell.cache.as_ref().and_then(|c| c.exact_code.as_deref()) {
+                    let ex_typ =
+                        parse_to_dnode(exact).map_or_else(|_| exact.to_owned(), |d| to_typst(&d));
+                    let _ = writeln!(out, "$ {in_typ} = {ex_typ} $\n");
+                } else {
+                    let _ = writeln!(out, "$ {in_typ} $\n");
+                }
+            }
+            Ok(out)
+        }
+        ExportFormat::HtmlMathMl => {
+            let mut body = format!("<h1>{}</h1>\n", escape_xml(&doc.title));
+            for (idx, cell) in doc.cells.iter().enumerate() {
+                if cell.kind == CellKindDto::Note {
+                    let note = cell.note_markdown.as_deref().unwrap_or(&cell.input_code);
+                    let _ = writeln!(body, "<p class=\"note\">{}</p>", escape_xml(note));
+                    continue;
+                }
+                let in_mml = parse_to_dnode(&cell.input_code).map_or_else(
+                    |_| format!("<code>{}</code>", escape_xml(&cell.input_code)),
+                    |d| to_mathml(&d),
+                );
+                let _ = writeln!(
+                    body,
+                    "<article class=\"cell\"><div class=\"meta\">#{}</div>{in_mml}",
+                    idx + 1
+                );
+                if let Some(cache) = &cell.cache {
+                    if let Some(exact) = &cache.exact_code {
+                        let ex_mml = parse_to_dnode(exact).map_or_else(
+                            |_| format!("<code>{}</code>", escape_xml(exact)),
+                            |d| to_mathml(&d),
+                        );
+                        let _ = writeln!(body, "<div class=\"result\">{ex_mml}</div>");
+                    }
+                    if let Some(dec) = &cache.decimal_guaranteed {
+                        let _ = writeln!(body, "<div class=\"approx\">≈ {}</div>", escape_xml(dec));
+                    }
+                }
+                body.push_str("</article>\n");
+            }
+            Ok(wrap_html_doc(&doc.title, &body))
+        }
+        ExportFormat::Svg => {
+            let first_code = doc
+                .cells
+                .iter()
+                .find(|c| c.kind == CellKindDto::Math && !c.input_code.trim().is_empty())
+                .map(|c| c.input_code.as_str())
+                .ok_or_else(|| ExportError::Parse("worksheet contains no math cells".to_owned()))?;
+            export_expression(first_code, ExportFormat::Svg)
+        }
+        ExportFormat::Csv => {
+            let mut out = String::from("id,kind,input,exact,decimal\n");
+            for cell in &doc.cells {
+                let kind = match cell.kind {
+                    CellKindDto::Math => "math",
+                    CellKindDto::Note => "note",
+                };
+                let exact = cell
+                    .cache
+                    .as_ref()
+                    .and_then(|c| c.exact_code.as_deref())
+                    .unwrap_or("");
+                let dec = cell
+                    .cache
+                    .as_ref()
+                    .and_then(|c| c.decimal_guaranteed.as_deref())
+                    .unwrap_or("");
+                let _ = writeln!(
+                    out,
+                    "{},{},{},{},{}",
+                    csv_escape(&cell.id),
+                    kind,
+                    csv_escape(&cell.input_code),
+                    csv_escape(exact),
+                    csv_escape(dec)
+                );
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn wrap_html_doc(title: &str, body: &str) -> String {
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n\
+         <style>body{{font-family:system-ui,sans-serif;max-width:780px;margin:2rem auto;padding:0 1.25rem;color:#0F172A;background:#FFFFFF;}}\
+         .cell{{border:1px solid #E2E8F0;border-radius:12px;padding:1rem 1.25rem;margin-bottom:1rem;}}\
+         .meta{{font-size:.75rem;color:#475569;margin-bottom:.5rem;}}\
+         .result{{border-top:1px solid #E2E8F0;margin-top:.75rem;padding-top:.75rem;font-size:1.25rem;}}\
+         .approx{{font-size:.9rem;color:#475569;margin-top:.35rem;}}</style>\n</head>\n<body>\n{body}\n</body>\n</html>\n",
+        escape_xml(title)
+    )
+}
+
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mathrix_proto::{CellCacheDto, WorksheetCellDto};
+
+    use super::*;
+
+    #[test]
+    fn expression_exports_across_all_seven_formats() {
+        let expr = "(sqrt(2) + sqrt(6)) / 4";
+        let tex = export_expression(expr, ExportFormat::Latex).unwrap();
+        assert!(tex.contains(r"\frac") && tex.contains(r"\sqrt"));
+
+        let typ = export_expression(expr, ExportFormat::Typst).unwrap();
+        assert!(typ.contains("frac(") && typ.contains("sqrt(2)") && typ.contains("sqrt(6)"));
+
+        let md = export_expression(expr, ExportFormat::Markdown).unwrap();
+        assert!(md.starts_with("$$\n") && md.contains(r"\frac"));
+
+        let html = export_expression(expr, ExportFormat::HtmlMathMl).unwrap();
+        assert!(html.contains("<math ") && html.contains("<mfrac>") && html.contains("<msqrt>"));
+
+        let svg = export_expression(expr, ExportFormat::Svg).unwrap();
+        assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
+
+        let json = export_expression(expr, ExportFormat::Json).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(val["schema_version"], "1.0");
+        assert!(val["typst"].as_str().unwrap().contains("frac("));
+
+        let csv = export_expression("x^2 - 1", ExportFormat::Csv).unwrap();
+        assert!(csv.starts_with("x,y\n"));
+        assert!(csv.lines().count() > 50);
+
+        // Combinatorics Typst + LaTeX fidelity
+        let comb_typ = export_expression("comb(n, k)", ExportFormat::Typst).unwrap();
+        assert_eq!(comb_typ, "binom(n, k)");
+        let comb_tex = export_expression("comb(n, k)", ExportFormat::Latex).unwrap();
+        assert_eq!(comb_tex, r"\binom{n}{k}");
+    }
+
+    #[test]
+    fn worksheet_exports_to_markdown_html_mathml_latex_typst_csv_and_json() {
+        let mut doc = WorksheetDoc {
+            title: "Sprint 5B Test".to_owned(),
+            ..WorksheetDoc::default()
+        };
+        doc.cells.push(WorksheetCellDto {
+            id: "c1".to_owned(),
+            kind: CellKindDto::Math,
+            input_code: "sqrt(8) + 2".to_owned(),
+            cache: Some(CellCacheDto {
+                exact_code: Some("2 + 2*sqrt(2)".to_owned()),
+                decimal_guaranteed: Some("4.8284271247461900976".to_owned()),
+                ..CellCacheDto::default()
+            }),
+            ..WorksheetCellDto::default()
+        });
+
+        let md = export_worksheet(&doc, ExportFormat::Markdown).unwrap();
+        assert!(md.contains("# Sprint 5B Test") && md.contains("$$") && md.contains("4.828427"));
+
+        let html = export_worksheet(&doc, ExportFormat::HtmlMathMl).unwrap();
+        assert!(html.contains("<math ") && html.contains("Sprint 5B Test"));
+
+        let typ = export_worksheet(&doc, ExportFormat::Typst).unwrap();
+        assert!(typ.contains("= Sprint 5B Test") && typ.contains("sqrt(8)"));
+
+        let csv = export_worksheet(&doc, ExportFormat::Csv).unwrap();
+        assert!(csv.starts_with("id,kind,input,exact,decimal\n") && csv.contains("sqrt(8) + 2"));
+
+        let json = export_worksheet(&doc, ExportFormat::Json).unwrap();
+        assert!(json.contains("Sprint 5B Test"));
+    }
+}

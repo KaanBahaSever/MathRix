@@ -68,8 +68,17 @@
 
 ---
 
+## Sprint 5B — Neutral Ink Typography, Vectorized Symbols, Inline/Fullscreen & Graphing Studio, and MIT `mathrix-export`
+- [x] **Zero Blue Math Text (`mathrix-editor`, `mathrix-app`):** Switched all mathematical formulas, answers, roots, steps, live 2D previews, reference formulas, and keypad keycaps to clean neutral primary ink (`theme.colors.text` / `theme.colors.muted`), keeping accent color strictly on minimal UI controls
+- [x] **Consistent Font/Baseline & Readable Scaling (`mathrix-mathlayout`, `mathrix-editor`):** Eliminated Windows DirectWrite `Cambria Math` faux-italic font fallback by mapping variables to native Unicode Mathematical Italic codepoints rendered on a single upright `Cambria Math` / `STIX Two Math` face; lifted script/fraction ratios (`Text 0.92`, `Script 0.78`, `ScriptScript 0.64`, min `11 px`) and cell/keypad sizes
+- [x] **Crisp Vectorized Math Symbols (`mathrix-mathlayout`, `mathrix-editor`):** Continuous 5-point vector `RadicalPath` (`√` hook + seamless overbar), crisp fraction vinculum, smooth 20-segment `StretchyDelim` curves, and calm neutral `SlotBox` placeholder frames (zero blue fill)
+- [x] **Inline Compact Cell Plot + Fullscreen Overlay + Dedicated GeoGebra-Style `Graphing` Page (`mathrix-plot`, `mathrix-app`):** Removed the cramped side plot drawer; plots now embed compactly (`232 px`) directly inside calculation cards with `⤢ Expand` (in-window fullscreen modal, `Esc` to close) and `Open in Graphing`; top bar switches cleanly between `Worksheet | Graphing` (`Defter | Grafik`), where `Graphing` pairs a 292 px multi-curve sidebar (`f(x)` + `r(θ)`, color dot visibility toggle, delete, quick add) with a 100% full-canvas multi-curve `PlotView`
+- [x] **`mathrix-export` (9th `MIT OR Apache-2.0` Crate) + `mathrix export` CLI + `Ctrl+K` / Card Exports:** Deterministic **LaTeX**, **Typst** (`frac`, `sqrt`, `root`, `binom`, `pi`, `theta`), **Markdown**, **HTML + Presentation MathML**, **2D SVG** (`layout_to_svg`), **CSV**, and **JSON** exporters; `mathrix export` CLI subcommand for single expressions and `.mathrix` files; 1-click `LaTeX` / `Typst` card copy pills and `Ctrl+K` Markdown / HTML+MathML worksheet exports
+
+---
+
 ## Upcoming Milestones (Tracked in `docs/ROADMAP.md`)
-- [ ] **Sprint 5B (`v0.1`):** Interactive in-place 2D `MathEditor` slot cursor/selection tree, full `OpSpec` registry, `mathrix-export` (MIT — LaTeX/Typst/Markdown/HTML+MathML/SVG/PDF via `krilla`/PNG via `tiny-skia`/CSV/JSON) + `mathrix export` CLI, app-local SQLite `state.db`
+- [ ] **`v0.1` Completion:** Interactive in-place 2D `MathEditor` tree cursor/selection, full `OpSpec` registry, PDF (`krilla`) / PNG (`tiny-skia`) exporters, app-local SQLite `state.db`
 - [ ] **`v0.2`:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits, `ops-nt` (Number Theory + Cryptography), Rubi Phase 1, Courses drawer (`Ctrl+D`)
 - [ ] **`v0.3` & `v0.3.x`:** `mathrix-linalg` (`faer`), `mathrix-ode`, `mathrix-units`, `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
 - [ ] **`v0.4` & `v0.4.x`:** `mathrix-structures` + `mathrix-proof` Layer 1 (`Proven`/`Refuted`/`Unknown`), Lebesgue measure, Borel/Baire, finite topologies/σ-algebras/groups, Markov, PDE grids, GPU `df64` GEMM + Freivalds

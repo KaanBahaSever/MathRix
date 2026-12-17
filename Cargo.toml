@@ -15,6 +15,7 @@ members = [
     "crates/mathrix-proto",
     "crates/mathrix-mathlayout",
     "crates/mathrix-theme",
+    "crates/mathrix-export",
     "crates/mathrix-eval-vm",
     "crates/mathrix-plot",
     "crates/mathrix-editor",
@@ -71,6 +72,7 @@ mathrix-syntax = { version = "0.1.0-alpha.0", path = "crates/mathrix-syntax" }
 mathrix-proto = { version = "0.1.0-alpha.0", path = "crates/mathrix-proto" }
 mathrix-mathlayout = { version = "0.1.0-alpha.0", path = "crates/mathrix-mathlayout" }
 mathrix-theme = { version = "0.1.0-alpha.0", path = "crates/mathrix-theme" }
+mathrix-export = { version = "0.1.0-alpha.0", path = "crates/mathrix-export" }
 mathrix-eval-vm = { version = "0.1.0-alpha.0", path = "crates/mathrix-eval-vm" }
 mathrix-plot = { version = "0.1.0-alpha.0", path = "crates/mathrix-plot" }
 mathrix-editor = { version = "0.1.0-alpha.0", path = "crates/mathrix-editor" }

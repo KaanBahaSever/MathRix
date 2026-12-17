@@ -64,6 +64,101 @@ pub struct RootMarker {
     pub x: f64,
 }
 
+/// Specification for a single curve in a multi-curve [`PlotView`] (GeoGebra-style `Graphing` studio).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlotSeriesSpec {
+    pub id: u64,
+    pub expr: String,
+    pub kind: SceneKind,
+    pub visible: bool,
+    pub color_index: usize,
+    pub exact_roots: Vec<RootMarker>,
+}
+
+/// Headless compiled & sampled result for one series entry in [`sample_series_headless`].
+#[derive(Clone, Debug)]
+pub struct SampledSeriesEntry {
+    pub id: u64,
+    pub expr: String,
+    pub kind: SceneKind,
+    pub visible: bool,
+    pub color_index: usize,
+    pub polylines: PlotPolylines,
+    pub error: Option<String>,
+}
+
+/// Compiles and samples multiple Cartesian and/or `Polar2D` curves onto a shared [`PlotViewport`].
+///
+/// Errors in one curve are isolated to that entry (`error: Some(...)`) so valid curves still draw.
+pub fn sample_series_headless(
+    specs: &[PlotSeriesSpec],
+    viewport: &PlotViewport,
+) -> Vec<SampledSeriesEntry> {
+    specs
+        .iter()
+        .map(|spec| {
+            if !spec.visible {
+                return SampledSeriesEntry {
+                    id: spec.id,
+                    expr: spec.expr.clone(),
+                    kind: spec.kind,
+                    visible: false,
+                    color_index: spec.color_index,
+                    polylines: PlotPolylines::default(),
+                    error: None,
+                };
+            }
+            match compile_plot_program(&spec.expr, spec.kind) {
+                Ok((prog, _)) => {
+                    let polylines = match spec.kind {
+                        SceneKind::Polar2D => sample_polar_2d(
+                            &prog,
+                            viewport.theta_min,
+                            viewport.theta_max,
+                            POLAR_SAMPLES,
+                        ),
+                        _ => sample_curve_2d(
+                            &prog,
+                            viewport.x_min,
+                            viewport.x_max,
+                            viewport.y_min,
+                            viewport.y_max,
+                            CURVE_SAMPLES,
+                        ),
+                    };
+                    SampledSeriesEntry {
+                        id: spec.id,
+                        expr: spec.expr.clone(),
+                        kind: spec.kind,
+                        visible: true,
+                        color_index: spec.color_index,
+                        polylines,
+                        error: None,
+                    }
+                }
+                Err(err) => SampledSeriesEntry {
+                    id: spec.id,
+                    expr: spec.expr.clone(),
+                    kind: spec.kind,
+                    visible: true,
+                    color_index: spec.color_index,
+                    polylines: PlotPolylines::default(),
+                    error: Some(err),
+                },
+            }
+        })
+        .collect()
+}
+
+struct CompiledSeries {
+    kind: SceneKind,
+    visible: bool,
+    color_index: usize,
+    program: Option<Program>,
+    polylines: Arc<PlotPolylines>,
+    exact_roots: Vec<RootMarker>,
+}
+
 /// Headless compiled & sampled plot scene (testable without opening a GPU window).
 #[derive(Clone, Debug)]
 pub struct SampledScene {
@@ -252,6 +347,9 @@ pub struct PlotView {
     expr_label: String,
     var_name: String,
     polylines: Arc<PlotPolylines>,
+    extra_series: Vec<CompiledSeries>,
+    multi_mode: bool,
+    show_header: bool,
     exact_roots: Vec<RootMarker>,
     error_message: Option<String>,
     hover_world: Option<(f64, f64)>,
@@ -284,6 +382,9 @@ impl PlotView {
             expr_label: String::new(),
             var_name: "x".to_owned(),
             polylines: Arc::new(PlotPolylines::default()),
+            extra_series: Vec::new(),
+            multi_mode: false,
+            show_header: true,
             exact_roots: Vec::new(),
             error_message: None,
             hover_world: None,
@@ -299,6 +400,101 @@ impl PlotView {
     /// Updates localized UI strings from the host application.
     pub fn set_labels(&mut self, labels: PlotLabels, cx: &mut Context<'_, Self>) {
         self.labels = labels;
+        cx.notify();
+    }
+
+    /// Toggles whether the built-in 44 px header strip is shown (disable when embedding compact
+    /// plots inside worksheet cards or full-canvas `Graphing` studio views).
+    pub fn set_show_header(&mut self, show: bool, cx: &mut Context<'_, Self>) {
+        if self.show_header != show {
+            self.show_header = show;
+            cx.notify();
+        }
+    }
+
+    /// Replaces the displayed curve set with an arbitrary list of Cartesian & `Polar2D` curves
+    /// painted simultaneously on one shared interactive GPU coordinate plane.
+    pub fn set_series(&mut self, specs: &[PlotSeriesSpec], cx: &mut Context<'_, Self>) {
+        self.multi_mode = true;
+        self.program = None;
+        self.polylines = Arc::new(PlotPolylines::default());
+        self.exact_roots.clear();
+        self.error_message = None;
+        self.extra_series.clear();
+
+        let all_polar = !specs.is_empty()
+            && specs
+                .iter()
+                .filter(|s| s.visible)
+                .all(|s| s.kind == SceneKind::Polar2D)
+            && specs.iter().any(|s| s.visible);
+        self.viewport.kind = if all_polar {
+            SceneKind::Polar2D
+        } else {
+            SceneKind::Curve2D
+        };
+
+        let mut compiled = Vec::with_capacity(specs.len());
+        let mut first_err: Option<String> = None;
+        for spec in specs {
+            if !spec.visible {
+                compiled.push(CompiledSeries {
+                    kind: spec.kind,
+                    visible: false,
+                    color_index: spec.color_index,
+                    program: None,
+                    polylines: Arc::new(PlotPolylines::default()),
+                    exact_roots: spec.exact_roots.clone(),
+                });
+                continue;
+            }
+            match compile_plot_program(&spec.expr, spec.kind) {
+                Ok((prog, _)) => {
+                    let sampled = match spec.kind {
+                        SceneKind::Polar2D => sample_polar_2d(
+                            &prog,
+                            self.viewport.theta_min,
+                            self.viewport.theta_max,
+                            POLAR_SAMPLES,
+                        ),
+                        _ => sample_curve_2d(
+                            &prog,
+                            self.viewport.x_min,
+                            self.viewport.x_max,
+                            self.viewport.y_min,
+                            self.viewport.y_max,
+                            CURVE_SAMPLES,
+                        ),
+                    };
+                    compiled.push(CompiledSeries {
+                        kind: spec.kind,
+                        visible: true,
+                        color_index: spec.color_index,
+                        program: Some(prog),
+                        polylines: Arc::new(sampled),
+                        exact_roots: spec.exact_roots.clone(),
+                    });
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    compiled.push(CompiledSeries {
+                        kind: spec.kind,
+                        visible: true,
+                        color_index: spec.color_index,
+                        program: None,
+                        polylines: Arc::new(PlotPolylines::default()),
+                        exact_roots: Vec::new(),
+                    });
+                }
+            }
+        }
+        let any_valid = compiled.iter().any(|s| s.visible && s.program.is_some());
+        if !any_valid {
+            self.error_message = first_err;
+        }
+        self.extra_series = compiled;
         cx.notify();
     }
 
@@ -362,6 +558,8 @@ impl PlotView {
         exact_roots: Vec<RootMarker>,
         cx: &mut Context<'_, Self>,
     ) {
+        self.multi_mode = false;
+        self.extra_series.clear();
         self.expr_label.clone_from(&cfg.expr);
         self.hover_world = None;
         self.drag_last = None;
@@ -396,13 +594,31 @@ impl PlotView {
     /// Resets pan/zoom back to the scene's initial fitted viewport.
     pub fn reset_view(&mut self, cx: &mut Context<'_, Self>) {
         self.viewport = self.default_viewport.clone();
-        if self.viewport.kind != SceneKind::Polar2D {
+        if self.multi_mode || self.viewport.kind != SceneKind::Polar2D {
             self.resample();
         }
         cx.notify();
     }
 
     fn resample(&mut self) {
+        if self.multi_mode {
+            for s in &mut self.extra_series {
+                if !s.visible || s.kind == SceneKind::Polar2D {
+                    continue;
+                }
+                if let Some(prog) = &s.program {
+                    s.polylines = Arc::new(sample_curve_2d(
+                        prog,
+                        self.viewport.x_min,
+                        self.viewport.x_max,
+                        self.viewport.y_min,
+                        self.viewport.y_max,
+                        CURVE_SAMPLES,
+                    ));
+                }
+            }
+            return;
+        }
         let Some(prog) = &self.program else {
             return;
         };
@@ -432,8 +648,18 @@ impl PlotView {
             .map_or_else(|e| *e.into_inner(), |g| *g)
     }
 
+    fn has_active_plot(&self) -> bool {
+        if self.multi_mode {
+            self.extra_series
+                .iter()
+                .any(|s| s.visible && s.program.is_some())
+        } else {
+            self.program.is_some()
+        }
+    }
+
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, _w: &mut Window, cx: &mut Context<'_, Self>) {
-        if ev.button == MouseButton::Left && self.program.is_some() {
+        if ev.button == MouseButton::Left && (self.has_active_plot() || self.multi_mode) {
             self.drag_last = Some(ev.position);
             cx.notify();
         }
@@ -458,7 +684,7 @@ impl PlotView {
                 self.viewport.pan_pixels(dx, dy, w, h);
                 self.drag_last = Some(ev.position);
                 // Polar2D samples depend only on [theta_min, theta_max], never pan/zoom!
-                if self.viewport.kind != SceneKind::Polar2D {
+                if self.multi_mode || self.viewport.kind != SceneKind::Polar2D {
                     self.resample();
                 }
                 changed = true;
@@ -485,7 +711,7 @@ impl PlotView {
     }
 
     fn on_scroll_wheel(&mut self, ev: &ScrollEvent, _w: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.program.is_none() {
+        if !self.has_active_plot() && !self.multi_mode {
             return;
         }
         let rect = self.canvas_rect();
@@ -501,13 +727,22 @@ impl PlotView {
         let factor = 0.88_f64.powf(delta_y.clamp(-6.0, 6.0));
         self.viewport.zoom_at_local(factor, local_x, local_y, w, h);
         // Polar2D samples depend only on [theta_min, theta_max]; panning/zooming needs zero VM work!
-        if self.viewport.kind != SceneKind::Polar2D {
+        if self.multi_mode || self.viewport.kind != SceneKind::Polar2D {
             self.resample();
         }
         cx.notify();
     }
 
     fn combined_root_markers(&self) -> Vec<RootMarker> {
+        if self.multi_mode {
+            let mut out = Vec::new();
+            for s in &self.extra_series {
+                if s.visible {
+                    out.extend(s.exact_roots.iter().cloned());
+                }
+            }
+            return out;
+        }
         if !self.exact_roots.is_empty() {
             return self.exact_roots.clone();
         }
@@ -569,12 +804,30 @@ impl Render for PlotView {
         );
 
         let roots = self.combined_root_markers();
-        let root_chips = roots.clone();
+        let root_chips = if self.show_header {
+            roots.clone()
+        } else {
+            Vec::new()
+        };
         let viewport_snap = self.viewport.clone();
-        let polylines_snap = Arc::clone(&self.polylines);
+        let curves_snap: Vec<(Arc<PlotPolylines>, Hsla)> = if self.multi_mode {
+            self.extra_series
+                .iter()
+                .filter(|s| s.visible && s.program.is_some())
+                .map(|s| {
+                    let col = to_gpui(self.theme.plot[s.color_index % self.theme.plot.len()]);
+                    (Arc::clone(&s.polylines), col)
+                })
+                .collect()
+        } else if self.program.is_some() {
+            vec![(Arc::clone(&self.polylines), curve_color)]
+        } else {
+            Vec::new()
+        };
         let hover_snap = self.hover_world;
         let bounds_sink = Arc::clone(&self.canvas_bounds);
-        let has_plot = self.program.is_some();
+        let has_plot = !curves_snap.is_empty() || self.multi_mode;
+        let show_header = self.show_header;
 
         let rect = self.canvas_rect();
         let canvas_w = f32::from(rect.size.width).max(160.0);
@@ -692,100 +945,102 @@ impl Render for PlotView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(to_gpui(c.sidebar))
-            .border_l_1()
-            .border_color(to_gpui(c.border))
-            // Clean Header Strip (44px): badge + truncated expression + Reset + Close ✕
-            .child(
-                div()
-                    .h(px(44.0))
-                    .flex_shrink_0()
-                    .px(px(12.0))
-                    .border_b_1()
-                    .border_color(to_gpui(c.border))
-                    .bg(to_gpui(c.sidebar))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(to_gpui(self.theme.math.exact_badge))
-                                    .text_size(px(11.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui(self.theme.math.exact))
-                                    .child(kind_badge),
-                            )
-                            .when(!self.expr_label.is_empty(), |row| {
-                                row.child(
+            .bg(to_gpui(c.card))
+            // Optional Clean Header Strip (44px) — omitted when embedded inside worksheet card / Graphing studio
+            .when(show_header, |root| {
+                root.child(
+                    div()
+                        .h(px(44.0))
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .border_b_1()
+                        .border_color(to_gpui(c.border))
+                        .bg(to_gpui(c.sidebar))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
                                     div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_size(px(12.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .flex_shrink_0()
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(to_gpui(c.bg))
+                                        .border_1()
+                                        .border_color(to_gpui(c.border))
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(to_gpui(c.text))
-                                        .child(self.expr_label.clone()),
+                                        .child(kind_badge),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("plot-reset-btn")
-                                    .cursor_pointer()
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(7.0))
-                                    .bg(to_gpui(c.card))
-                                    .border_1()
-                                    .border_color(to_gpui(c.border))
-                                    .text_size(px(11.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(to_gpui(c.muted))
-                                    .on_click(cx.listener(|this, _, _, cx| this.reset_view(cx)))
-                                    .child(reset_label),
-                            )
-                            .child(
-                                div()
-                                    .id("plot-close-btn")
-                                    .cursor_pointer()
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded(px(7.0))
-                                    .bg(to_gpui(c.card))
-                                    .border_1()
-                                    .border_color(to_gpui(c.border))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.0))
-                                    .text_color(to_gpui(c.muted))
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.emit(PlotViewEvent::CloseRequested);
-                                    }))
-                                    .child("✕"),
-                            ),
-                    ),
-            )
+                                .when(!self.expr_label.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(to_gpui(c.text))
+                                            .child(self.expr_label.clone()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("plot-reset-btn")
+                                        .cursor_pointer()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(7.0))
+                                        .bg(to_gpui(c.card))
+                                        .border_1()
+                                        .border_color(to_gpui(c.border))
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(to_gpui(c.muted))
+                                        .on_click(cx.listener(|this, _, _, cx| this.reset_view(cx)))
+                                        .child(reset_label),
+                                )
+                                .child(
+                                    div()
+                                        .id("plot-close-btn")
+                                        .cursor_pointer()
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded(px(7.0))
+                                        .bg(to_gpui(c.card))
+                                        .border_1()
+                                        .border_color(to_gpui(c.border))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(12.0))
+                                        .text_color(to_gpui(c.muted))
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.emit(PlotViewEvent::CloseRequested);
+                                        }))
+                                        .child("✕"),
+                                ),
+                        ),
+                )
+            })
             // Interactive GPU Canvas Area (strictly clipped via `overflow_hidden` + `ContentMask` + Liang-Barsky!)
             .child(
                 div()
@@ -818,14 +1073,13 @@ impl Render for PlotView {
                                                 window,
                                                 bounds,
                                                 &viewport_snap,
-                                                &polylines_snap,
+                                                &curves_snap,
                                                 &x_ticks_paint,
                                                 &y_ticks_paint,
                                                 &roots,
                                                 hover_snap,
                                                 grid_color,
                                                 axis_color,
-                                                curve_color,
                                                 root_color,
                                                 crosshair_color,
                                                 bg_color,
@@ -967,14 +1221,13 @@ fn paint_plot_scene(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     vp: &PlotViewport,
-    polylines: &PlotPolylines,
+    curves: &[(Arc<PlotPolylines>, Hsla)],
     x_ticks: &[f64],
     y_ticks: &[f64],
     roots: &[RootMarker],
     hover_world: Option<(f64, f64)>,
     grid_color: Hsla,
     axis_color: Hsla,
-    curve_color: Hsla,
     root_color: Hsla,
     crosshair_color: Hsla,
     bg_color: Hsla,
@@ -1116,35 +1369,45 @@ fn paint_plot_scene(
         paint_clipped_line(window, (min_x, sy), (max_x, sy), 1.0, crosshair_color);
     }
 
-    // 4. Asymptote-safe disconnected polylines — Liang-Barsky clipped to [min_x..max_x, min_y..max_y]!
-    for seg in &polylines.polylines {
-        if seg.len() < 2 {
-            continue;
-        }
-        let mut builder = PathBuilder::stroke(px(2.2));
-        let mut started = false;
-        let mut last_pt: Option<(f32, f32)> = None;
-        let mut prev_raw: Option<(f32, f32)> = None;
+    // 4. Asymptote-safe disconnected polylines — Liang-Barsky clipped for EVERY visible series!
+    for (polylines, curve_color) in curves {
+        let curve_color = *curve_color;
+        for seg in &polylines.polylines {
+            if seg.len() < 2 {
+                continue;
+            }
+            let mut builder = PathBuilder::stroke(px(2.2));
+            let mut started = false;
+            let mut last_pt: Option<(f32, f32)> = None;
+            let mut prev_raw: Option<(f32, f32)> = None;
 
-        for &[wx, wy] in seg {
-            let cur = project_raw(wx, wy);
-            if let (Some(p0), Some(p1)) = (prev_raw, cur) {
-                if let Some((cx0, cy0, cx1, cy1)) =
-                    clip_segment_rect(p0.0, p0.1, p1.0, p1.1, min_x, min_y, max_x, max_y)
-                {
-                    let continuous = last_pt.is_some_and(|(lx, ly)| {
-                        (lx - cx0).abs() <= 0.75 && (ly - cy0).abs() <= 0.75
-                    });
-                    if !started || !continuous {
-                        if started && let Ok(path) = builder.build() {
+            for &[wx, wy] in seg {
+                let cur = project_raw(wx, wy);
+                if let (Some(p0), Some(p1)) = (prev_raw, cur) {
+                    if let Some((cx0, cy0, cx1, cy1)) =
+                        clip_segment_rect(p0.0, p0.1, p1.0, p1.1, min_x, min_y, max_x, max_y)
+                    {
+                        let continuous = last_pt.is_some_and(|(lx, ly)| {
+                            (lx - cx0).abs() <= 0.75 && (ly - cy0).abs() <= 0.75
+                        });
+                        if !started || !continuous {
+                            if started && let Ok(path) = builder.build() {
+                                window.paint_path(path, curve_color);
+                            }
+                            builder = PathBuilder::stroke(px(2.2));
+                            builder.move_to(point(px(cx0), px(cy0)));
+                            started = true;
+                        }
+                        builder.line_to(point(px(cx1), px(cy1)));
+                        last_pt = Some((cx1, cy1));
+                    } else if started {
+                        if let Ok(path) = builder.build() {
                             window.paint_path(path, curve_color);
                         }
                         builder = PathBuilder::stroke(px(2.2));
-                        builder.move_to(point(px(cx0), px(cy0)));
-                        started = true;
+                        started = false;
+                        last_pt = None;
                     }
-                    builder.line_to(point(px(cx1), px(cy1)));
-                    last_pt = Some((cx1, cy1));
                 } else if started {
                     if let Ok(path) = builder.build() {
                         window.paint_path(path, curve_color);
@@ -1153,18 +1416,11 @@ fn paint_plot_scene(
                     started = false;
                     last_pt = None;
                 }
-            } else if started {
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, curve_color);
-                }
-                builder = PathBuilder::stroke(px(2.2));
-                started = false;
-                last_pt = None;
+                prev_raw = cur;
             }
-            prev_raw = cur;
-        }
-        if started && let Ok(path) = builder.build() {
-            window.paint_path(path, curve_color);
+            if started && let Ok(path) = builder.build() {
+                window.paint_path(path, curve_color);
+            }
         }
     }
 
@@ -1293,5 +1549,50 @@ mod tests {
                 "expected polylines for `{expr}`"
             );
         }
+    }
+
+    #[test]
+    fn multi_curve_series_samples_cartesian_and_polar_and_isolates_errors() {
+        let vp = PlotViewport::default();
+        let specs = vec![
+            PlotSeriesSpec {
+                id: 1,
+                expr: "sin(x)".to_owned(),
+                kind: SceneKind::Curve2D,
+                visible: true,
+                color_index: 0,
+                exact_roots: Vec::new(),
+            },
+            PlotSeriesSpec {
+                id: 2,
+                expr: "r = 1 + cos(theta)".to_owned(),
+                kind: SceneKind::Polar2D,
+                visible: true,
+                color_index: 1,
+                exact_roots: Vec::new(),
+            },
+            PlotSeriesSpec {
+                id: 3,
+                expr: "x^2".to_owned(),
+                kind: SceneKind::Curve2D,
+                visible: false,
+                color_index: 2,
+                exact_roots: Vec::new(),
+            },
+            PlotSeriesSpec {
+                id: 4,
+                expr: "((broken".to_owned(),
+                kind: SceneKind::Curve2D,
+                visible: true,
+                color_index: 3,
+                exact_roots: Vec::new(),
+            },
+        ];
+        let res = sample_series_headless(&specs, &vp);
+        assert_eq!(res.len(), 4);
+        assert!(res[0].error.is_none() && !res[0].polylines.polylines.is_empty());
+        assert!(res[1].error.is_none() && !res[1].polylines.polylines.is_empty());
+        assert!(res[2].error.is_none() && res[2].polylines.polylines.is_empty());
+        assert!(res[3].error.is_some());
     }
 }

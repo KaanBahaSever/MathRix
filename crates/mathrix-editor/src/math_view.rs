@@ -41,16 +41,36 @@ fn to_gpui(c: HslaColor) -> Hsla {
 
 /// Resolves a theme-independent [`ColorRole`] from `mathrix-mathlayout` into a concrete GPUI
 /// [`Hsla`] color using `theme`.
+///
+/// Every mathematical formula, answer, variable, and operator uses crisp neutral ink
+/// (`theme.colors.text` / `theme.colors.muted`) — never loud blue accent ink.
 #[inline]
 pub fn resolve_color_role(role: ColorRole, theme: &Theme) -> Hsla {
     match role {
-        ColorRole::Ink => to_gpui(theme.colors.text),
-        ColorRole::Exact => to_gpui(theme.math.exact),
-        ColorRole::Approx => to_gpui(theme.math.approx),
-        ColorRole::Operator => to_gpui(theme.colors.text.with_alpha(0.86)),
-        ColorRole::Muted => to_gpui(theme.colors.muted),
-        ColorRole::Accent => to_gpui(theme.colors.primary),
+        ColorRole::Ink | ColorRole::Exact | ColorRole::Accent => to_gpui(theme.colors.text),
+        ColorRole::Approx | ColorRole::Muted => to_gpui(theme.colors.muted),
+        ColorRole::Operator => to_gpui(theme.colors.text.with_alpha(0.88)),
     }
+}
+
+/// Maps Latin and lowercase Greek math variables into native Unicode Mathematical Italic
+/// codepoints (`U+1D434..`, `U+1D44E..`, `U+210E`, `U+1D6FC..`) inside `Cambria Math` /
+/// `STIX Two Math`'s single upright OpenType `MATH` face.
+///
+/// Because Windows `Cambria Math` has no separate Italic face, requesting `FontStyle::Italic`
+/// via DirectWrite causes mismatched font fallback or faux oblique skew; rendering native math
+/// italic codepoints with `GpuiFontStyle::Normal` keeps every glyph on one consistent font and
+/// baseline.
+pub fn to_math_italic(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            'A'..='Z' => char::from_u32(0x1D434 + (ch as u32 - 'A' as u32)).unwrap_or(ch),
+            'h' => '\u{210E}', // PLANCK CONSTANT (canonical math italic small h)
+            'a'..='z' => char::from_u32(0x1D44E + (ch as u32 - 'a' as u32)).unwrap_or(ch),
+            'α'..='ω' => char::from_u32(0x1D6FC + (ch as u32 - 'α' as u32)).unwrap_or(ch),
+            other => other,
+        })
+        .collect()
 }
 
 /// Converts a parsed [`SurfaceAst`] directly into a human-faithful [`DNode`] without lowering or
@@ -311,12 +331,15 @@ pub fn paint_math_box(
                     continue;
                 }
                 let color = resolve_color_role(*role, theme);
+                let display_text = match style {
+                    FontStyle::Italic => to_math_italic(text),
+                    FontStyle::Roman | FontStyle::Bold => text.clone(),
+                };
+                // Always shape with `GpuiFontStyle::Normal` so Cambria Math / STIX Two Math never
+                // triggers mismatched Windows DirectWrite italic font fallback.
                 let font = Font {
                     family: SharedString::from(MATH_FONT_FAMILY),
-                    style: match style {
-                        FontStyle::Italic => GpuiFontStyle::Italic,
-                        FontStyle::Roman | FontStyle::Bold => GpuiFontStyle::Normal,
-                    },
+                    style: GpuiFontStyle::Normal,
                     weight: match style {
                         FontStyle::Bold => FontWeight::SEMIBOLD,
                         FontStyle::Roman | FontStyle::Italic => FontWeight::NORMAL,
@@ -324,7 +347,7 @@ pub fn paint_math_box(
                     ..Default::default()
                 };
                 let run = TextRun {
-                    len: text.len(),
+                    len: display_text.len(),
                     font,
                     color,
                     background_color: None,
@@ -332,7 +355,7 @@ pub fn paint_math_box(
                     strikethrough: None,
                 };
                 let shaped = window.text_system().shape_line(
-                    SharedString::from(text.clone()),
+                    SharedString::from(display_text),
                     px(*font_size),
                     &[run],
                     None,
@@ -354,7 +377,7 @@ pub fn paint_math_box(
                 let color = resolve_color_role(*role, theme);
                 let rect = Bounds::new(
                     point(ox + px(*x), oy + px(*y)),
-                    size(px(*width), px((*height).max(1.0))),
+                    size(px(*width), px((*height).max(1.25))),
                 );
                 window.paint_quad(fill(rect, color));
             }
@@ -367,7 +390,7 @@ pub fn paint_math_box(
                     continue;
                 }
                 let color = resolve_color_role(*role, theme);
-                let mut pb = PathBuilder::stroke(px((*stroke_width).max(1.05)));
+                let mut pb = PathBuilder::stroke(px((*stroke_width).max(1.35)));
                 pb.move_to(point(ox + px(points[0][0]), oy + px(points[0][1])));
                 for &[px_x, py_y] in &points[1..] {
                     pb.line_to(point(ox + px(px_x), oy + px(py_y)));
@@ -395,7 +418,7 @@ pub fn paint_math_box(
                     f32::from(oy) + *y,
                     *width,
                     *height,
-                    (*stroke_width).max(1.1),
+                    (*stroke_width).max(1.35),
                     resolve_color_role(*role, theme),
                 );
             }
@@ -414,14 +437,15 @@ pub fn paint_math_box(
                     point(ox + px(*x), oy + px(*y)),
                     size(px(*width), px(*height)),
                 );
-                let border_px = (*stroke_width).clamp(1.0, 1.8);
-                let radius = (*height * 0.22).clamp(2.5, 4.5);
+                let border_px = (*stroke_width).clamp(1.0, 1.5);
+                let radius = (*height * 0.22).clamp(2.5, 4.0);
+                // Calm neutral placeholder box (zero blue fill).
                 window.paint_quad(PaintQuad {
                     bounds: rect,
                     corner_radii: Corners::all(px(radius)),
-                    background: to_gpui(theme.colors.slot).into(),
+                    background: to_gpui(theme.colors.bg).into(),
                     border_widths: Edges::all(px(border_px)),
-                    border_color: to_gpui(theme.colors.slot_active.with_alpha(0.65)),
+                    border_color: to_gpui(theme.colors.muted.with_alpha(0.55)),
                     border_style: gpui::BorderStyle::default(),
                 });
             }
@@ -448,8 +472,8 @@ fn paint_stretchy_delim(
             pb.line_to(point(px(cx), px(y + height)));
         }
         DelimKind::LParen | DelimKind::RParen => {
-            // Smooth 14-segment quadratic Bezier curve mirroring mathematical parentheses.
-            const STEPS: usize = 14;
+            // Smooth 20-segment quadratic Bezier curve mirroring mathematical parentheses.
+            const STEPS: usize = 20;
             let (end_x, ctrl_x) = match kind {
                 DelimKind::LParen => (x + width * 0.86, x + width * 0.02),
                 DelimKind::RParen => (x + width * 0.14, x + width * 0.98),
@@ -850,5 +874,23 @@ mod tests {
                 .layout_code("((1 + ", &cfg, 20.0, ColorRole::Ink)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn neutral_ink_and_native_unicode_math_italic_mapping() {
+        let theme = Theme::default_theme();
+        assert_eq!(
+            resolve_color_role(ColorRole::Exact, &theme),
+            to_gpui(theme.colors.text),
+            "exact math answers must use crisp neutral ink, never blue"
+        );
+        assert_eq!(
+            resolve_color_role(ColorRole::Ink, &theme),
+            to_gpui(theme.colors.text)
+        );
+        assert_eq!(to_math_italic("x"), "𝑥");
+        assert_eq!(to_math_italic("h"), "ℎ");
+        assert_eq!(to_math_italic("θ"), "𝜃");
+        assert_eq!(to_math_italic("n"), "𝑛");
     }
 }

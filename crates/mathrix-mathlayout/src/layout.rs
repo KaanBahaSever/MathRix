@@ -309,9 +309,9 @@ struct LayoutCtx<'a> {
 impl LayoutCtx<'_> {
     #[inline]
     fn style_fs(&self, style: MathStyle) -> f32 {
-        (self.root_font_size
-            * style.scale(self.metrics.script_scale, self.metrics.script_script_scale))
-        .max(6.0)
+        let scale = style.scale(self.metrics.script_scale, self.metrics.script_script_scale);
+        let floor = (self.root_font_size * 0.62).max(11.0_f32.min(self.root_font_size));
+        (self.root_font_size * scale).max(floor).max(6.0)
     }
 
     fn glyph(
@@ -725,13 +725,13 @@ impl LayoutCtx<'_> {
         let fs = self.style_fs(style);
         let rad_box = self.layout_node(radicand, style, 0, depth);
 
-        let rule_h = (fs * self.metrics.radical_rule_thickness).max(1.0);
-        let v_gap = (fs * self.metrics.radical_vertical_gap).max(1.5);
-        let extra_asc = (fs * self.metrics.radical_extra_ascender).max(1.0);
-        let rad_pad_l = fs * 0.10;
-        let rad_pad_r = fs * 0.14;
+        let rule_h = (fs * self.metrics.radical_rule_thickness).max(1.3);
+        let v_gap = (fs * self.metrics.radical_vertical_gap).max(1.8);
+        let extra_asc = (fs * self.metrics.radical_extra_ascender).max(1.2);
+        let rad_pad_l = fs * 0.12;
+        let rad_pad_r = fs * 0.16;
 
-        let hook_w = (fs * 0.62).max(8.0);
+        let hook_w = (fs * 0.66).max(9.0);
         let overbar_y_above_base = rad_box.ascent + v_gap + rule_h;
 
         let idx_box = index.map(|idx| self.layout_node(idx, MathStyle::ScriptScript, 0, depth));
@@ -740,7 +740,7 @@ impl LayoutCtx<'_> {
             .map_or(0.0, |ib| (ib.width - hook_w * 0.35).max(0.0) + fs * 0.04);
 
         let base_ascent = overbar_y_above_base + extra_asc;
-        let base_descent = rad_box.descent + fs * 0.04;
+        let base_descent = rad_box.descent + fs * 0.05;
 
         // If the optional root index rises taller than the overbar, raise total ascent cleanly.
         let idx_raise_from_bottom = (base_ascent + base_descent) * 0.56;
@@ -756,17 +756,18 @@ impl LayoutCtx<'_> {
         let rad_x = hook_right + rad_pad_l;
         let rad_y_top = ascent - rad_box.ascent;
         let overbar_end_x = rad_x + rad_box.width + rad_pad_r;
-        let total_w = overbar_end_x + fs * 0.05;
+        let total_w = overbar_end_x + fs * 0.06;
 
-        // Vector radical hook geometry (`M -> tick -> dip -> peak`):
+        // Seamless continuous vector radical path (serif tick -> V dip -> trough -> diagonal -> overbar):
         let box_bot = ascent + descent - rule_h * 0.5;
-        let mid_y = overbar_y + (box_bot - overbar_y) * 0.56;
+        let mid_y = overbar_y + (box_bot - overbar_y) * 0.55;
         let peak_y = overbar_y + rule_h * 0.5;
         let points = vec![
-            [hook_left + hook_w * 0.04, mid_y + fs * 0.06],
-            [hook_left + hook_w * 0.24, mid_y],
-            [hook_left + hook_w * 0.52, box_bot],
+            [hook_left + hook_w * 0.02, mid_y + fs * 0.07],
+            [hook_left + hook_w * 0.22, mid_y],
+            [hook_left + hook_w * 0.50, box_bot],
             [hook_right, peak_y],
+            [overbar_end_x, peak_y],
         ];
 
         let mut items = Vec::with_capacity(
@@ -788,9 +789,9 @@ impl LayoutCtx<'_> {
             role: ColorRole::Operator,
         });
         items.push(LayoutItem::RuleRect {
-            x: hook_right - rule_h * 0.4,
+            x: hook_right,
             y: overbar_y,
-            width: (overbar_end_x - hook_right + rule_h * 0.4).max(1.0),
+            width: (overbar_end_x - hook_right).max(1.0),
             height: rule_h,
             role: ColorRole::Operator,
         });

@@ -30,10 +30,11 @@ use mathrix_classify::{
     ChipAction, ChipSpec, Classification, InputKind, classify, detect_polar_curve,
 };
 use mathrix_editor::{MathViewCache, render_math_box};
+use mathrix_export::{ExportFormat, export_expression, export_worksheet};
 use mathrix_ir::{AngleMode, DomainMode};
 use mathrix_mathlayout::ColorRole;
 use mathrix_mcp::{LiveGateConfig, LiveServer, default_live_endpoint, generate_session_token};
-use mathrix_plot::{PlotLabels, PlotView, PlotViewEvent, RootMarker};
+use mathrix_plot::{PlotLabels, PlotSeriesSpec, PlotView, PlotViewEvent, RootMarker};
 use mathrix_proto::{
     AngleDto, CellCacheDto, CellKindDto, DecimalDisplayDto, DomainDto, ErrorDto, ErrorKind,
     EvalOpts, GoalDto, LIVE_PROTOCOL_VERSION, LangDto, LiveAction, LiveCellSummary, LiveResponse,
@@ -178,6 +179,79 @@ enum CellStatus {
     Cancelled,
 }
 
+/// Top-level workspace page (`Worksheet` notebook vs GeoGebra-style `Graphing` studio).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum AppPage {
+    #[default]
+    Worksheet,
+    Graphing,
+}
+
+/// Pure, testable state model for the multi-curve `Graphing` studio sidebar & canvas.
+#[derive(Clone, Debug, Default)]
+struct GraphStudioState {
+    curves: Vec<PlotSeriesSpec>,
+    next_id: u64,
+}
+
+impl GraphStudioState {
+    fn new() -> Self {
+        Self {
+            curves: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    fn add_or_activate(
+        &mut self,
+        expr: &str,
+        kind: SceneKind,
+        exact_roots: Vec<RootMarker>,
+    ) -> u64 {
+        let trimmed = expr.trim();
+        if let Some(existing) = self
+            .curves
+            .iter_mut()
+            .find(|c| c.expr == trimmed && c.kind == kind)
+        {
+            existing.visible = true;
+            if !exact_roots.is_empty() {
+                existing.exact_roots = exact_roots;
+            }
+            return existing.id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let color_index = (id.saturating_sub(1) as usize) % 6;
+        self.curves.push(PlotSeriesSpec {
+            id,
+            expr: trimmed.to_owned(),
+            kind,
+            visible: true,
+            color_index,
+            exact_roots,
+        });
+        id
+    }
+
+    fn toggle_visible(&mut self, id: u64) {
+        if let Some(c) = self.curves.iter_mut().find(|c| c.id == id) {
+            c.visible = !c.visible;
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.curves.retain(|c| c.id != id);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FullscreenPlotOverlay {
+    title: String,
+    kind: SceneKind,
+    view: Entity<PlotView>,
+}
+
 #[derive(Clone, Debug)]
 struct WorksheetCell {
     id: u64,
@@ -194,6 +268,7 @@ struct WorksheetCell {
     last_action: Option<ChipAction>,
     ai_authored: bool,
     plot_config: Option<PlotConfigDto>,
+    inline_plot: Option<Entity<PlotView>>,
     extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -204,11 +279,13 @@ pub(crate) struct MathrixWorkspace {
     scroll_handle: ScrollHandle,
     brand_icon: Arc<Image>,
     math_cache: RefCell<MathViewCache>,
+    active_page: AppPage,
     input: Entity<ExprInput>,
     palette_input: Entity<ExprInput>,
-    plot_view: Entity<PlotView>,
-    plot_drawer_open: bool,
-    active_plot_cell_id: Option<u64>,
+    graph_input: Entity<ExprInput>,
+    graph_plot_view: Entity<PlotView>,
+    graph_studio: GraphStudioState,
+    fullscreen_plot: Option<FullscreenPlotOverlay>,
     _subscriptions: Vec<Subscription>,
     bridge: WorkerBridge,
     cells: Vec<WorksheetCell>,
@@ -278,19 +355,29 @@ impl MathrixWorkspace {
             )
             .to_owned();
         let palette_input = cx.new(|cx| ExprInput::new(palette_placeholder, input_palette, cx));
+        let graph_input = cx.new(|cx| {
+            ExprInput::new(
+                "Add curve: sin(x), x^2 - 2, r = 1 + cos(theta)…",
+                input_palette,
+                cx,
+            )
+        });
 
         let plot_theme = theme.clone();
         let init_plot_labels = build_plot_labels(&locale);
-        let plot_view = cx.new(|cx| {
+        let graph_plot_view = cx.new(|cx| {
             let mut pv = PlotView::new(plot_theme);
+            pv.set_show_header(false, cx);
             pv.set_angle_mode(AngleMode::Degree, cx);
             pv.set_labels(init_plot_labels, cx);
+            pv.set_series(&[], cx);
             pv
         });
 
         let sub_input = cx.subscribe_in(&input, window, Self::on_input_event);
         let sub_palette = cx.subscribe_in(&palette_input, window, Self::on_palette_input_event);
-        let sub_plot = cx.subscribe(&plot_view, Self::on_plot_view_event);
+        let sub_graph_input = cx.subscribe_in(&graph_input, window, Self::on_graph_input_event);
+        let sub_plot = cx.subscribe(&graph_plot_view, Self::on_plot_view_event);
 
         let brand_icon = Arc::new(Image::from_bytes(ImageFormat::Png, BRAND_ICON_PNG.to_vec()));
 
@@ -299,12 +386,14 @@ impl MathrixWorkspace {
             scroll_handle: ScrollHandle::new(),
             brand_icon,
             math_cache: RefCell::new(MathViewCache::new()),
+            active_page: AppPage::Worksheet,
             input,
             palette_input,
-            plot_view,
-            plot_drawer_open: false,
-            active_plot_cell_id: None,
-            _subscriptions: vec![sub_input, sub_palette, sub_plot],
+            graph_input,
+            graph_plot_view,
+            graph_studio: GraphStudioState::new(),
+            fullscreen_plot: None,
+            _subscriptions: vec![sub_input, sub_palette, sub_graph_input, sub_plot],
             bridge: WorkerBridge::new(),
             cells: Vec::new(),
             next_cell_id: 1,
@@ -356,10 +445,104 @@ impl MathrixWorkspace {
     ) {
         match event {
             PlotViewEvent::CloseRequested => {
-                self.plot_drawer_open = false;
+                self.fullscreen_plot = None;
                 cx.notify();
             }
         }
+    }
+
+    fn on_graph_input_event(
+        &mut self,
+        _: &Entity<ExprInput>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let InputEvent::Submit(raw) = event {
+            self.add_curve_to_graphing(raw, Vec::new(), false, Some(window), cx);
+        }
+    }
+
+    fn add_curve_to_graphing(
+        &mut self,
+        raw: &str,
+        exact_roots: Vec<RootMarker>,
+        switch_to_page: bool,
+        window: Option<&Window>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mark = self.decimal_setting.resolved_mark(self.lang);
+        let canonical = normalize_input_to_dot(trimmed, mark);
+        let parsed = parse(&canonical, &ParseConfig::default());
+        let kind = if detect_polar_curve(&parsed.ast).is_some() {
+            SceneKind::Polar2D
+        } else {
+            SceneKind::Curve2D
+        };
+        self.graph_studio
+            .add_or_activate(&canonical, kind, exact_roots);
+        self.sync_graph_studio_plot(cx);
+        if let Some(w) = window {
+            self.graph_input.update(cx, |inp, cx| inp.clear(w, cx));
+        }
+        if switch_to_page {
+            self.active_page = AppPage::Graphing;
+        }
+        cx.notify();
+    }
+
+    fn open_in_graphing(
+        &mut self,
+        cfg: &PlotConfigDto,
+        exact_roots: Vec<RootMarker>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.graph_studio
+            .add_or_activate(&cfg.expr, cfg.kind, exact_roots);
+        self.sync_graph_studio_plot(cx);
+        self.fullscreen_plot = None;
+        self.active_page = AppPage::Graphing;
+        cx.notify();
+    }
+
+    fn sync_graph_studio_plot(&self, cx: &mut Context<'_, Self>) {
+        let specs = self.graph_studio.curves.clone();
+        self.graph_plot_view.update(cx, |pv, cx| {
+            pv.set_series(&specs, cx);
+        });
+    }
+
+    fn open_fullscreen_plot(
+        &mut self,
+        cfg: &PlotConfigDto,
+        exact_roots: Vec<RootMarker>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let theme = cx.global::<AppTheme>().theme.clone();
+        let labels = build_plot_labels(&self.locale);
+        let mode = match self.angle {
+            AngleDto::Deg => AngleMode::Degree,
+            AngleDto::Rad => AngleMode::Radian,
+        };
+        let cfg_owned = cfg.clone();
+        let view = cx.new(|cx| {
+            let mut pv = PlotView::new(theme);
+            pv.set_show_header(false, cx);
+            pv.set_angle_mode(mode, cx);
+            pv.set_labels(labels, cx);
+            pv.apply_config_with_roots(&cfg_owned, exact_roots, cx);
+            pv
+        });
+        self.fullscreen_plot = Some(FullscreenPlotOverlay {
+            title: cfg.expr.clone(),
+            kind: cfg.kind,
+            view,
+        });
+        cx.notify();
     }
 
     /// Scrolls the worksheet smoothly to the bottom (immediately and once after layout settles)
@@ -482,13 +665,14 @@ impl MathrixWorkspace {
         self.open_worksheet_path(&path, cx);
     }
 
-    /// Pulls any pan/zoom edits from the active `PlotView` back into its owning cell before saving.
+    /// Pulls any pan/zoom edits from inline cell plots back into each cell before saving.
     fn sync_active_plot_config(&mut self, cx: &Context<'_, Self>) {
-        if let Some(cell_id) = self.active_plot_cell_id
-            && let Some(cfg) = self.plot_view.read(cx).current_config()
-            && let Some(cell) = self.cells.iter_mut().find(|c| c.id == cell_id)
-        {
-            cell.plot_config = Some(cfg);
+        for cell in &mut self.cells {
+            if let Some(pv) = &cell.inline_plot
+                && let Some(cfg) = pv.read(cx).current_config()
+            {
+                cell.plot_config = Some(cfg);
+            }
         }
     }
 
@@ -648,7 +832,7 @@ impl MathrixWorkspace {
                         };
                         ws.sync_plot_angle(cx);
                         ws.cells.clear();
-                        ws.active_plot_cell_id = None;
+                        ws.fullscreen_plot = None;
                         ws.next_cell_id = 1;
 
                         for cell_dto in parsed.doc.cells {
@@ -700,6 +884,7 @@ impl MathrixWorkspace {
                                 last_action: is_math.then_some(default_action),
                                 ai_authored: cell_dto.ai_authored,
                                 plot_config: cell_dto.plot,
+                                inline_plot: None,
                                 extra: cell_dto.extra,
                             });
                         }
@@ -962,8 +1147,7 @@ impl MathrixWorkspace {
                     self.append_ai_cell(stable_id, &input_code, cx);
                 }
                 IncomingLiveEvent::RenderPlotScene { config } => {
-                    self.active_plot_cell_id = None;
-                    self.open_plot_config(&config, Vec::new(), cx);
+                    self.open_in_graphing(&config, Vec::new(), cx);
                 }
             }
         }
@@ -996,6 +1180,7 @@ impl MathrixWorkspace {
             last_action: Some(default_action.clone()),
             ai_authored: true,
             plot_config: None,
+            inline_plot: None,
             extra: BTreeMap::new(),
         });
         self.dispatch_cell_action(cell_id, &default_action, cx);
@@ -1026,22 +1211,55 @@ impl MathrixWorkspace {
             AngleDto::Deg => AngleMode::Degree,
             AngleDto::Rad => AngleMode::Radian,
         };
-        self.plot_view.update(cx, |pv, cx| {
+        self.graph_plot_view.update(cx, |pv, cx| {
             pv.set_angle_mode(mode, cx);
         });
+        for cell in &self.cells {
+            if let Some(pv) = &cell.inline_plot {
+                pv.update(cx, |pv, cx| pv.set_angle_mode(mode, cx));
+            }
+        }
+        if let Some(fs) = &self.fullscreen_plot {
+            fs.view.update(cx, |pv, cx| pv.set_angle_mode(mode, cx));
+        }
     }
 
-    fn open_plot_config(
+    /// Attaches or updates a compact inline [`PlotView`] directly inside `cell_id`'s result card
+    /// (zero cramped side panel!).
+    fn attach_inline_plot(
         &mut self,
+        cell_id: u64,
         cfg: &PlotConfigDto,
         roots: Vec<RootMarker>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.plot_drawer_open = true;
-        self.sync_plot_angle(cx);
-        self.plot_view.update(cx, |pv, cx| {
-            pv.apply_config_with_roots(cfg, roots, cx);
-        });
+        let theme = cx.global::<AppTheme>().theme.clone();
+        let labels = build_plot_labels(&self.locale);
+        let mode = match self.angle {
+            AngleDto::Deg => AngleMode::Degree,
+            AngleDto::Rad => AngleMode::Radian,
+        };
+        if let Some(cell) = self.cells.iter_mut().find(|c| c.id == cell_id) {
+            cell.plot_config = Some(cfg.clone());
+            if let Some(existing) = &cell.inline_plot {
+                let cfg_owned = cfg.clone();
+                existing.update(cx, |pv, cx| {
+                    pv.set_angle_mode(mode, cx);
+                    pv.apply_config_with_roots(&cfg_owned, roots, cx);
+                });
+            } else {
+                let cfg_owned = cfg.clone();
+                let pv = cx.new(|cx| {
+                    let mut p = PlotView::new(theme);
+                    p.set_show_header(false, cx);
+                    p.set_angle_mode(mode, cx);
+                    p.set_labels(labels, cx);
+                    p.apply_config_with_roots(&cfg_owned, roots, cx);
+                    p
+                });
+                cell.inline_plot = Some(pv);
+            }
+        }
         cx.notify();
     }
 
@@ -1087,6 +1305,12 @@ impl MathrixWorkspace {
     }
 
     fn cancel_or_close(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.fullscreen_plot.is_some() {
+            self.fullscreen_plot = None;
+            window.focus(&self.input.focus_handle(cx), cx);
+            cx.notify();
+            return;
+        }
         if self.palette_open {
             self.palette_open = false;
             window.focus(&self.input.focus_handle(cx), cx);
@@ -1122,22 +1346,46 @@ impl MathrixWorkspace {
             )
             .to_owned();
 
+        let graph_placeholder = if self.lang == LangDto::Tr {
+            "Eğri ekle: sin(x), x^2 - 2, r = 1 + cos(theta)…"
+        } else {
+            "Add curve: sin(x), x^2 - 2, r = 1 + cos(theta)…"
+        };
         self.input.update(cx, |inp, cx| {
             inp.set_appearance(pal, placeholder, cx);
         });
         self.palette_input.update(cx, |inp, cx| {
             inp.set_appearance(pal, pal_placeholder, cx);
         });
+        self.graph_input.update(cx, |inp, cx| {
+            inp.set_appearance(pal, graph_placeholder, cx);
+        });
         let plot_labels = build_plot_labels(&self.locale);
         let plot_angle = match self.angle {
             AngleDto::Deg => AngleMode::Degree,
             AngleDto::Rad => AngleMode::Radian,
         };
-        self.plot_view.update(cx, |pv, cx| {
-            pv.set_theme(theme, cx);
+        self.graph_plot_view.update(cx, |pv, cx| {
+            pv.set_theme(theme.clone(), cx);
             pv.set_angle_mode(plot_angle, cx);
-            pv.set_labels(plot_labels, cx);
+            pv.set_labels(plot_labels.clone(), cx);
         });
+        for cell in &self.cells {
+            if let Some(pv) = &cell.inline_plot {
+                pv.update(cx, |pv, cx| {
+                    pv.set_theme(theme.clone(), cx);
+                    pv.set_angle_mode(plot_angle, cx);
+                    pv.set_labels(plot_labels.clone(), cx);
+                });
+            }
+        }
+        if let Some(fs) = &self.fullscreen_plot {
+            fs.view.update(cx, |pv, cx| {
+                pv.set_theme(theme, cx);
+                pv.set_angle_mode(plot_angle, cx);
+                pv.set_labels(plot_labels, cx);
+            });
+        }
     }
 
     fn has_stale_cells(&self) -> bool {
@@ -1251,6 +1499,7 @@ impl MathrixWorkspace {
             last_action: Some(default_action.clone()),
             ai_authored: false,
             plot_config: None,
+            inline_plot: None,
             extra: BTreeMap::new(),
         });
 
@@ -1342,8 +1591,10 @@ impl MathrixWorkspace {
             };
             match plot_target {
                 Ok((cfg, roots)) => {
-                    self.active_plot_cell_id = Some(cell_id);
-                    self.open_plot_config(&cfg, roots, cx);
+                    self.attach_inline_plot(cell_id, &cfg, roots, cx);
+                    if self.cells.last().is_some_and(|c| c.id == cell_id) {
+                        self.scroll_to_bottom(cx);
+                    }
                 }
                 Err(msg) => {
                     self.status_banner = Some(msg);
@@ -1478,9 +1729,7 @@ impl MathrixWorkspace {
                                 expr,
                                 ..PlotConfigDto::default()
                             };
-                            cell.plot_config = Some(cfg.clone());
-                            ws.active_plot_cell_id = Some(cell_id);
-                            ws.open_plot_config(&cfg, roots, cx);
+                            ws.attach_inline_plot(cell_id, &cfg, roots, cx);
                         }
                     }
                     let is_last = ws.cells.last().is_some_and(|c| c.id == cell_id);
@@ -1709,6 +1958,42 @@ impl MathrixWorkspace {
             },
             PaletteItem {
                 title: if is_tr {
+                    "Son sonucu LaTeX olarak kopyala".to_owned()
+                } else {
+                    "Copy last result as LaTeX".to_owned()
+                },
+                hint: "LaTeX".to_owned(),
+                cmd: PaletteCmd::CopyLastExport(ExportFormat::Latex),
+            },
+            PaletteItem {
+                title: if is_tr {
+                    "Son sonucu Typst olarak kopyala".to_owned()
+                } else {
+                    "Copy last result as Typst".to_owned()
+                },
+                hint: "Typst".to_owned(),
+                cmd: PaletteCmd::CopyLastExport(ExportFormat::Typst),
+            },
+            PaletteItem {
+                title: if is_tr {
+                    "Defteri Markdown (.md) olarak dışa aktar".to_owned()
+                } else {
+                    "Export worksheet as Markdown (.md)".to_owned()
+                },
+                hint: "Export".to_owned(),
+                cmd: PaletteCmd::ExportWorksheetFile(ExportFormat::Markdown),
+            },
+            PaletteItem {
+                title: if is_tr {
+                    "Defteri HTML + MathML (.html) olarak dışa aktar".to_owned()
+                } else {
+                    "Export worksheet as HTML + MathML (.html)".to_owned()
+                },
+                hint: "Export".to_owned(),
+                cmd: PaletteCmd::ExportWorksheetFile(ExportFormat::HtmlMathMl),
+            },
+            PaletteItem {
+                title: if is_tr {
                     "Tema: Defter (Açık)".to_owned()
                 } else {
                     "Theme: Notebook (Light)".to_owned()
@@ -1790,7 +2075,7 @@ impl MathrixWorkspace {
                     expr,
                     ..PlotConfigDto::default()
                 };
-                self.open_plot_config(&cfg, Vec::new(), cx);
+                self.open_in_graphing(&cfg, Vec::new(), cx);
             }
             PaletteCmd::SaveWorksheet => self.save_worksheet(cx),
             PaletteCmd::OpenWorksheet => {
@@ -1800,6 +2085,28 @@ impl MathrixWorkspace {
                     .unwrap_or_else(default_worksheet_path);
                 self.open_worksheet_path(&path, cx);
             }
+            PaletteCmd::CopyLastExport(fmt) => {
+                let expr = self.cells.iter().rev().find_map(|cell| {
+                    cell.solutions
+                        .iter()
+                        .rev()
+                        .find_map(|s| s.result.as_ref().ok().map(|r| r.exact_code.clone()))
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            (!cell.input_canonical.is_empty()).then(|| cell.input_canonical.clone())
+                        })
+                });
+                if let Some(code) = expr {
+                    self.copy_code_as_format(&code, fmt, cx);
+                } else {
+                    self.status_banner = Some(if self.lang == LangDto::Tr {
+                        "Dışa aktarılacak ifade henüz yok.".to_owned()
+                    } else {
+                        "No expression available to export yet.".to_owned()
+                    });
+                }
+            }
+            PaletteCmd::ExportWorksheetFile(fmt) => self.export_worksheet_to_file(fmt, cx),
             PaletteCmd::ToggleLiveAi => self.toggle_live_ai(cx),
             PaletteCmd::ToggleAngle => self.toggle_angle(cx),
             PaletteCmd::ToggleDomain => self.toggle_domain(cx),
@@ -1812,6 +2119,58 @@ impl MathrixWorkspace {
         cx.notify();
     }
 
+    fn copy_code_as_format(&mut self, code: &str, fmt: ExportFormat, cx: &mut Context<'_, Self>) {
+        match export_expression(code, fmt) {
+            Ok(rendered) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(rendered));
+                let label = match fmt {
+                    ExportFormat::Latex => "LaTeX",
+                    ExportFormat::Typst => "Typst",
+                    _ => "Export",
+                };
+                self.status_banner = Some(if self.lang == LangDto::Tr {
+                    format!("{label} panoya kopyalandı.")
+                } else {
+                    format!("Copied {label} to clipboard.")
+                });
+            }
+            Err(err) => {
+                self.status_banner = Some(format!("Export error: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn export_worksheet_to_file(&mut self, fmt: ExportFormat, cx: &mut Context<'_, Self>) {
+        self.sync_active_plot_config(cx);
+        let doc = self.to_worksheet_doc();
+        match export_worksheet(&doc, fmt) {
+            Ok(rendered) => {
+                let base = self
+                    .current_file
+                    .clone()
+                    .unwrap_or_else(default_worksheet_path);
+                let target = base.with_extension(fmt.extension());
+                let res = std::fs::write(&target, &rendered);
+                cx.write_to_clipboard(ClipboardItem::new_string(rendered));
+                self.status_banner = Some(match res {
+                    Ok(()) => {
+                        if self.lang == LangDto::Tr {
+                            format!("Dışa aktarıldı ve panoya kopyalandı: {}", target.display())
+                        } else {
+                            format!("Exported & copied to clipboard: {}", target.display())
+                        }
+                    }
+                    Err(e) => format!("Clipboard copied (file write failed: {e})"),
+                });
+            }
+            Err(err) => {
+                self.status_banner = Some(format!("Export error: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
     fn render_top_bar(&self, theme: &Theme, cx: &mut Context<'_, Self>) -> gpui::Div {
         let is_tr = self.lang == LangDto::Tr;
         let c = theme.colors;
@@ -1820,21 +2179,9 @@ impl MathrixWorkspace {
         } else {
             "Search formulas, commands, solvers…"
         };
-        let doc_badge = self
-            .current_file
-            .as_deref()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str())
-            .map_or_else(
-                || {
-                    if is_tr {
-                        "Adsız".to_owned()
-                    } else {
-                        "Untitled".to_owned()
-                    }
-                },
-                ToOwned::to_owned,
-            );
+        let worksheet_tab_label = if is_tr { "Defter" } else { "Worksheet" };
+        let graphing_tab_label = if is_tr { "Grafik" } else { "Graphing" };
+        let is_worksheet = self.active_page == AppPage::Worksheet;
         let lang_label = match self.lang {
             LangDto::En => "EN",
             LangDto::Tr => "TR",
@@ -1856,11 +2203,6 @@ impl MathrixWorkspace {
             .locale
             .get("topbar.live_ai_disconnect", "Disconnect")
             .to_owned();
-        let plot_toggle_label = if self.plot_drawer_open {
-            self.locale.get("topbar.view_split", "Split").to_owned()
-        } else {
-            self.locale.get("topbar.view_plot", "Plot").to_owned()
-        };
         let is_real = self.domain == DomainDto::Real;
         let is_deg = self.angle == AngleDto::Deg;
 
@@ -1876,36 +2218,61 @@ impl MathrixWorkspace {
             .bg(to_gpui(c.card))
             .border_b_1()
             .border_color(to_gpui(c.border))
-            // Left: Brand icon + MathRix wordmark + calm document badge
+            // Left: Brand icon + MathRix wordmark + clean Worksheet | Graphing page switcher
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(self.render_brand_icon(28.0, false, theme))
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .text_size(px(15.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(to_gpui(c.text))
-                            .child("MathRix"),
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
+                            .child(self.render_brand_icon(28.0, false, theme))
+                            .child(
+                                div()
+                                    .text_size(px(15.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui(c.text))
+                                    .child("MathRix"),
+                            ),
                     )
                     .child(
                         div()
-                            .id("topbar-doc-badge")
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(7.0))
+                            .p(px(2.0))
+                            .rounded(px(9.0))
                             .bg(to_gpui(c.bg))
                             .border_1()
                             .border_color(to_gpui(c.border))
-                            .text_size(px(11.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(to_gpui(c.muted))
-                            .on_click(cx.listener(|this, _, _, cx| this.save_worksheet(cx)))
-                            .child(doc_badge),
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("nav-page-worksheet")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.active_page = AppPage::Worksheet;
+                                        let h = this.input.focus_handle(cx);
+                                        window.focus(&h, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(segment_item(worksheet_tab_label, is_worksheet, &c)),
+                            )
+                            .child(
+                                div()
+                                    .id("nav-page-graphing")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.active_page = AppPage::Graphing;
+                                        let h = this.graph_input.focus_handle(cx);
+                                        window.focus(&h, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(segment_item(graphing_tab_label, !is_worksheet, &c)),
+                            ),
                     ),
             )
             // Center: Spacious, prominent Search / Command bar (Ctrl+K)
@@ -2150,38 +2517,7 @@ impl MathrixWorkspace {
                                     .child(segment_item("Rad", !is_deg, &c)),
                             ),
                     )
-                    // Compact Plot Drawer Toggle
-                    .child(
-                        div()
-                            .id("btn-plot-drawer")
-                            .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(8.0))
-                            .bg(to_gpui(if self.plot_drawer_open {
-                                theme.math.exact_badge
-                            } else {
-                                c.bg
-                            }))
-                            .border_1()
-                            .border_color(to_gpui(if self.plot_drawer_open {
-                                c.primary.with_alpha(0.35)
-                            } else {
-                                c.border
-                            }))
-                            .text_size(px(12.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(to_gpui(if self.plot_drawer_open {
-                                theme.math.exact
-                            } else {
-                                c.text
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.plot_drawer_open = !this.plot_drawer_open;
-                                cx.notify();
-                            }))
-                            .child(plot_toggle_label),
-                    )
+                    // Compact language + theme pills (no cramped right plot drawer toggle!)
                     .child(top_pill("btn-lang", lang_label.to_owned(), &c).on_click(
                         cx.listener(|this, _, _, cx| this.toggle_language(cx)),
                     ))
@@ -2322,8 +2658,8 @@ impl MathrixWorkspace {
                                 let starter_box = self.math_cache.borrow_mut().layout_code(
                                     expr,
                                     &ParseConfig::default(),
-                                    17.0,
-                                    ColorRole::Exact,
+                                    18.5,
+                                    ColorRole::Ink,
                                 );
                                 div()
                                     .id(("starter-card", idx))
@@ -2356,7 +2692,7 @@ impl MathrixWorkspace {
                                                     .font_family(CODE_FONT_FAMILY)
                                                     .text_size(px(15.0))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(to_gpui(theme.math.exact))
+                                                    .text_color(to_gpui(c.text))
                                                     .child(expr),
                                             })
                                             .child(
@@ -2365,10 +2701,12 @@ impl MathrixWorkspace {
                                                     .px(px(8.0))
                                                     .py(px(2.0))
                                                     .rounded_full()
-                                                    .bg(to_gpui(theme.math.exact_badge))
+                                                    .bg(to_gpui(c.bg))
+                                                    .border_1()
+                                                    .border_color(to_gpui(c.border))
                                                     .text_size(px(11.0))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(to_gpui(theme.math.exact))
+                                                    .text_color(to_gpui(c.muted))
                                                     .child(tag),
                                             ),
                                     )
@@ -2498,7 +2836,10 @@ impl MathrixWorkspace {
             .get("solve.no_real_solution", "No real solution")
             .to_owned();
         let assuming_prefix = if is_tr { "varsayım: " } else { "assuming: " };
-        let has_lower_section = is_running_progress || is_cancelled || !cell.solutions.is_empty();
+        let has_lower_section = is_running_progress
+            || is_cancelled
+            || !cell.solutions.is_empty()
+            || cell.inline_plot.is_some();
 
         // ONE unified, modern elevated card per calculation (zero colliding borders, strict flex_shrink_0)
         div()
@@ -2577,7 +2918,7 @@ impl MathrixWorkspace {
                             self.math_cache.borrow_mut().layout_code(
                                 &cell.input_raw,
                                 &input_cfg,
-                                20.0,
+                                21.0,
                                 ColorRole::Ink,
                             )
                         } else {
@@ -2811,13 +3152,13 @@ impl MathrixWorkspace {
                                     .flex()
                                     .flex_row()
                                     .gap(px(14.0))
-                                    // Crisp 3 px rounded primary vertical accent bar inside result block
+                                    // Calm neutral vertical accent bar inside result block (zero blue math chrome)
                                     .child(
                                         div()
                                             .w(px(3.0))
                                             .rounded_full()
                                             .flex_shrink_0()
-                                            .bg(to_gpui(c.primary)),
+                                            .bg(to_gpui(c.muted.with_alpha(0.32))),
                                     )
                                     .child(
                                         div()
@@ -2826,8 +3167,15 @@ impl MathrixWorkspace {
                                             .flex()
                                             .flex_col()
                                             .gap(px(6.0))
-                                            // Quiet metadata row: Exact pill · action · mode tag · cache · ms
-                                            .child(
+                                            // Quiet metadata row: Exact pill · action · mode tag · cache · LaTeX/Typst · ms
+                                            .child({
+                                                let copy_src = if dto.exact_code.is_empty() {
+                                                    cell.input_canonical.clone()
+                                                } else {
+                                                    dto.exact_code.clone()
+                                                };
+                                                let copy_tex = copy_src.clone();
+                                                let copy_typ = copy_src;
                                                 div()
                                                     .flex()
                                                     .items_center()
@@ -2844,12 +3192,14 @@ impl MathrixWorkspace {
                                                                     .px(px(8.0))
                                                                     .py(px(2.0))
                                                                     .rounded_full()
-                                                                    .bg(to_gpui(m.exact_badge))
+                                                                    .bg(to_gpui(c.bg))
+                                                                    .border_1()
+                                                                    .border_color(to_gpui(c.border))
                                                                     .text_size(px(11.0))
                                                                     .font_weight(
                                                                         gpui::FontWeight::MEDIUM,
                                                                     )
-                                                                    .text_color(to_gpui(m.exact))
+                                                                    .text_color(to_gpui(c.text))
                                                                     .child(exact_badge),
                                                             )
                                                             .child(
@@ -2902,14 +3252,70 @@ impl MathrixWorkspace {
                                                     .child(
                                                         div()
                                                             .flex_shrink_0()
-                                                            .text_size(px(11.0))
-                                                            .text_color(to_gpui(c.muted))
-                                                            .child(format!(
-                                                                "{:.1} ms",
-                                                                dto.meta.timing_ms
-                                                            )),
-                                                    ),
-                                            )
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "copy-tex-{cell_id}-{sol_idx}"
+                                                                    )))
+                                                                    .cursor_pointer()
+                                                                    .px(px(6.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(5.0))
+                                                                    .bg(to_gpui(c.bg))
+                                                                    .border_1()
+                                                                    .border_color(to_gpui(c.border))
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(to_gpui(c.muted))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.copy_code_as_format(
+                                                                                &copy_tex,
+                                                                                ExportFormat::Latex,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child("LaTeX"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "copy-typ-{cell_id}-{sol_idx}"
+                                                                    )))
+                                                                    .cursor_pointer()
+                                                                    .px(px(6.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(5.0))
+                                                                    .bg(to_gpui(c.bg))
+                                                                    .border_1()
+                                                                    .border_color(to_gpui(c.border))
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(to_gpui(c.muted))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.copy_code_as_format(
+                                                                                &copy_typ,
+                                                                                ExportFormat::Typst,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child("Typst"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(to_gpui(c.muted))
+                                                                    .child(format!(
+                                                                        "{:.1} ms",
+                                                                        dto.meta.timing_ms
+                                                                    )),
+                                                            ),
+                                                    )
+                                            })
                                             // Primary Exact Result in real 2D MathView (stacked fractions, 2D radicals,
                                             // superscripts, and labeled solve roots `x₁ = ...`, `x₂ = ...`)
                                             .when(show_exact_line, |card| {
@@ -2949,8 +3355,8 @@ impl MathrixWorkspace {
                                                                     &lhs,
                                                                     code,
                                                                     &canon_cfg,
-                                                                    23.0,
-                                                                    ColorRole::Exact,
+                                                                    24.0,
+                                                                    ColorRole::Ink,
                                                                 )
                                                             })
                                                             .collect()
@@ -2964,8 +3370,8 @@ impl MathrixWorkspace {
                                                         self.math_cache.borrow_mut().layout_code(
                                                             &dto.exact_code,
                                                             &canon_cfg,
-                                                            25.0,
-                                                            ColorRole::Exact,
+                                                            26.0,
+                                                            ColorRole::Ink,
                                                         )
                                                     } else {
                                                         None
@@ -2984,11 +3390,11 @@ impl MathrixWorkspace {
                                                             div()
                                                                 .pt(px(2.0))
                                                                 .font_family(MATH_FONT_FAMILY)
-                                                                .text_size(px(24.0))
+                                                                .text_size(px(25.0))
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
                                                                 )
-                                                                .text_color(to_gpui(m.exact))
+                                                                .text_color(to_gpui(c.text))
                                                                 .child(shown_exact),
                                                         ),
                                                     }
@@ -3027,8 +3433,8 @@ impl MathrixWorkspace {
                                                     card.child(
                                                         div()
                                                             .font_family(MATH_FONT_FAMILY)
-                                                            .text_size(px(14.0))
-                                                            .text_color(to_gpui(m.approx))
+                                                            .text_size(px(14.5))
+                                                            .text_color(to_gpui(c.muted))
                                                             .child(display_dec),
                                                     )
                                                 },
@@ -3261,7 +3667,7 @@ impl MathrixWorkspace {
                                                                                 cache.layout_code(
                                                                                     &st.before,
                                                                                     &canon_cfg,
-                                                                                    15.0,
+                                                                                    16.5,
                                                                                     ColorRole::Ink,
                                                                                 )
                                                                             } else {
@@ -3273,8 +3679,8 @@ impl MathrixWorkspace {
                                                                                 cache.layout_code(
                                                                                     &st.after,
                                                                                     &canon_cfg,
-                                                                                    15.0,
-                                                                                    ColorRole::Exact,
+                                                                                    16.5,
+                                                                                    ColorRole::Ink,
                                                                                 )
                                                                             } else {
                                                                                 None
@@ -3321,7 +3727,7 @@ impl MathrixWorkspace {
                                                                                             .font_family(MATH_FONT_FAMILY)
                                                                                             .text_size(px(13.0))
                                                                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                                                                            .text_color(to_gpui(m.exact))
+                                                                                            .text_color(to_gpui(c.text))
                                                                                             .child(st.after),
                                                                                     }),
                                                                             )
@@ -3398,6 +3804,174 @@ impl MathrixWorkspace {
                     }
                 }
             }))
+            // Compact Inline Plot directly inside the calculation card (230 px + Expand + Open in Graphing)
+            .when_some(cell.inline_plot.clone(), |card, plot_entity| {
+                let plot_cfg = cell.plot_config.clone().unwrap_or_else(|| PlotConfigDto {
+                    kind: SceneKind::Curve2D,
+                    expr: cell.input_canonical.clone(),
+                    ..PlotConfigDto::default()
+                });
+                let roots_for_expand = extract_solver_root_markers(cell);
+                let roots_for_studio = roots_for_expand.clone();
+                let cfg_expand = plot_cfg.clone();
+                let cfg_studio = plot_cfg.clone();
+                let reset_ent = plot_entity.clone();
+                let expand_lbl = if is_tr { "⤢ Büyüt" } else { "⤢ Expand" };
+                let open_graph_lbl = if is_tr {
+                    "Grafikte Aç"
+                } else {
+                    "Open in Graphing"
+                };
+                let reset_lbl = if is_tr { "Sıfırla" } else { "Reset" };
+                let kind_lbl = match plot_cfg.kind {
+                    SceneKind::Polar2D => {
+                        if is_tr {
+                            "Kutupsal 2D"
+                        } else {
+                            "Polar 2D"
+                        }
+                    }
+                    _ => "2D",
+                };
+                let needs_div = !cell.solutions.is_empty() || is_running_progress || is_cancelled;
+
+                card.when(needs_div, |col| {
+                    col.child(div().w_full().h(px(1.0)).bg(to_gpui(c.border)))
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(20.0))
+                        .py(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .bg(to_gpui(c.bg))
+                                                .border_1()
+                                                .border_color(to_gpui(c.border))
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(to_gpui(c.muted))
+                                                .child(kind_lbl),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .font_family(CODE_FONT_FAMILY)
+                                                .text_size(px(12.0))
+                                                .text_color(to_gpui(c.text))
+                                                .child(plot_cfg.expr.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "inline-plot-reset-{cell_id}"
+                                                )))
+                                                .cursor_pointer()
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(7.0))
+                                                .bg(to_gpui(c.bg))
+                                                .border_1()
+                                                .border_color(to_gpui(c.border))
+                                                .text_size(px(11.0))
+                                                .text_color(to_gpui(c.muted))
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    reset_ent.update(cx, |pv, cx| {
+                                                        pv.reset_view(cx);
+                                                    });
+                                                }))
+                                                .child(reset_lbl),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "inline-plot-expand-{cell_id}"
+                                                )))
+                                                .cursor_pointer()
+                                                .px(px(9.0))
+                                                .py(px(3.0))
+                                                .rounded(px(7.0))
+                                                .bg(to_gpui(c.bg))
+                                                .border_1()
+                                                .border_color(to_gpui(c.border))
+                                                .text_size(px(11.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(to_gpui(c.text))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_fullscreen_plot(
+                                                        &cfg_expand,
+                                                        roots_for_expand.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(expand_lbl),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "inline-plot-studio-{cell_id}"
+                                                )))
+                                                .cursor_pointer()
+                                                .px(px(9.0))
+                                                .py(px(3.0))
+                                                .rounded(px(7.0))
+                                                .bg(to_gpui(c.chip_primary_bg))
+                                                .text_size(px(11.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(to_gpui(c.chip_primary_text))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_in_graphing(
+                                                        &cfg_studio,
+                                                        roots_for_studio.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(open_graph_lbl),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(232.0))
+                                .rounded(px(10.0))
+                                .border_1()
+                                .border_color(to_gpui(c.border))
+                                .overflow_hidden()
+                                .child(plot_entity),
+                        ),
+                )
+            })
     }
 
     fn render_bottom_bar(&self, theme: &Theme, cx: &mut Context<'_, Self>) -> gpui::Div {
@@ -3425,7 +3999,7 @@ impl MathrixWorkspace {
             };
             self.math_cache
                 .borrow_mut()
-                .layout_code(&live_text, &preview_cfg, 19.0, ColorRole::Ink)
+                .layout_code(&live_text, &preview_cfg, 20.5, ColorRole::Ink)
         } else {
             None
         };
@@ -3439,7 +4013,7 @@ impl MathrixWorkspace {
                 .iter()
                 .map(|key| {
                     let mbox =
-                        cache.layout_code(key.display_code, &canon_cfg, 16.5, ColorRole::Ink);
+                        cache.layout_code(key.display_code, &canon_cfg, 17.5, ColorRole::Ink);
                     (*key, mbox)
                 })
                 .collect()
@@ -3487,10 +4061,12 @@ impl MathrixWorkspace {
                                         .px(px(7.0))
                                         .py(px(2.0))
                                         .rounded_full()
-                                        .bg(to_gpui(theme.math.exact_badge))
+                                        .bg(to_gpui(c.bg))
+                                        .border_1()
+                                        .border_color(to_gpui(c.border))
                                         .text_size(px(10.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(to_gpui(theme.math.exact))
+                                        .text_color(to_gpui(c.muted))
                                         .child(preview_tag),
                                 )
                                 .child(
@@ -3826,8 +4402,8 @@ impl MathrixWorkspace {
             self.math_cache.borrow_mut().layout_code(
                 entry.formula_code,
                 &ParseConfig::default(),
-                23.0,
-                ColorRole::Exact,
+                24.0,
+                ColorRole::Ink,
             )
         });
 
@@ -4087,17 +4663,15 @@ impl MathrixWorkspace {
                                                                 .px(px(8.0))
                                                                 .py(px(3.0))
                                                                 .rounded_full()
-                                                                .bg(to_gpui(
-                                                                    theme.math.exact_badge,
-                                                                ))
+                                                                .bg(to_gpui(c.card))
+                                                                .border_1()
+                                                                .border_color(to_gpui(c.border))
                                                                 .font_family(CODE_FONT_FAMILY)
                                                                 .text_size(px(11.0))
                                                                 .font_weight(
                                                                     gpui::FontWeight::MEDIUM,
                                                                 )
-                                                                .text_color(to_gpui(
-                                                                    theme.math.exact,
-                                                                ))
+                                                                .text_color(to_gpui(c.text))
                                                                 .child(entry.syntax_badge),
                                                         ),
                                                 )
@@ -4121,10 +4695,8 @@ impl MathrixWorkspace {
                                                             }
                                                             None => div()
                                                                 .font_family(MATH_FONT_FAMILY)
-                                                                .text_size(px(20.0))
-                                                                .text_color(to_gpui(
-                                                                    theme.math.exact,
-                                                                ))
+                                                                .text_size(px(21.0))
+                                                                .text_color(to_gpui(c.text))
                                                                 .child(entry.formula_code),
                                                         }),
                                                 )
@@ -4182,9 +4754,7 @@ impl MathrixWorkspace {
                                                                 .border_color(to_gpui(c.border))
                                                                 .font_family(CODE_FONT_FAMILY)
                                                                 .text_size(px(12.0))
-                                                                .text_color(to_gpui(
-                                                                    theme.math.approx,
-                                                                ))
+                                                                .text_color(to_gpui(c.muted))
                                                                 .child(format!(
                                                                     "{example_prefix}{}",
                                                                     entry.example
@@ -4255,6 +4825,466 @@ impl MathrixWorkspace {
                     ),
             )
     }
+
+    /// GeoGebra-style dedicated `Graphing` studio page: 280 px left multi-curve panel + 100%
+    /// remaining interactive GPU `PlotView` canvas.
+    fn render_graphing_page(&self, theme: &Theme, cx: &mut Context<'_, Self>) -> gpui::Div {
+        let c = theme.colors;
+        let is_tr = self.lang == LangDto::Tr;
+        let add_btn_label = if is_tr { "+ Ekle" } else { "+ Add" };
+        let header_title = if is_tr { "Eğriler" } else { "Curves" };
+        let empty_hint = if is_tr {
+            "Grafik çizmek için yukarıdan bir fonksiyon veya kutupsal eğri ekleyin:"
+        } else {
+            "Add a Cartesian function or polar curve above to plot:"
+        };
+        let reset_lbl = if is_tr {
+            "Görünümü sıfırla"
+        } else {
+            "Reset view"
+        };
+        let quick_examples = [
+            "sin(x)",
+            "x^2 - 2",
+            "1 / (x - 1)",
+            "r = 1 + cos(theta)",
+            "r = cos(2*theta)",
+        ];
+
+        let curve_rows: Vec<_> = {
+            let mut cache = self.math_cache.borrow_mut();
+            let cfg = ParseConfig::default();
+            self.graph_studio
+                .curves
+                .iter()
+                .map(|spec| {
+                    let mbox = cache.layout_code(&spec.expr, &cfg, 16.0, ColorRole::Ink);
+                    (spec.clone(), mbox)
+                })
+                .collect()
+        };
+
+        div()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .flex()
+            .flex_row()
+            // Left 280 px curve studio sidebar
+            .child(
+                div()
+                    .w(px(292.0))
+                    .flex_shrink_0()
+                    .h_full()
+                    .bg(to_gpui(c.sidebar))
+                    .border_r_1()
+                    .border_color(to_gpui(c.border))
+                    .flex()
+                    .flex_col()
+                    // Sidebar header + quick "+ Add curve" input
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .p(px(12.0))
+                            .border_b_1()
+                            .border_color(to_gpui(c.border))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(to_gpui(c.text))
+                                            .child(format!(
+                                                "{header_title} ({})",
+                                                self.graph_studio.curves.len()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("graph-studio-reset")
+                                            .cursor_pointer()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(to_gpui(c.card))
+                                            .border_1()
+                                            .border_color(to_gpui(c.border))
+                                            .text_size(px(11.0))
+                                            .text_color(to_gpui(c.muted))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.graph_plot_view.update(cx, |pv, cx| {
+                                                    pv.reset_view(cx);
+                                                });
+                                            }))
+                                            .child(reset_lbl),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(self.graph_input.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("graph-add-curve-btn")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .px(px(10.0))
+                                            .py(px(8.0))
+                                            .rounded(px(9.0))
+                                            .bg(to_gpui(c.chip_primary_bg))
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(to_gpui(c.chip_primary_text))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let text =
+                                                    this.graph_input.read(cx).text().to_owned();
+                                                this.add_curve_to_graphing(
+                                                    &text,
+                                                    Vec::new(),
+                                                    false,
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(add_btn_label),
+                                    ),
+                            ),
+                    )
+                    // Curve list (or quick starter pills when empty)
+                    .child(
+                        div()
+                            .id("graph-curve-list")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .p(px(10.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .when(curve_rows.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .px(px(4.0))
+                                                .text_size(px(12.0))
+                                                .text_color(to_gpui(c.muted))
+                                                .child(empty_hint),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .children(quick_examples.into_iter().enumerate().map(
+                                                    |(idx, ex)| {
+                                                        div()
+                                                            .id(("graph-quick-ex", idx))
+                                                            .cursor_pointer()
+                                                            .px(px(9.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(8.0))
+                                                            .bg(to_gpui(c.card))
+                                                            .border_1()
+                                                            .border_color(to_gpui(c.border))
+                                                            .font_family(CODE_FONT_FAMILY)
+                                                            .text_size(px(11.5))
+                                                            .text_color(to_gpui(c.text))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.add_curve_to_graphing(
+                                                                        ex,
+                                                                        Vec::new(),
+                                                                        false,
+                                                                        None,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(ex)
+                                                    },
+                                                )),
+                                        )
+                                    })
+                                    .children(curve_rows.into_iter().map(|(spec, mbox)| {
+                                        let curve_id = spec.id;
+                                        let visible = spec.visible;
+                                        let series_color =
+                                            to_gpui(theme.plot[spec.color_index % theme.plot.len()]);
+                                        let kind_tag = match spec.kind {
+                                            SceneKind::Polar2D => "Polar",
+                                            _ => "2D",
+                                        };
+                                        div()
+                                            .flex_shrink_0()
+                                            .w_full()
+                                            .px(px(10.0))
+                                            .py(px(9.0))
+                                            .rounded(px(10.0))
+                                            .bg(to_gpui(c.card))
+                                            .border_1()
+                                            .border_color(to_gpui(c.border))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(9.0))
+                                                    // Clickable colored visibility dot
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "graph-vis-{curve_id}"
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .flex_shrink_0()
+                                                            .w(px(16.0))
+                                                            .h(px(16.0))
+                                                            .rounded_full()
+                                                            .bg(if visible {
+                                                                series_color
+                                                            } else {
+                                                                to_gpui(c.card)
+                                                            })
+                                                            .border_2()
+                                                            .border_color(series_color)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.graph_studio
+                                                                        .toggle_visible(curve_id);
+                                                                    this.sync_graph_studio_plot(cx);
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .overflow_hidden()
+                                                            .child(match mbox {
+                                                                Some(boxed) => {
+                                                                    render_math_box(boxed, theme)
+                                                                }
+                                                                None => div()
+                                                                    .font_family(CODE_FONT_FAMILY)
+                                                                    .text_size(px(12.5))
+                                                                    .text_color(to_gpui(c.text))
+                                                                    .child(spec.expr.clone()),
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(to_gpui(c.bg))
+                                                            .text_size(px(9.5))
+                                                            .text_color(to_gpui(c.muted))
+                                                            .child(kind_tag),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "graph-del-{curve_id}"
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .w(px(20.0))
+                                                            .h(px(20.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(to_gpui(c.bg))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(px(12.0))
+                                                            .text_color(to_gpui(c.muted))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.graph_studio
+                                                                        .remove(curve_id);
+                                                                    this.sync_graph_studio_plot(cx);
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child("×"),
+                                                    ),
+                                            )
+                                    })),
+                            ),
+                    ),
+            )
+            // Right 100% remaining interactive multi-curve GPU PlotView canvas
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(self.graph_plot_view.clone()),
+            )
+    }
+
+    /// Clean in-window fullscreen overlay modal for expanding an inline worksheet cell plot.
+    fn render_fullscreen_plot_modal(
+        &self,
+        overlay: &FullscreenPlotOverlay,
+        theme: &Theme,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui::Div {
+        let c = theme.colors;
+        let is_tr = self.lang == LangDto::Tr;
+        let open_graph_lbl = if is_tr {
+            "Grafikte Aç"
+        } else {
+            "Open in Graphing"
+        };
+        let reset_lbl = if is_tr { "Sıfırla" } else { "Reset" };
+        let close_lbl = if is_tr { "Kapat (Esc)" } else { "Close (Esc)" };
+        let cfg = PlotConfigDto {
+            kind: overlay.kind,
+            expr: overlay.title.clone(),
+            ..PlotConfigDto::default()
+        };
+        let reset_view = overlay.view.clone();
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.42))
+            .p(px(28.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(theme.radii.panel))
+                    .bg(to_gpui(c.card))
+                    .border_1()
+                    .border_color(to_gpui(c.border))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(48.0))
+                            .flex_shrink_0()
+                            .px(px(16.0))
+                            .border_b_1()
+                            .border_color(to_gpui(c.border))
+                            .bg(to_gpui(c.sidebar))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .font_family(CODE_FONT_FAMILY)
+                                    .text_size(px(14.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(to_gpui(c.text))
+                                    .child(overlay.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("fs-plot-reset")
+                                            .cursor_pointer()
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(8.0))
+                                            .bg(to_gpui(c.card))
+                                            .border_1()
+                                            .border_color(to_gpui(c.border))
+                                            .text_size(px(12.0))
+                                            .text_color(to_gpui(c.muted))
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                reset_view.update(cx, PlotView::reset_view);
+                                            }))
+                                            .child(reset_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fs-plot-open-studio")
+                                            .cursor_pointer()
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(8.0))
+                                            .bg(to_gpui(c.chip_primary_bg))
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(to_gpui(c.chip_primary_text))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_in_graphing(&cfg, Vec::new(), cx);
+                                            }))
+                                            .child(open_graph_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fs-plot-close")
+                                            .cursor_pointer()
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(8.0))
+                                            .bg(to_gpui(c.card))
+                                            .border_1()
+                                            .border_color(to_gpui(c.border))
+                                            .text_size(px(12.0))
+                                            .text_color(to_gpui(c.text))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.fullscreen_plot = None;
+                                                let h = this.input.focus_handle(cx);
+                                                window.focus(&h, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(close_lbl),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_h(px(0.0))
+                            .child(overlay.view.clone()),
+                    ),
+            )
+    }
 }
 
 impl Render for MathrixWorkspace {
@@ -4262,14 +5292,18 @@ impl Render for MathrixWorkspace {
         let theme = cx.global::<AppTheme>().theme.clone();
         let c = theme.colors;
         let is_empty = self.cells.is_empty();
-        let cell_views: Vec<_> = self
-            .cells
-            .iter()
-            .map(|cell| self.render_cell(cell, &theme, cx))
-            .collect();
+        let is_worksheet = self.active_page == AppPage::Worksheet;
+        let cell_views: Vec<_> = if is_worksheet {
+            self.cells
+                .iter()
+                .map(|cell| self.render_cell(cell, &theme, cx))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let status_banner = self.status_banner.clone();
-        let plot_open = self.plot_drawer_open;
+        let fs_overlay = self.fullscreen_plot.clone();
 
         div()
             .size_full()
@@ -4317,59 +5351,47 @@ impl Render for MathrixWorkspace {
                         ),
                 )
             })
-            // Split Main Area: Worksheet Stream (left/center) + Collapsible 2D/Polar2D Plot Drawer (right)
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .flex()
-                    .flex_row()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .h_full()
-                            .relative()
-                            .child(render_canvas_grid(&theme))
-                            .child(
-                                div()
-                                    .id("worksheet-scroll")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.scroll_handle)
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .flex_shrink_0()
-                                            .px(px(28.0))
-                                            .py(px(24.0))
-                                            .flex()
-                                            .flex_col()
-                                            .items_center()
-                                            .gap(px(16.0))
-                                            .when(is_empty, |area| {
-                                                area.child(self.render_welcome(&theme, cx))
-                                            })
-                                            .children(cell_views)
-                                            .child(div().h(px(12.0)).flex_shrink_0()),
-                                    ),
-                            ),
-                    )
-                    .when(plot_open, |row| {
-                        row.child(
+            // Main Body: Either spacious Worksheet Notebook (no side plot panel!) OR GeoGebra-style Graphing Studio
+            .when(is_worksheet, |root| {
+                root.child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .relative()
+                        .child(render_canvas_grid(&theme))
+                        .child(
                             div()
-                                .w(px(440.0))
-                                .h_full()
-                                .min_h(px(0.0))
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .child(self.plot_view.clone()),
-                        )
-                    }),
-            )
-            .child(self.render_bottom_bar(&theme, cx))
+                                .id("worksheet-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll_handle)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .px(px(28.0))
+                                        .py(px(24.0))
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap(px(16.0))
+                                        .when(is_empty, |area| {
+                                            area.child(self.render_welcome(&theme, cx))
+                                        })
+                                        .children(cell_views)
+                                        .child(div().h(px(12.0)).flex_shrink_0()),
+                                ),
+                        ),
+                )
+                .child(self.render_bottom_bar(&theme, cx))
+            })
+            .when(!is_worksheet, |root| {
+                root.child(self.render_graphing_page(&theme, cx))
+            })
+            .when_some(fs_overlay, |root, overlay| {
+                root.child(self.render_fullscreen_plot_modal(&overlay, &theme, cx))
+            })
             .when(self.palette_open, |root| {
                 root.child(self.render_command_palette(&theme, cx))
             })
@@ -4389,6 +5411,8 @@ enum PaletteCmd {
     PlotExpr(SceneKind, String),
     SaveWorksheet,
     OpenWorksheet,
+    CopyLastExport(ExportFormat),
+    ExportWorksheetFile(ExportFormat),
     ToggleLiveAi,
     ToggleAngle,
     ToggleDomain,
@@ -4803,5 +5827,29 @@ mod tests {
             tr.get("topbar.angle_deg", ""),
             en.get("topbar.angle_deg", "")
         );
+    }
+
+    #[test]
+    fn graph_studio_state_manages_multi_curve_dedup_visibility_and_removal() {
+        let mut studio = GraphStudioState::new();
+        let id1 = studio.add_or_activate("sin(x)", SceneKind::Curve2D, Vec::new());
+        let id2 = studio.add_or_activate("r = 1 + cos(theta)", SceneKind::Polar2D, Vec::new());
+        assert_eq!(studio.curves.len(), 2);
+        assert_ne!(id1, id2);
+        assert_eq!(studio.curves[0].color_index, 0);
+        assert_eq!(studio.curves[1].color_index, 1);
+
+        // Toggle visibility off, then re-activating from Worksheet turns it back on without duplicating.
+        studio.toggle_visible(id1);
+        assert!(!studio.curves[0].visible);
+        let id1_again = studio.add_or_activate("sin(x)", SceneKind::Curve2D, Vec::new());
+        assert_eq!(id1, id1_again);
+        assert_eq!(studio.curves.len(), 2);
+        assert!(studio.curves[0].visible);
+
+        // Remove curve
+        studio.remove(id2);
+        assert_eq!(studio.curves.len(), 1);
+        assert_eq!(studio.curves[0].id, id1);
     }
 }

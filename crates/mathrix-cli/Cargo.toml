@@ -18,9 +18,11 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+mathrix-export.workspace = true
 mathrix-mcp.workspace = true
 mathrix-proto.workspace = true
 mathrix-worker.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

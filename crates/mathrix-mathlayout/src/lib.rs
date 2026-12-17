@@ -24,7 +24,7 @@ mod metrics;
 pub use box_model::{ColorRole, DelimKind, FontStyle, LayoutItem, MathBox, MathStyle};
 pub use layout::{
     hit_test, layout_dnode, layout_dnode_with_role, layout_equation_pair,
-    layout_equation_pair_with_role, to_svg,
+    layout_equation_pair_with_role, to_svg, to_svg as layout_to_svg,
 };
 pub use metrics::{LayoutError, MathMetrics};
 

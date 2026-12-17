@@ -23,6 +23,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 mathrix-classify.workspace = true
 mathrix-editor.workspace = true
+mathrix-export.workspace = true
 mathrix-ir.workspace = true
 mathrix-mathlayout.workspace = true
 mathrix-mcp.workspace = true

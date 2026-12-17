@@ -369,6 +369,71 @@ fn qa_verify_soundness_traps() {
 }
 
 #[test]
+fn cli_export_expression_and_worksheet_formats() {
+    let run_raw = |args: &[&str]| -> (i32, String, String) {
+        let out = std::process::Command::new(mathrix_bin())
+            .args(args)
+            .output()
+            .expect("spawn mathrix export");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (c_tex, out_tex, err_tex) =
+        run_raw(&["export", "(sqrt(2) + sqrt(6)) / 4", "--format", "latex"]);
+    assert_eq!(c_tex, 0, "latex export failed: {err_tex}");
+    assert!(out_tex.contains(r"\frac") && out_tex.contains(r"\sqrt"));
+
+    let (c_typ, out_typ, err_typ) = run_raw(&["export", "comb(n, k)", "--format", "typst"]);
+    assert_eq!(c_typ, 0, "typst export failed: {err_typ}");
+    assert_eq!(out_typ.trim(), "binom(n, k)");
+
+    let (c_html, out_html, err_html) = run_raw(&["export", "sqrt(8) + 2", "--format", "html"]);
+    assert_eq!(c_html, 0, "html export failed: {err_html}");
+    assert!(out_html.contains("<math ") && out_html.contains("<msqrt>"));
+
+    let (c_svg, out_svg, err_svg) = run_raw(&["export", "x^2 + 1", "--format", "svg"]);
+    assert_eq!(c_svg, 0, "svg export failed: {err_svg}");
+    assert!(out_svg.starts_with("<svg ") && out_svg.trim_end().ends_with("</svg>"));
+
+    let (c_csv, out_csv, err_csv) = run_raw(&["export", "x^2", "--format", "csv"]);
+    assert_eq!(c_csv, 0, "csv export failed: {err_csv}");
+    assert!(out_csv.starts_with("x,y\n") && out_csv.lines().count() > 50);
+
+    // Export a `.mathrix` worksheet file to Markdown via `--out`
+    let tmp_dir = std::env::temp_dir();
+    let in_path = tmp_dir.join(format!("mathrix_cli_export_{}.mathrix", std::process::id()));
+    let out_path = tmp_dir.join(format!("mathrix_cli_export_{}.md", std::process::id()));
+    let doc = mathrix_proto::WorksheetDoc {
+        title: "CLI Export Check".to_owned(),
+        cells: vec![mathrix_proto::WorksheetCellDto {
+            id: "c1".to_owned(),
+            kind: mathrix_proto::CellKindDto::Math,
+            input_code: "comb(10, 3)".to_owned(),
+            ..mathrix_proto::WorksheetCellDto::default()
+        }],
+        ..mathrix_proto::WorksheetDoc::default()
+    };
+    std::fs::write(&in_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    let (c_ws, _, err_ws) = run_raw(&[
+        "export",
+        in_path.to_str().unwrap(),
+        "--format",
+        "markdown",
+        "--out",
+        out_path.to_str().unwrap(),
+    ]);
+    assert_eq!(c_ws, 0, "worksheet export failed: {err_ws}");
+    let md = std::fs::read_to_string(&out_path).unwrap();
+    assert!(md.contains("# CLI Export Check") && md.contains(r"\binom{10}{3}"));
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
 fn qa_five_rapid_cancel_cycles_on_supervisor_preserve_session_replay() {
     let limits = Limits {
         mem_mib: 512,

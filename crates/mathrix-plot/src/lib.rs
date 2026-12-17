@@ -9,8 +9,8 @@ pub mod view;
 pub mod viewport;
 
 pub use view::{
-    PlotLabels, PlotView, PlotViewEvent, RootMarker, SampledScene, compile_plot_program,
-    sample_plot_config,
+    PlotLabels, PlotSeriesSpec, PlotView, PlotViewEvent, RootMarker, SampledScene,
+    SampledSeriesEntry, compile_plot_program, sample_plot_config, sample_series_headless,
 };
 pub use viewport::{
     POLAR_SPOKE_DEGREES, PlotViewport, clip_segment_rect, format_tick_label, nice_ticks,

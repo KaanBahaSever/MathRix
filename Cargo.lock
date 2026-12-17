@@ -2840,6 +2840,7 @@ dependencies = [
  "gpui_platform",
  "mathrix-classify",
  "mathrix-editor",
+ "mathrix-export",
  "mathrix-ir",
  "mathrix-mathlayout",
  "mathrix-mcp",
@@ -2880,6 +2881,7 @@ name = "mathrix-cli"
 version = "0.1.0-alpha.0"
 dependencies = [
  "clap",
+ "mathrix-export",
  "mathrix-mcp",
  "mathrix-proto",
  "mathrix-worker",
@@ -2906,6 +2908,20 @@ dependencies = [
  "mathrix-num",
  "mathrix-syntax",
  "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "mathrix-export"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-eval-vm",
+ "mathrix-ir",
+ "mathrix-mathlayout",
+ "mathrix-proto",
+ "mathrix-syntax",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

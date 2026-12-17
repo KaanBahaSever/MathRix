@@ -1,0 +1,24 @@
+[package]
+name = "mathrix-export"
+description = "Deterministic multi-format exporter (LaTeX, Typst, Markdown, HTML+MathML, SVG, CSV, JSON) for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-eval-vm.workspace = true
+mathrix-ir.workspace = true
+mathrix-mathlayout.workspace = true
+mathrix-proto.workspace = true
+mathrix-syntax.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

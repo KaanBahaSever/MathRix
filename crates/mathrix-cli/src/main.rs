@@ -11,15 +11,17 @@
 //!   cancellation and OOM isolation guarantees.
 //! - Deterministic exit codes `0..=4` follow `docs/architecture/04-external-ai-mcp-ipc.md`.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use mathrix_export::{ExportFormat, export_expression, export_worksheet};
 use mathrix_mcp::{LiveClientConfig, McpConfig, serve_stdio};
 use mathrix_proto::{
     AngleDto, DomainDto, EXIT_RUNTIME_LIMIT, EXIT_SYNTAX_OR_DOMAIN, ErrorDto, ErrorKind, EvalOpts,
     ExternalEnvelope, GoalDto, LangDto, Request, RequestBody, SolutionSetKindDto, StepLevelDto,
-    VerdictDto, ZeroEquivDto,
+    VerdictDto, WorksheetDoc, ZeroEquivDto,
 };
 use mathrix_worker::{Limits, WorkerHandle, WorkerKind};
 
@@ -80,6 +82,18 @@ enum Commands {
         rhs: Option<String>,
         #[command(flatten)]
         common: CommonArgs,
+    },
+    /// Export an expression or `.mathrix` worksheet to LaTeX, Typst, Markdown, HTML+MathML, SVG, CSV, or JSON.
+    Export {
+        /// Mathematical expression or path to a `.mathrix` worksheet file.
+        #[arg(allow_hyphen_values = true, value_parser = parse_cli_expr)]
+        input: String,
+        /// Output format (`latex`, `typst`, `markdown`, `html`, `svg`, `csv`, `json`).
+        #[arg(long, value_enum, default_value_t = ExportFormatArg::Latex)]
+        format: ExportFormatArg,
+        /// Optional output file path (writes to stdout when omitted).
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
     },
     /// Run the JSON-RPC 2.0 MCP stdio server for external AI agents (`04-external-ai-mcp-ipc.md`).
     Mcp {
@@ -149,6 +163,31 @@ struct CommonArgs {
     /// Worker memory cap in `MiB` (default 2048).
     #[arg(long, alias = "mem-limit-mb", default_value_t = 2048)]
     mem: u64,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum ExportFormatArg {
+    Latex,
+    Typst,
+    Markdown,
+    Html,
+    Svg,
+    Csv,
+    Json,
+}
+
+impl From<ExportFormatArg> for ExportFormat {
+    fn from(v: ExportFormatArg) -> Self {
+        match v {
+            ExportFormatArg::Latex => Self::Latex,
+            ExportFormatArg::Typst => Self::Typst,
+            ExportFormatArg::Markdown => Self::Markdown,
+            ExportFormatArg::Html => Self::HtmlMathMl,
+            ExportFormatArg::Svg => Self::Svg,
+            ExportFormatArg::Csv => Self::Csv,
+            ExportFormatArg::Json => Self::Json,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -285,6 +324,9 @@ fn main() -> ExitCode {
             common,
         } => run_solve(equation, var, &common),
         Commands::Verify { lhs, rhs, common } => run_verify(lhs, rhs, &common),
+        Commands::Export { input, format, out } => {
+            run_export(&input, format.into(), out.as_deref())
+        }
         Commands::Mcp {
             live_pipe,
             live_token,
@@ -302,6 +344,47 @@ fn run_eval(expr: String, common: &CommonArgs) -> i32 {
         opts: opts.clone(),
     };
     execute_and_print("eval", body, &opts, common)
+}
+
+fn run_export(input: &str, format: ExportFormat, out: Option<&std::path::Path>) -> i32 {
+    let path = std::path::Path::new(input);
+    let rendered = if input.ends_with(".mathrix") || path.is_file() {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("export error: failed to read `{input}`: {e}");
+                return EXIT_SYNTAX_OR_DOMAIN;
+            }
+        };
+        let doc: WorksheetDoc = match serde_json::from_str(&raw) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("export error: invalid `.mathrix` JSON in `{input}`: {e}");
+                return EXIT_SYNTAX_OR_DOMAIN;
+            }
+        };
+        export_worksheet(&doc, format)
+    } else {
+        export_expression(input, format)
+    };
+
+    match rendered {
+        Ok(content) => {
+            if let Some(target) = out {
+                if let Err(e) = std::fs::write(target, &content) {
+                    eprintln!("export error: failed to write `{}`: {e}", target.display());
+                    return EXIT_RUNTIME_LIMIT;
+                }
+            } else {
+                print!("{content}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("export error: {e}");
+            EXIT_SYNTAX_OR_DOMAIN
+        }
+    }
 }
 
 fn run_solve(equation: String, var: String, common: &CommonArgs) -> i32 {
