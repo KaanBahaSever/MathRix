@@ -46,10 +46,14 @@ pub enum Constant {
     Infinity,
     /// Undefined value (`0/0`, `0^0`, out-of-domain real values).
     Undefined,
+    /// Boolean truth constant (`true`).
+    True,
+    /// Boolean falsity constant (`false`).
+    False,
 }
 
 impl Constant {
-    /// Canonical sort rank (`Pi < E < EulerGamma < I < Infinity < Undefined`).
+    /// Canonical sort rank (`Pi < E < EulerGamma < I < Infinity < Undefined < True < False`).
     #[inline]
     pub const fn rank(self) -> u8 {
         match self {
@@ -59,6 +63,8 @@ impl Constant {
             Self::I => 3,
             Self::Infinity => 4,
             Self::Undefined => 5,
+            Self::True => 6,
+            Self::False => 7,
         }
     }
 
@@ -72,11 +78,13 @@ impl Constant {
             Self::I => "i",
             Self::Infinity => "inf",
             Self::Undefined => "undefined",
+            Self::True => "true",
+            Self::False => "false",
         }
     }
 }
 
-/// Built-in functions available in Sprint 1 `CoreIR`.
+/// Built-in functions available in `CoreIR`.
 ///
 /// Note: `sqrt(x)` is **not** a [`BuiltinFn`] — it lowers directly to `Pow(x, 1/2)`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -103,12 +111,38 @@ pub enum BuiltinFn {
     Comb,
     /// Ordered k-permutation `perm(n, k) = P(n, k)`.
     Perm,
-    /// Symbolic differentiation `diff(expr, var)`.
+    /// Symbolic differentiation `diff(expr, var[, order])`.
     Diff,
+    /// Symbolic limit `limit(expr, var, point[, dir])`.
+    Limit,
     /// Explicit expansion request `expand(expr)`.
     Expand,
     /// Explicit simplification request `simplify(expr)`.
     Simplify,
+    /// Ordered value list / tuple `list(a, b, ...)`.
+    List,
+    /// Primality test `isprime(n)`.
+    IsPrime,
+    /// Integer prime factorization `factor(n)`.
+    Factor,
+    /// Greatest common divisor `gcd(a, b, ...)`.
+    Gcd,
+    /// Least common multiple `lcm(a, b, ...)`.
+    Lcm,
+    /// Extended Euclidean algorithm `egcd(a, b)` returning `list(g, x, y)`.
+    Egcd,
+    /// Modular exponentiation `modpow(base, exp, m)`.
+    ModPow,
+    /// Modular multiplicative inverse `modinv(a, m)`.
+    ModInv,
+    /// Euler's totient function `totient(n)` / `phi(n)`.
+    Totient,
+    /// Sorted positive divisors `divisors(n)`.
+    Divisors,
+    /// Chinese Remainder Theorem `crt(a1, m1, a2, m2)`.
+    Crt,
+    /// Jacobi / Legendre symbol `jacobi(a, n)`.
+    Jacobi,
 }
 
 impl BuiltinFn {
@@ -127,8 +161,21 @@ impl BuiltinFn {
             Self::Comb => "comb",
             Self::Perm => "perm",
             Self::Diff => "diff",
+            Self::Limit => "limit",
             Self::Expand => "expand",
             Self::Simplify => "simplify",
+            Self::List => "list",
+            Self::IsPrime => "isprime",
+            Self::Factor => "factor",
+            Self::Gcd => "gcd",
+            Self::Lcm => "lcm",
+            Self::Egcd => "egcd",
+            Self::ModPow => "modpow",
+            Self::ModInv => "modinv",
+            Self::Totient => "totient",
+            Self::Divisors => "divisors",
+            Self::Crt => "crt",
+            Self::Jacobi => "jacobi",
         }
     }
 
@@ -138,7 +185,7 @@ impl BuiltinFn {
         matches!(self, Self::Sin | Self::Cos | Self::Tan)
     }
 
-    /// Looks up a Sprint 1 builtin by canonical lowercase identifier and arity.
+    /// Looks up a builtin by canonical lowercase identifier and arity.
     pub fn from_name_and_arity(name: &str, arity: usize) -> Option<Self> {
         match (name, arity) {
             ("abs", 1) => Some(Self::Abs),
@@ -153,8 +200,21 @@ impl BuiltinFn {
             ("comb" | "ncr" | "binomial", 2) => Some(Self::Comb),
             ("perm" | "npr", 2) => Some(Self::Perm),
             ("diff", 2 | 3) => Some(Self::Diff),
+            ("limit" | "lim", 3 | 4) => Some(Self::Limit),
             ("expand", 1) => Some(Self::Expand),
             ("simplify", 1) => Some(Self::Simplify),
+            ("list", _) => Some(Self::List),
+            ("isprime", 1) => Some(Self::IsPrime),
+            ("factor", 1) => Some(Self::Factor),
+            ("gcd", n) if n >= 2 => Some(Self::Gcd),
+            ("lcm", n) if n >= 2 => Some(Self::Lcm),
+            ("egcd", 2) => Some(Self::Egcd),
+            ("modpow", 3) => Some(Self::ModPow),
+            ("modinv", 2) => Some(Self::ModInv),
+            ("totient" | "phi", 1) => Some(Self::Totient),
+            ("divisors", 1) => Some(Self::Divisors),
+            ("crt", 4) => Some(Self::Crt),
+            ("jacobi", 2) => Some(Self::Jacobi),
             _ => None,
         }
     }

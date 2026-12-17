@@ -2960,6 +2960,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathrix-nt"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "dashu-int",
+ "mathrix-ir",
+ "mathrix-num",
+ "mathrix-rules",
+ "mathrix-simplify",
+ "mathrix-steps",
+ "mathrix-syntax",
+ "smallvec",
+ "thiserror",
+]
+
+[[package]]
 name = "mathrix-num"
 version = "0.1.0-alpha.0"
 dependencies = [
@@ -3067,6 +3082,7 @@ dependencies = [
  "libc",
  "mathrix-calculus",
  "mathrix-ir",
+ "mathrix-nt",
  "mathrix-num",
  "mathrix-proto",
  "mathrix-rules",

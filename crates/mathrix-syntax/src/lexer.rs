@@ -39,6 +39,8 @@ pub(crate) enum TokenKind {
     Decimal(String),
     /// Identifier (`"x"`, `"sin"`, `"x_1"`, `"α"`).
     Ident(String),
+    /// Short quoted string literal (e.g. `"+"` or `"-"` for one-sided limits).
+    Str(String),
     /// `+`
     Plus,
     /// `-` or `−` (U+2212)
@@ -138,6 +140,36 @@ pub(crate) fn lex(src: &str, cfg: ParseConfig) -> Vec<Token> {
                 had_whitespace,
             });
             i = end;
+            continue;
+        }
+
+        // Short quoted string literals (e.g. `"+"` / `"-"` in `limit(1/x, x, 0, "+")`).
+        if ch == '"' {
+            i += 1;
+            let content_start = i;
+            let mut closed = false;
+            while i < len {
+                let c = src[i..].chars().next().expect("i < len");
+                if c == '"' {
+                    let content = src[content_start..i].to_owned();
+                    i += 1;
+                    out.push(Token {
+                        kind: TokenKind::Str(content),
+                        span: Span::new(start as u32, i as u32),
+                        had_whitespace,
+                    });
+                    closed = true;
+                    break;
+                }
+                i += c.len_utf8();
+            }
+            if !closed {
+                out.push(Token {
+                    kind: TokenKind::Unknown(src[start..i].to_owned()),
+                    span: Span::new(start as u32, i as u32),
+                    had_whitespace,
+                });
+            }
             continue;
         }
 

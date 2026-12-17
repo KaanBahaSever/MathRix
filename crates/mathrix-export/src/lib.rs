@@ -152,6 +152,8 @@ fn typst_node(node: &DNode, parent_prec: u8) -> String {
             Constant::EulerGamma => "gamma".to_owned(),
             Constant::Infinity => "infinity".to_owned(),
             Constant::Undefined => r#""undefined""#.to_owned(),
+            Constant::True => r#""true""#.to_owned(),
+            Constant::False => r#""false""#.to_owned(),
         },
         DNode::Neg(inner) => wrap(format!("-{}", typst_node(inner, TP_UNARY)), TP_UNARY),
         DNode::Sum(terms) => {
@@ -218,6 +220,26 @@ fn typst_node(node: &DNode, parent_prec: u8) -> String {
                     format!("root({}, {})", typst_node(n, 0), typst_node(x, 0))
                 }
                 ("log", [b, x]) => format!("log_({})({})", typst_node(b, 0), typst_node(x, 0)),
+                ("list", items) => {
+                    let joined: Vec<String> = items.iter().map(|a| typst_node(a, 0)).collect();
+                    format!("[{}]", joined.join(", "))
+                }
+                ("limit" | "lim", [expr, var, pt]) => format!(
+                    "lim_({} -> {}) {}",
+                    typst_node(var, 0),
+                    typst_node(pt, 0),
+                    typst_node(expr, TP_PROD)
+                ),
+                ("limit" | "lim", [expr, var, pt, dir]) => {
+                    let suffix =
+                        export_limit_dir_sign(dir).map_or_else(String::new, |s| format!("^{s}"));
+                    format!(
+                        "lim_({} -> {}{suffix}) {}",
+                        typst_node(var, 0),
+                        typst_node(pt, 0),
+                        typst_node(expr, TP_PROD)
+                    )
+                }
                 _ => {
                     let head = match low.as_str() {
                         "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "ln" | "log" | "exp"
@@ -249,6 +271,22 @@ fn typst_node(node: &DNode, parent_prec: u8) -> String {
             )
         }
         DNode::Error(raw) => format!(r#""{}""#, raw.replace('"', r#"\""#)),
+    }
+}
+
+fn export_limit_dir_sign(node: &DNode) -> Option<&'static str> {
+    match node {
+        DNode::Sym(s) if matches!(s.to_ascii_lowercase().as_str(), "plus" | "right" | "+") => {
+            Some("+")
+        }
+        DNode::Sym(s) if matches!(s.to_ascii_lowercase().as_str(), "minus" | "left" | "-") => {
+            Some("-")
+        }
+        DNode::Int(i) if i.is_positive() => Some("+"),
+        DNode::Neg(inner) if matches!(inner.as_ref(), DNode::Int(i) if i.is_positive()) => {
+            Some("-")
+        }
+        _ => None,
     }
 }
 
@@ -300,6 +338,8 @@ fn mathml_node(node: &DNode, parent_prec: u8) -> String {
             Constant::EulerGamma => "<mi>γ</mi>".to_owned(),
             Constant::Infinity => "<mi>∞</mi>".to_owned(),
             Constant::Undefined => "<mtext>undefined</mtext>".to_owned(),
+            Constant::True => "<mtext>true</mtext>".to_owned(),
+            Constant::False => "<mtext>false</mtext>".to_owned(),
         },
         DNode::Neg(inner) => wrap(
             format!("<mrow><mo>−</mo>{}</mrow>", mathml_node(inner, TP_UNARY)),
@@ -372,6 +412,35 @@ fn mathml_node(node: &DNode, parent_prec: u8) -> String {
                     mathml_node(n, 0),
                     mathml_node(k, 0)
                 ),
+                ("list", items) => {
+                    let mut out = String::from("<mrow><mo>[</mo>");
+                    for (i, a) in items.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str("<mo>,</mo>");
+                        }
+                        out.push_str(&mathml_node(a, 0));
+                    }
+                    out.push_str("<mo>]</mo></mrow>");
+                    out
+                }
+                ("limit" | "lim", [expr, var, pt]) => format!(
+                    "<mrow><munder><mo>lim</mo><mrow>{}<mo>→</mo>{}</mrow></munder>{}</mrow>",
+                    mathml_node(var, 0),
+                    mathml_node(pt, 0),
+                    mathml_node(expr, TP_PROD)
+                ),
+                ("limit" | "lim", [expr, var, pt, dir]) => {
+                    let pt_ml = if let Some(s) = export_limit_dir_sign(dir) {
+                        format!("<msup>{}<mo>{s}</mo></msup>", mathml_node(pt, 0))
+                    } else {
+                        mathml_node(pt, 0)
+                    };
+                    format!(
+                        "<mrow><munder><mo>lim</mo><mrow>{}<mo>→</mo>{pt_ml}</mrow></munder>{}</mrow>",
+                        mathml_node(var, 0),
+                        mathml_node(expr, TP_PROD)
+                    )
+                }
                 _ => {
                     let mut out = format!("<mrow><mi>{}</mi><mo>(</mo>", escape_xml(name));
                     for (i, a) in args.iter().enumerate() {
@@ -674,6 +743,36 @@ mod tests {
     use mathrix_proto::{CellCacheDto, WorksheetCellDto};
 
     use super::*;
+
+    #[test]
+    fn limit_and_list_export_to_latex_typst_mathml_and_svg() {
+        let tex = export_expression("limit(sin(x)/x, x, 0)", ExportFormat::Latex).unwrap();
+        assert!(tex.contains(r"\lim_{x \to 0}"), "unexpected LaTeX: {tex}");
+
+        let tex_r = export_expression(r#"limit(1/x, x, 0, "+")"#, ExportFormat::Latex).unwrap();
+        assert!(
+            tex_r.contains(r"\lim_{x \to 0^+}"),
+            "unexpected one-sided LaTeX: {tex_r}"
+        );
+
+        let typ = export_expression(r#"limit(1/x, x, 0, "-")"#, ExportFormat::Typst).unwrap();
+        assert!(typ.contains("lim_(x -> 0^-)"), "unexpected Typst: {typ}");
+
+        let ml = export_expression("limit(sin(x)/x, x, 0)", ExportFormat::HtmlMathMl).unwrap();
+        assert!(
+            ml.contains("<munder><mo>lim</mo>"),
+            "unexpected MathML: {ml}"
+        );
+
+        let svg = export_expression("limit(sin(x)/x, x, 0)", ExportFormat::Svg).unwrap();
+        assert!(
+            svg.contains("<svg") && svg.contains("lim"),
+            "unexpected SVG: {svg}"
+        );
+
+        let list_typ = export_expression("list(1, 2, 3, 6)", ExportFormat::Typst).unwrap();
+        assert_eq!(list_typ, "[1, 2, 3, 6]");
+    }
 
     #[test]
     fn expression_exports_across_all_seven_formats() {

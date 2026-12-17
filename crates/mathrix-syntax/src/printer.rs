@@ -348,6 +348,8 @@ fn fmt_latex(node: &DNode, parent_prec: u8, out: &mut String) {
             Constant::I => "i",
             Constant::Infinity => "\\infty",
             Constant::Undefined => "\\text{undefined}",
+            Constant::True => "\\text{true}",
+            Constant::False => "\\text{false}",
         }),
         DNode::Neg(inner) => {
             let need_paren = parent_prec >= P_POW;
@@ -451,6 +453,30 @@ fn fmt_latex(node: &DNode, parent_prec: u8, out: &mut String) {
                 out.push_str("\\right|");
                 return;
             }
+            if name == "list" {
+                out.push_str("\\left[");
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    fmt_latex(a, 0, out);
+                }
+                out.push_str("\\right]");
+                return;
+            }
+            if (name == "limit" || name == "lim") && (args.len() == 3 || args.len() == 4) {
+                out.push_str("\\lim_{");
+                fmt_latex(&args[1], 0, out);
+                out.push_str(" \\to ");
+                fmt_latex(&args[2], 0, out);
+                if let Some(dir_sup) = args.get(3).and_then(limit_dir_sign) {
+                    out.push('^');
+                    out.push(dir_sup);
+                }
+                out.push_str("} ");
+                fmt_latex(&args[0], P_PROD, out);
+                return;
+            }
             match name.as_str() {
                 "sin" | "cos" | "tan" | "exp" | "ln" | "log" => {
                     out.push('\\');
@@ -530,6 +556,8 @@ fn fmt_unicode(node: &DNode, parent_prec: u8, fmt: &NumberFormat, out: &mut Stri
             Constant::I => "i",
             Constant::Infinity => "∞",
             Constant::Undefined => "undefined",
+            Constant::True => "true",
+            Constant::False => "false",
         }),
         DNode::Neg(inner) => {
             let need_paren = parent_prec >= P_POW;
@@ -661,6 +689,34 @@ fn fmt_unicode(node: &DNode, parent_prec: u8, fmt: &NumberFormat, out: &mut Stri
                 out.push('|');
                 return;
             }
+            if name == "list" {
+                out.push('[');
+                let sep = if fmt.mark == DecimalMark::Comma {
+                    "; "
+                } else {
+                    ", "
+                };
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(sep);
+                    }
+                    fmt_unicode(a, 0, fmt, out);
+                }
+                out.push(']');
+                return;
+            }
+            if (name == "limit" || name == "lim") && (args.len() == 3 || args.len() == 4) {
+                out.push_str("lim_(");
+                fmt_unicode(&args[1], 0, fmt, out);
+                out.push_str(" → ");
+                fmt_unicode(&args[2], 0, fmt, out);
+                if let Some(dir_sup) = args.get(3).and_then(limit_dir_sign) {
+                    out.push(if dir_sup == '+' { '⁺' } else { '⁻' });
+                }
+                out.push_str(") ");
+                fmt_unicode(&args[0], P_PROD, fmt, out);
+                return;
+            }
             out.push_str(name);
             out.push('(');
             let sep = if fmt.mark == DecimalMark::Comma {
@@ -695,6 +751,22 @@ fn fmt_unicode(node: &DNode, parent_prec: u8, fmt: &NumberFormat, out: &mut Stri
             fmt_unicode(rhs, P_REL, fmt, out);
         }
         DNode::Error(raw) => out.push_str(raw),
+    }
+}
+
+fn limit_dir_sign(node: &DNode) -> Option<char> {
+    match node {
+        DNode::Sym(s) if matches!(s.to_ascii_lowercase().as_str(), "plus" | "right" | "+") => {
+            Some('+')
+        }
+        DNode::Sym(s) if matches!(s.to_ascii_lowercase().as_str(), "minus" | "left" | "-") => {
+            Some('-')
+        }
+        DNode::Int(i) if i.is_positive() => Some('+'),
+        DNode::Neg(inner) if matches!(inner.as_ref(), DNode::Int(i) if i.is_positive()) => {
+            Some('-')
+        }
+        _ => None,
     }
 }
 

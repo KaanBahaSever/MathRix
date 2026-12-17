@@ -24,6 +24,7 @@ members = [
     "crates/mathrix-simplify",
     "crates/mathrix-classify",
     "crates/mathrix-calculus",
+    "crates/mathrix-nt",
     "crates/mathrix-solve",
     "crates/mathrix-worker",
     "crates/mathrix-mcp",
@@ -81,6 +82,7 @@ mathrix-rules = { version = "0.1.0-alpha.0", path = "crates/mathrix-rules" }
 mathrix-simplify = { version = "0.1.0-alpha.0", path = "crates/mathrix-simplify" }
 mathrix-classify = { version = "0.1.0-alpha.0", path = "crates/mathrix-classify" }
 mathrix-calculus = { version = "0.1.0-alpha.0", path = "crates/mathrix-calculus" }
+mathrix-nt = { version = "0.1.0-alpha.0", path = "crates/mathrix-nt" }
 mathrix-solve = { version = "0.1.0-alpha.0", path = "crates/mathrix-solve" }
 mathrix-worker = { version = "0.1.0-alpha.0", path = "crates/mathrix-worker" }
 mathrix-mcp = { version = "0.1.0-alpha.0", path = "crates/mathrix-mcp" }

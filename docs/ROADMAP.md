@@ -84,7 +84,8 @@ mathrix/
     ├── mathrix-steps/                 # Step model, en/tr templates, student/engineer folding
     ├── mathrix-rules/                 # AC pattern matcher, compile-time discrimination tree, rewriter
     ├── mathrix-simplify/              # Minimal auto-simplifier + radical/trig/rational simplifiers
-    ├── mathrix-calculus/              # Differentiation, Rubi integration, Gruntz limits, series
+    ├── mathrix-calculus/              # Differentiation, symbolic limit engine (Sprint 6), Rubi integration, series
+    ├── mathrix-nt/                    # Pure-Rust Number Theory & Crypto (isprime/factor/gcd/lcm/egcd/modpow/modinv/totient/divisors/crt/jacobi)
     ├── mathrix-solve/                 # Equations, inequalities, systems, extraneous checks, symbolic ODE
     ├── mathrix-registry/              # Declarative OpSpec / PropSpec registry (no linker magic)
     ├── mathrix-ops-elementary/        # Elementary algebra, exp/log, trig, radicals

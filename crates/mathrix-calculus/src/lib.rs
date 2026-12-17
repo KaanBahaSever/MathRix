@@ -12,6 +12,10 @@
 //! - First-class polar tangent slope via [`polar_slope`]:
 //!   `dy/dx = (r'(θ)·sin(θ) + r(θ)·cos(θ)) / (r'(θ)·cos(θ) - r(θ)·sin(θ))`.
 
+mod limit;
+
+pub use limit::{LimitDir, SPRINT6_LIMIT_RULE_IDS, eval_limit_calls, limit};
+
 use mathrix_ir::{
     AngleMode, Arena, BuiltinFn, Constant, ExprId, Func, Interrupted, Node, RelOp, SymbolId,
 };

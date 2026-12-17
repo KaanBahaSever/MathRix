@@ -87,7 +87,12 @@ pub(crate) fn is_provably_nonzero(arena: &Arena, syms: &SymbolTable, id: ExprId)
     match arena.get(id) {
         Node::Integer(i) => !i.is_zero(),
         Node::Rational(r) => !r.is_zero(),
-        Node::Constant(c) => !matches!(c, mathrix_ir::Constant::Undefined),
+        Node::Constant(c) => !matches!(
+            c,
+            mathrix_ir::Constant::Undefined
+                | mathrix_ir::Constant::True
+                | mathrix_ir::Constant::False
+        ),
         Node::Symbol(s) => syms.assumptions(*s).is_nonzero(),
         Node::Mul(xs) => xs.iter().all(|&c| is_provably_nonzero(arena, syms, c)),
         Node::Pow(b, _) => is_provably_nonzero(arena, syms, *b),

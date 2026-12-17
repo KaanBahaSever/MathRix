@@ -8,13 +8,15 @@
 use std::time::Instant;
 
 use mathrix_calculus::{
-    diff, eval_diff_calls, has_trig_of_var, polar_slope, used_degree_trig_in_calculus,
+    diff, eval_diff_calls, eval_limit_calls, has_trig_of_var, polar_slope,
+    used_degree_trig_in_calculus,
 };
 use mathrix_ir::{
     AngleMode, Arena, Assumptions, Budget, BuiltinFn, CancelToken, Constant, DisplayOptions,
     DomainMode, EvalContext, ExprId, Func, Interrupted, LowerError, Node, SymbolId, SymbolTable,
     lower, to_display,
 };
+use mathrix_nt::{eval_nt_calls, is_top_level_factor_call};
 use mathrix_num::{Ball, Precision, Rational};
 use mathrix_proto::{
     AngleDto, DiagnosticDto, DomainDto, ErrorDto, ErrorKind, EvalOpts, GoalDto, MetaDto,
@@ -186,7 +188,14 @@ pub fn run_eval(
             &mut sink,
         );
         let expanded_calc = eval_calculus_directives(&mut rcx, expr).map_err(map_interrupted)?;
-        let out = simplify(&mut rcx, expanded_calc, goal).map_err(map_interrupted)?;
+        let pre_nt = simplify(&mut rcx, expanded_calc, goal).map_err(map_interrupted)?;
+        let preserve_factored = is_top_level_factor_call(rcx.arena, pre_nt);
+        let after_nt = eval_nt_calls(&mut rcx, pre_nt).map_err(map_interrupted)?;
+        let out = if preserve_factored || after_nt == pre_nt {
+            after_nt
+        } else {
+            simplify(&mut rcx, after_nt, goal).map_err(map_interrupted)?
+        };
         let raw_assumptions: Vec<_> = rcx.assumptions().to_vec();
         let fmt_expr = |id| format_expr_code(&arena, &state.syms, id);
         let localizer = Localizer::load(Lang::from(opts.lang));
@@ -204,7 +213,14 @@ pub fn run_eval(
             &mut sink,
         );
         let expanded_calc = eval_calculus_directives(&mut rcx, expr).map_err(map_interrupted)?;
-        let out = simplify(&mut rcx, expanded_calc, goal).map_err(map_interrupted)?;
+        let pre_nt = simplify(&mut rcx, expanded_calc, goal).map_err(map_interrupted)?;
+        let preserve_factored = is_top_level_factor_call(rcx.arena, pre_nt);
+        let after_nt = eval_nt_calls(&mut rcx, pre_nt).map_err(map_interrupted)?;
+        let out = if preserve_factored || after_nt == pre_nt {
+            after_nt
+        } else {
+            simplify(&mut rcx, after_nt, goal).map_err(map_interrupted)?
+        };
         let raw_assumptions: Vec<_> = rcx.assumptions().to_vec();
         let fmt_expr = |id| format_expr_code(&arena, &state.syms, id);
         let assumption_strs = format_assumptions(&raw_assumptions, &fmt_expr);
@@ -667,7 +683,7 @@ fn subscript_num(n: usize) -> String {
         .collect()
 }
 
-/// Evaluates embedded `diff(...)` calls and top-level `polar_slope(r, theta)` directives.
+/// Evaluates embedded `diff(...)`, `limit(...)`, and top-level `polar_slope(r, theta)` directives.
 fn eval_calculus_directives(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId, Interrupted> {
     if let Node::Apply(Func::User(fn_sym), args) = rcx.arena.get(expr).clone()
         && rcx.syms.name(fn_sym) == "polar_slope"
@@ -675,13 +691,16 @@ fn eval_calculus_directives(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<Ex
         && let Node::Symbol(theta_sym) = rcx.arena.get(args[1]).clone()
     {
         let r_expr = eval_diff_calls(rcx, args[0])?;
+        let r_expr = eval_limit_calls(rcx, r_expr)?;
         return polar_slope(rcx, r_expr, theta_sym);
     }
-    eval_diff_calls(rcx, expr)
+    let after_diff = eval_diff_calls(rcx, expr)?;
+    eval_limit_calls(rcx, after_diff)
 }
 
-/// Returns `true` if `root` contains a calculus directive (`diff(...)` or `polar_slope(...)`)
-/// so plain degree-mode trigonometry (`sin(x)`) never triggers a false calculus warning.
+/// Returns `true` if `root` contains a calculus directive (`diff(...)`, `limit(...)`, or
+/// `polar_slope(...)`) so plain degree-mode trigonometry (`sin(x)`) never triggers a false
+/// calculus warning.
 ///
 /// Uses an explicit worklist so arbitrarily deep DAGs can never overflow the Rust call stack.
 fn contains_calculus_directive(arena: &Arena, syms: &SymbolTable, root: ExprId) -> bool {
@@ -700,7 +719,7 @@ fn contains_calculus_directive(arena: &Arena, syms: &SymbolTable, root: ExprId) 
             }
             Node::Apply(func, args) => {
                 let is_calc = match func {
-                    Func::Builtin(BuiltinFn::Diff) => true,
+                    Func::Builtin(BuiltinFn::Diff | BuiltinFn::Limit) => true,
                     Func::User(s) => syms.name(*s) == "polar_slope",
                     Func::Builtin(_) => false,
                 };
@@ -788,7 +807,13 @@ pub fn run_verify(
         };
         let mut rcx = RewriteCtx::new(&mut arena, &state.syms, &eval_ctx, &budget, cancel, sink);
         let diff_calc = eval_calculus_directives(&mut rcx, diff_raw).map_err(map_interrupted)?;
-        let out = simplify(&mut rcx, diff_calc, SimplifyGoal::Auto).map_err(map_interrupted)?;
+        let pre_nt = simplify(&mut rcx, diff_calc, SimplifyGoal::Auto).map_err(map_interrupted)?;
+        let after_nt = eval_nt_calls(&mut rcx, pre_nt).map_err(map_interrupted)?;
+        let out = if after_nt == pre_nt {
+            after_nt
+        } else {
+            simplify(&mut rcx, after_nt, SimplifyGoal::Auto).map_err(map_interrupted)?
+        };
         collected_assumptions.extend_from_slice(rcx.assumptions());
         out
     };
@@ -1370,17 +1395,7 @@ fn contains_huge_power(arena: &Arena, root: ExprId) -> bool {
             return true;
         }
         match arena.get(id) {
-            Node::Integer(_)
-            | Node::Rational(_)
-            | Node::Symbol(_)
-            | Node::Constant(
-                Constant::Pi
-                | Constant::E
-                | Constant::I
-                | Constant::EulerGamma
-                | Constant::Infinity
-                | Constant::Undefined,
-            ) => {}
+            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
             Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => stack.extend_from_slice(xs),
             Node::Pow(a, b) | Node::Rel(_, a, b) => {
                 stack.push(*a);

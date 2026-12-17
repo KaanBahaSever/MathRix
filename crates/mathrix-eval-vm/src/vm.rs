@@ -452,6 +452,8 @@ fn compile_node(
             Constant::I => Err(CompileError::UnsupportedConstant("i")),
             Constant::Infinity => Err(CompileError::UnsupportedConstant("inf")),
             Constant::Undefined => Err(CompileError::UnsupportedConstant("undefined")),
+            Constant::True => Err(CompileError::UnsupportedConstant("true")),
+            Constant::False => Err(CompileError::UnsupportedConstant("false")),
         },
         Node::Symbol(s) => {
             let Some(idx) = params.iter().position(|p| p == s) else {

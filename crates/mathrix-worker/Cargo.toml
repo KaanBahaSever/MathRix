@@ -39,6 +39,7 @@ cast_possible_wrap = "allow"
 [dependencies]
 mathrix-calculus.workspace = true
 mathrix-ir.workspace = true
+mathrix-nt.workspace = true
 mathrix-num.workspace = true
 mathrix-proto.workspace = true
 mathrix-rules.workspace = true

@@ -79,6 +79,8 @@ pub enum ChipId {
     IsPrime,
     /// Integer prime factorization.
     PrimeFactors,
+    /// Euler's totient `φ(n)`.
+    Totient,
     /// Positive divisors of an integer.
     Divisors,
     /// Solve an ordinary differential equation.
@@ -153,6 +155,8 @@ pub enum ChipAction {
     IsPrime,
     /// Factor integer into primes.
     PrimeFactors,
+    /// Compute Euler's totient `φ(n)`.
+    Totient,
     /// Enumerate integer divisors.
     Divisors,
     /// Solve ODE.
@@ -477,7 +481,9 @@ fn build_chips(
                     "chips.prime_factors",
                     ChipAction::PrimeFactors,
                 ),
+                ChipSpec::secondary(ChipId::Totient, "chips.totient", ChipAction::Totient),
                 ChipSpec::secondary(ChipId::Divisors, "chips.divisors", ChipAction::Divisors),
+                // Overflow behind `+ More` (keeps K10 `1 primary + <=3 secondary`).
                 ChipSpec::secondary(ChipId::Decimal, "chips.decimal", ChipAction::Decimal),
             ],
         ),
@@ -812,7 +818,16 @@ mod tests {
         let int_c = classify_src("97");
         assert_eq!(int_c.primary.as_ref().unwrap().id, ChipId::IsPrime);
         assert_eq!(int_c.secondary[0].id, ChipId::PrimeFactors);
-        assert_eq!(int_c.secondary[1].id, ChipId::Divisors);
+        assert_eq!(int_c.secondary[1].id, ChipId::Totient);
+        assert_eq!(int_c.secondary[2].id, ChipId::Divisors);
+        assert!(int_c.has_overflow());
+
+        for sample in ["1729", "999983"] {
+            let ic = classify_src(sample);
+            assert_eq!(ic.kind, InputKind::Integer);
+            assert_eq!(ic.primary.as_ref().unwrap().id, ChipId::IsPrime);
+            assert_eq!(ic.secondary.len(), 3);
+        }
 
         let expr = classify_src("x^3 * sin(x)");
         assert_eq!(expr.primary.as_ref().unwrap().id, ChipId::Differentiate);

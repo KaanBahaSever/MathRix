@@ -167,7 +167,12 @@ pub fn eval_ball_in_domain<S: BuildHasher>(
         Node::Constant(c) => match c {
             Constant::Pi => Some(Ball::pi(prec)),
             Constant::E => Some(Ball::e(prec)),
-            Constant::EulerGamma | Constant::I | Constant::Infinity | Constant::Undefined => None,
+            Constant::EulerGamma
+            | Constant::I
+            | Constant::Infinity
+            | Constant::Undefined
+            | Constant::True
+            | Constant::False => None,
         },
         Node::Add(terms) => {
             let mut acc = eval_ball_in_domain(arena, terms[0], env, prec, domain)?;

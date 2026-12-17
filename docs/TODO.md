@@ -77,9 +77,16 @@
 
 ---
 
+## Sprint 6 — Symbolic `limit` Engine, `mathrix-nt` Number Theory & Crypto, and Smart Integer Chips (`v0.2` Core Phase 1)
+- [x] **Symbolic `limit` Solver (`mathrix-ir`, `mathrix-calculus`, `mathrix-syntax`, `mathrix-mathlayout`, `mathrix-export`, `mathrix-worker`):** Implemented `BuiltinFn::Limit` (`limit(expr, var, point[, dir])`) covering direct substitution, one-sided (`+`/`-`/`right`/`left`), infinite (`±inf`), oscillatory/jump `DNE`, and all 7 indeterminate forms (`0/0`, `∞/∞`, `0·∞`, `∞−∞`, `1^∞`, `0^0`, `∞^0`) via Puiseux/Laurent series, asymptotic dominance, conjugate rationalization, exponential-log rewriting, and budget-bounded L'Hôpital's rule with localized EN/TR steps and 2D `\lim_{x \to a}` layout/LaTeX/Typst/MathML export; un-ignored all 5 `v0.2` contract tests (`0 ignored` across workspace) + 50+ edge-case tests
+- [x] **Number Theory & Cryptography Crate (`crates/mathrix-nt`, `GPL-3.0-or-later`, `#![forbid(unsafe_code)]`):** Pure-Rust arbitrary-precision `isprime` (deterministic 64-bit MR + BPSW), `factor` (trial division + Brent–Pollard Rho), `gcd`, `lcm`, `egcd`, `modpow` (2048-bit+ RSA-ready), `modinv`, `totient`/`phi`, OOM-guarded `divisors`, `crt`, and `jacobi` with cooperative cancellation, EN/TR steps, and full worker/CLI/MCP integration
+- [x] **Smart Integer Chips, 2D Keypad & `Ctrl+K` Reference (`mathrix-classify`, `mathrix-app`):** Wired 1-click integer chips (`Is Prime?`, `Prime Factors`, `φ(n) Totient`, `Divisors` respecting K10 `1 + <=3`), added `limit(□, x, □)` to Calculus keypad and `factor`/`isprime`/`gcd`/`modpow` to Algebra & Comb keypad, and added 7 EN/TR 2D `Ctrl+K` math reference entries (`limit`, `isprime`, `factor`, `gcd`, `modpow`, `totient`, `crt`)
+
+---
+
 ## Upcoming Milestones (Tracked in `docs/ROADMAP.md`)
 - [ ] **`v0.1` Completion:** Interactive in-place 2D `MathEditor` tree cursor/selection, full `OpSpec` registry, PDF (`krilla`) / PNG (`tiny-skia`) exporters, app-local SQLite `state.db`
-- [ ] **`v0.2`:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits, `ops-nt` (Number Theory + Cryptography), Rubi Phase 1, Courses drawer (`Ctrl+D`)
+- [ ] **`v0.2` Remainder:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits, Rubi Phase 1 integration, Courses drawer (`Ctrl+D`)
 - [ ] **`v0.3` & `v0.3.x`:** `mathrix-linalg` (`faer`), `mathrix-ode`, `mathrix-units`, `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
 - [ ] **`v0.4` & `v0.4.x`:** `mathrix-structures` + `mathrix-proof` Layer 1 (`Proven`/`Refuted`/`Unknown`), Lebesgue measure, Borel/Baire, finite topologies/σ-algebras/groups, Markov, PDE grids, GPU `df64` GEMM + Freivalds
 - [ ] **`v0.5`:** Interactive Proof Notebook (Layer 2), Rubi Phase 2 compile-time rule compiler

@@ -642,6 +642,8 @@ impl LayoutCtx<'_> {
             Constant::Undefined => {
                 self.glyph("undefined", style, FontStyle::Roman, ColorRole::Accent)
             }
+            Constant::True => self.glyph("true", style, FontStyle::Roman, self.base_role),
+            Constant::False => self.glyph("false", style, FontStyle::Roman, self.base_role),
         }
     }
 
@@ -811,10 +813,13 @@ impl LayoutCtx<'_> {
 
     /// `TeX` Appendix G Rule 18 superscript layout (`base^exp`).
     fn layout_power(&self, base: &DNode, exp: &DNode, style: MathStyle, depth: u32) -> MathBox {
-        let fs = self.style_fs(style);
         let base_box = self.layout_node(base, style, P_POW + 1, depth);
         let exp_box = self.layout_node(exp, style.script_child(), 0, depth);
+        self.attach_superscript(base_box, exp_box, style)
+    }
 
+    fn attach_superscript(&self, base_box: MathBox, exp_box: MathBox, style: MathStyle) -> MathBox {
+        let fs = self.style_fs(style);
         // Shift superscript baseline upward enough to clear tall bases (e.g. fractions or nested powers).
         let base_shift = fs * self.metrics.sup_shift_up;
         let tall_shift = (base_box.ascent - fs * 0.28).max(0.0) + exp_box.descent;
@@ -877,11 +882,92 @@ impl LayoutCtx<'_> {
         }
     }
 
+    /// Centers `under_box` directly beneath `op_box` (used for `\lim_{x \to a}`).
+    fn stack_underscript(&self, op_box: MathBox, under_box: MathBox, style: MathStyle) -> MathBox {
+        let fs = self.style_fs(style);
+        let gap = (fs * 0.10).max(1.5);
+        let width = op_box.width.max(under_box.width);
+        let op_x = (width - op_box.width) * 0.5;
+        let under_x = (width - under_box.width) * 0.5;
+
+        let ascent = op_box.ascent;
+        let descent = op_box.descent + gap + under_box.height();
+        let under_y_top = op_box.ascent + op_box.descent + gap;
+
+        let mut items = Vec::with_capacity(op_box.items.len() + under_box.items.len());
+        for mut it in op_box.items {
+            it.translate(op_x, 0.0);
+            items.push(it);
+        }
+        for mut it in under_box.items {
+            it.translate(under_x, under_y_top);
+            items.push(it);
+        }
+
+        MathBox {
+            width,
+            ascent,
+            descent,
+            items,
+        }
+    }
+
     fn layout_apply(&self, name: &str, args: &[DNode], style: MathStyle, depth: u32) -> MathBox {
         // First-class 2D absolute value `|x|` with auto-stretching vertical bars!
         if name.eq_ignore_ascii_case("abs") && args.len() == 1 {
             let inner = self.layout_node(&args[0], style, 0, depth);
             return self.wrap_delims(inner, DelimKind::Pipe, DelimKind::Pipe, style);
+        }
+        // First-class 2D list `[a, b, ...]` with stretchy square brackets.
+        if name.eq_ignore_ascii_case("list") {
+            let fs = self.style_fs(style);
+            let mut arg_parts = Vec::with_capacity(args.len() * 3);
+            for (idx, arg) in args.iter().enumerate() {
+                if idx > 0 {
+                    arg_parts.push(self.glyph(",", style, FontStyle::Roman, ColorRole::Operator));
+                    arg_parts.push(kern(fs * self.metrics.thin_space));
+                }
+                arg_parts.push(self.layout_node(arg, style, 0, depth));
+            }
+            let inner = hbox(arg_parts);
+            return self.wrap_delims(inner, DelimKind::LBracket, DelimKind::RBracket, style);
+        }
+        // Publication-grade 2D `\lim_{x \to a} f(x)` with stacked underscript!
+        if (name.eq_ignore_ascii_case("limit") || name.eq_ignore_ascii_case("lim"))
+            && (args.len() == 3 || args.len() == 4)
+        {
+            let fs = self.style_fs(style);
+            let lim_box = self.glyph("lim", style, FontStyle::Roman, self.base_role);
+            let sub_style = style.script_child();
+            let sub_fs = self.style_fs(sub_style);
+            let var_box = self.layout_node(&args[1], sub_style, 0, depth);
+            let arrow = self.glyph("→", sub_style, FontStyle::Roman, ColorRole::Operator);
+            let pt_base = self.layout_node(&args[2], sub_style, 0, depth);
+            let pt_box = if let Some(dir_node) = args.get(3) {
+                if let Some(sign) = limit_dir_glyph(dir_node) {
+                    let sign_box = self.glyph(
+                        sign,
+                        sub_style.script_child(),
+                        FontStyle::Roman,
+                        ColorRole::Operator,
+                    );
+                    self.attach_superscript(pt_base, sign_box, sub_style)
+                } else {
+                    pt_base
+                }
+            } else {
+                pt_base
+            };
+            let under_box = hbox(vec![
+                var_box,
+                kern(sub_fs * 0.14),
+                arrow,
+                kern(sub_fs * 0.14),
+                pt_box,
+            ]);
+            let op_box = self.stack_underscript(lim_box, under_box, style);
+            let body = self.layout_node(&args[0], style, P_PROD, depth);
+            return hbox(vec![op_box, kern(fs * self.metrics.med_space * 0.8), body]);
         }
         // Handle `log(b, x)` as `log_b(x)` with true 2D subscript base!
         if name.eq_ignore_ascii_case("log") && args.len() == 2 {
@@ -1057,11 +1143,21 @@ fn is_roman_operator_name(name: &str) -> bool {
             | "lcm"
             | "det"
             | "lim"
+            | "limit"
             | "diff"
             | "solve"
             | "expand"
             | "simplify"
             | "factor"
+            | "isprime"
+            | "egcd"
+            | "modpow"
+            | "modinv"
+            | "totient"
+            | "phi"
+            | "divisors"
+            | "crt"
+            | "jacobi"
             | "comb"
             | "perm"
             | "polar_slope"
@@ -1069,6 +1165,22 @@ fn is_roman_operator_name(name: &str) -> bool {
             | "cbrt"
             | "nthroot"
     )
+}
+
+fn limit_dir_glyph(node: &DNode) -> Option<&'static str> {
+    match node {
+        DNode::Sym(s) if matches!(s.to_ascii_lowercase().as_str(), "plus" | "right" | "+") => {
+            Some("+")
+        }
+        DNode::Sym(s) if matches!(s.to_ascii_lowercase().as_str(), "minus" | "left" | "-") => {
+            Some("−")
+        }
+        DNode::Int(i) if i.is_positive() => Some("+"),
+        DNode::Neg(inner) if matches!(inner.as_ref(), DNode::Int(i) if i.is_positive()) => {
+            Some("−")
+        }
+        _ => None,
+    }
 }
 
 fn greek_or_ident(name: &str) -> String {

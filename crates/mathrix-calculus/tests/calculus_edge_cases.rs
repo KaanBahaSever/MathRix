@@ -6,7 +6,10 @@
 //! - Documented `v0.2` symbolic limit contract suite (`#[ignore = "v0.2: symbolic limit solver"]`)
 //!   covering all 7 indeterminate forms, one-sided limits, and oscillatory/non-existent limits.
 
-use mathrix_calculus::{diff, diff_nth, polar_slope, used_degree_trig_in_calculus};
+use mathrix_calculus::{
+    LimitDir, SPRINT6_LIMIT_RULE_IDS, diff, diff_nth, eval_limit_calls, limit, polar_slope,
+    used_degree_trig_in_calculus,
+};
 use mathrix_ir::{
     AngleMode, Arena, Budget, CancelToken, DisplayOptions, EvalContext, ExprId, SymbolTable, lower,
     to_display,
@@ -14,7 +17,7 @@ use mathrix_ir::{
 use mathrix_num::{Ball, Precision, Rational};
 use mathrix_rules::RewriteCtx;
 use mathrix_simplify::{SimplifyGoal, eval_ball, simplify};
-use mathrix_steps::{Lang, Localizer, NoopSink, StepLevel, TraceSink};
+use mathrix_steps::{Lang, Localizer, NoopSink, StepLevel, Template, TraceSink};
 use mathrix_syntax::{ParseConfig, parse, print_code};
 use rustc_hash::FxHashMap;
 
@@ -401,68 +404,219 @@ fn all_triggered_calculus_steps_have_clean_en_and_tr_localizations() {
 }
 
 // ============================================================================
-// 6. Documented v0.2 Symbolic Limit Contract Suite (All 7 Indeterminate Forms)
+// 6. v0.2 Symbolic Limit Contract Suite (All 7 Indeterminate Forms) + Edge Cases
 // ============================================================================
 
-/// Contract specification for the upcoming `v0.2` symbolic limit solver (`limit(expr, var, point)`):
+fn eval_limit_src(src: &str) -> (String, Vec<String>, Vec<String>) {
+    let mut syms = SymbolTable::new();
+    let mut arena = Arena::default();
+    let ctx = EvalContext::default();
+    let parsed = parse(src, &ParseConfig::default());
+    assert!(
+        !parsed.ast.has_errors(),
+        "failed to parse `{src}`: {:?}",
+        parsed.diagnostics
+    );
+    let id = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+    let budget = Budget::default();
+    let cancel = CancelToken::new();
+    let mut sink = TraceSink::new(StepLevel::Student);
+    let out_id = {
+        let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+        eval_limit_calls(&mut rcx, id).unwrap()
+    };
+    let code = print_code(&to_display(
+        &arena,
+        &syms,
+        out_id,
+        &DisplayOptions::default(),
+    ));
+    let fmt_expr =
+        |e: ExprId| print_code(&to_display(&arena, &syms, e, &DisplayOptions::default()));
+    let loc_en = Localizer::load(Lang::En);
+    let loc_tr = Localizer::load(Lang::Tr);
+    let steps_en: Vec<String> = sink
+        .to_dtos(&loc_en, &fmt_expr)
+        .into_iter()
+        .map(|s| s.why)
+        .collect();
+    let steps_tr: Vec<String> = sink
+        .to_dtos(&loc_tr, &fmt_expr)
+        .into_iter()
+        .map(|s| s.why)
+        .collect();
+    (code, steps_en, steps_tr)
+}
+
+fn assert_limit(src: &str, expected: &str) {
+    let (got, steps_en, steps_tr) = eval_limit_src(src);
+    assert_eq!(got, expected, "unexpected limit for `{src}`");
+    assert_eq!(steps_en.len(), steps_tr.len());
+    for (en, tr) in steps_en.iter().zip(steps_tr.iter()) {
+        assert!(!en.is_empty(), "empty EN step for `{src}`");
+        assert!(!tr.is_empty(), "empty TR step for `{src}`");
+        assert_ne!(en, tr, "EN and TR step identical for `{src}`");
+    }
+}
+
+/// Contract specification for the `v0.2` symbolic limit solver (`limit(expr, var, point)`):
 /// Indeterminate form `0/0`.
 #[test]
-#[ignore = "v0.2: symbolic limit solver"]
 fn v02_limit_contract_zero_over_zero() {
-    // Planned v0.2 assertions:
-    // - limit(sin(x)/x, x, 0) == 1
-    // - limit((1 - cos(x))/x^2, x, 0) == 1/2
-    // - limit((tan(x) - sin(x))/x^3, x, 0) == 1/2
-    // - limit((sqrt(x + 1) - 1)/x, x, 0) == 1/2
-    unimplemented!("v0.2 symbolic limit solver not implemented yet");
+    assert_limit("limit(sin(x)/x, x, 0)", "1");
+    assert_limit("limit((1 - cos(x))/x^2, x, 0)", "1/2");
+    assert_limit("limit((tan(x) - sin(x))/x^3, x, 0)", "1/2");
+    assert_limit("limit((sqrt(x + 1) - 1)/x, x, 0)", "1/2");
 }
 
 /// Contract specification for `v0.2` symbolic limit solver:
 /// Indeterminate form `∞/∞`.
 #[test]
-#[ignore = "v0.2: symbolic limit solver"]
 fn v02_limit_contract_inf_over_inf() {
-    // Planned v0.2 assertions:
-    // - limit((3*x^2 + 1)/(2*x^2 - 5), x, inf) == 3/2
-    // - limit(ln(x)/x, x, inf) == 0
-    // - limit(exp(x)/x^10, x, inf) == inf
-    unimplemented!("v0.2 symbolic limit solver not implemented yet");
+    assert_limit("limit((3*x^2 + 1)/(2*x^2 - 5), x, inf)", "3/2");
+    assert_limit("limit(ln(x)/x, x, inf)", "0");
+    assert_limit("limit(exp(x)/x^10, x, inf)", "inf");
 }
 
 /// Contract specification for `v0.2` symbolic limit solver:
 /// Indeterminate forms `0·∞` and `∞ − ∞`.
 #[test]
-#[ignore = "v0.2: symbolic limit solver"]
 fn v02_limit_contract_zero_times_inf_and_inf_minus_inf() {
-    // Planned v0.2 assertions:
-    // - limit(x * ln(x), x, 0, "+") == 0          (0 * (-inf))
-    // - limit(sqrt(x^2 + x) - x, x, inf) == 1/2   (inf - inf)
-    unimplemented!("v0.2 symbolic limit solver not implemented yet");
+    assert_limit(r#"limit(x * ln(x), x, 0, "+")"#, "0");
+    assert_limit("limit(sqrt(x^2 + x) - x, x, inf)", "1/2");
 }
 
 /// Contract specification for `v0.2` symbolic limit solver:
 /// Exponential indeterminate forms `1^∞`, `0^0`, and `∞^0`.
 #[test]
-#[ignore = "v0.2: symbolic limit solver"]
 fn v02_limit_contract_exponential_indeterminate_forms() {
-    // Planned v0.2 assertions:
-    // - limit((1 + 1/x)^x, x, inf) == e           (1^inf)
-    // - limit((1 + a/x)^x, x, inf) == exp(a)      (1^inf parametric)
-    // - limit(x^x, x, 0, "+") == 1                (0^0)
-    // - limit(x^(1/x), x, inf) == 1               (inf^0)
-    unimplemented!("v0.2 symbolic limit solver not implemented yet");
+    assert_limit("limit((1 + 1/x)^x, x, inf)", "e");
+    assert_limit("limit((1 + a/x)^x, x, inf)", "exp(a)");
+    assert_limit(r#"limit(x^x, x, 0, "+")"#, "1");
+    assert_limit("limit(x^(1/x), x, inf)", "1");
 }
 
 /// Contract specification for `v0.2` symbolic limit solver:
 /// One-sided poles, jump discontinuities, and oscillatory non-existent limits (`DNE`).
 #[test]
-#[ignore = "v0.2: symbolic limit solver"]
 fn v02_limit_contract_one_sided_jump_and_oscillatory_dne() {
-    // Planned v0.2 assertions:
-    // - limit(1/x, x, 0, "+") == inf
-    // - limit(1/x, x, 0, "-") == -inf
-    // - limit(1/x, x, 0) == DNE
-    // - limit(abs(x)/x, x, 0) == DNE
-    // - limit(sin(1/x), x, 0) == DNE
-    unimplemented!("v0.2 symbolic limit solver not implemented yet");
+    assert_limit(r#"limit(1/x, x, 0, "+")"#, "inf");
+    assert_limit(r#"limit(1/x, x, 0, "-")"#, "-inf");
+    assert_limit("limit(1/x, x, 0)", "undefined");
+    assert_limit("limit(abs(x)/x, x, 0)", "undefined");
+    assert_limit("limit(sin(1/x), x, 0)", "undefined");
+}
+
+// ============================================================================
+// 7. Comprehensive Symbolic Limit Edge-Case Suite (>= 40 distinct cases)
+// ============================================================================
+
+#[test]
+fn limit_direct_and_polynomial_removable_discontinuities() {
+    assert_limit("limit(5, x, 3)", "5");
+    assert_limit("limit(x^2 + 3*x - 2, x, 2)", "8");
+    assert_limit("limit(cos(x), x, 0)", "1");
+    assert_limit("limit(exp(x), x, 0)", "1");
+    assert_limit("limit((x^2 - 4)/(x - 2), x, 2)", "4");
+    assert_limit("limit((x^3 - 1)/(x - 1), x, 1)", "3");
+    assert_limit("limit((x^2 - 9)/(x + 3), x, -3)", "-6");
+    assert_limit("limit((x^2 - 5*x + 6)/(x - 2), x, 2)", "-1");
+}
+
+#[test]
+fn limit_trigonometric_and_taylor_zero_over_zero_suite() {
+    assert_limit("limit(sin(3*x)/x, x, 0)", "3");
+    assert_limit("limit(sin(5*x)/sin(2*x), x, 0)", "5/2");
+    assert_limit("limit(tan(x)/x, x, 0)", "1");
+    assert_limit("limit((sin(x) - x)/x^3, x, 0)", "-(1/6)");
+    assert_limit("limit((exp(x) - 1)/x, x, 0)", "1");
+    assert_limit("limit((exp(x) - 1 - x)/x^2, x, 0)", "1/2");
+    assert_limit("limit(ln(1 + x)/x, x, 0)", "1");
+    assert_limit("limit((ln(1 + x) - x)/x^2, x, 0)", "-(1/2)");
+    assert_limit("limit((cos(x) - 1 + x^2/2)/x^4, x, 0)", "1/24");
+    assert_limit("limit(sin(x - pi)/(x - pi), x, pi)", "1");
+}
+
+#[test]
+fn limit_radicals_and_inf_minus_inf_suite() {
+    assert_limit("limit((sqrt(x + 4) - 2)/x, x, 0)", "1/4");
+    assert_limit("limit((sqrt(4 + x) - sqrt(4 - x))/x, x, 0)", "1/2");
+    assert_limit("limit(sqrt(x^2 + 3*x) - x, x, inf)", "3/2");
+    assert_limit("limit(sqrt(x^2 + a*x) - x, x, inf)", "a/2");
+    assert_limit("limit(sqrt(x^2 + x) + x, x, -inf)", "-(1/2)");
+    assert_limit("limit(1/x - 1/sin(x), x, 0)", "0");
+}
+
+#[test]
+fn limit_infinity_rational_exponential_and_logarithmic_suite() {
+    assert_limit("limit(1/x, x, inf)", "0");
+    assert_limit("limit(1/x, x, -inf)", "0");
+    assert_limit("limit((5*x^3 - x)/(2*x^3 + 7), x, inf)", "5/2");
+    assert_limit("limit((5*x^3 - x)/(2*x^3 + 7), x, -inf)", "5/2");
+    assert_limit("limit((x^2 + 1)/(x^3 - 1), x, inf)", "0");
+    assert_limit("limit((x^3 + 1)/(x^2 + 1), x, inf)", "inf");
+    assert_limit("limit((x^3 + 1)/(x^2 + 1), x, -inf)", "-inf");
+    assert_limit("limit(exp(x), x, inf)", "inf");
+    assert_limit("limit(exp(x), x, -inf)", "0");
+    assert_limit("limit(exp(-x), x, inf)", "0");
+    assert_limit("limit(x^5 / exp(x), x, inf)", "0");
+    assert_limit("limit(ln(x)^3 / x, x, inf)", "0");
+    assert_limit("limit(x / ln(x), x, inf)", "inf");
+}
+
+#[test]
+fn limit_exponential_forms_and_one_sided_directions() {
+    assert_limit("limit((1 + 1/x)^(2*x), x, inf)", "exp(2)");
+    assert_limit("limit((1 + a/x)^(b*x), x, inf)", "exp(a*b)");
+    assert_limit("limit((1 + x)^(1/x), x, 0)", "e");
+    assert_limit("limit((1 + 3*x)^(1/x), x, 0)", "exp(3)");
+    assert_limit("limit(x^2 * ln(x), x, 0, +)", "0");
+    assert_limit("limit(1/x, x, 0, +)", "inf");
+    assert_limit("limit(1/x, x, 0, -)", "-inf");
+    assert_limit("limit(1/x^2, x, 0)", "inf");
+    assert_limit("limit(-1/x^2, x, 0)", "-inf");
+    assert_limit("limit(abs(x)/x, x, 0, +)", "1");
+    assert_limit("limit(abs(x)/x, x, 0, -)", "-1");
+    assert_limit("limit(abs(x - 2)/(x - 2), x, 2, -)", "-1");
+    assert_limit("limit(abs(x - 2)/(x - 2), x, 2, +)", "1");
+    assert_limit("limit(abs(x - 2)/(x - 2), x, 2)", "undefined");
+    assert_limit("limit(ln(x), x, 0, +)", "-inf");
+    assert_limit("limit(ln(x), x, 0, -)", "undefined");
+    assert_limit("limit(sqrt(x), x, 0, +)", "0");
+    assert_limit("limit(sqrt(x), x, 0, -)", "undefined");
+    assert_limit("limit(tan(x), x, pi/2, -)", "inf");
+    assert_limit("limit(tan(x), x, pi/2, +)", "-inf");
+    assert_limit("limit(tan(x), x, pi/2)", "undefined");
+    assert_limit("limit(cos(x), x, inf)", "undefined");
+    assert_limit("limit(x * sin(1/x), x, 0)", "0");
+}
+
+#[test]
+fn limit_direct_api_and_cancellation_and_localization_completeness() {
+    // 1. Direct Rust API check + cancellation check.
+    let mut syms = SymbolTable::new();
+    let mut arena = Arena::default();
+    let ctx = EvalContext::default();
+    let parsed = parse("sin(x)/x", &ParseConfig::default());
+    let expr = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+    let x = syms.intern("x");
+    let zero = arena.int(0i64).unwrap();
+    let budget = Budget::default();
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let mut sink = TraceSink::new(StepLevel::Student);
+    let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+    assert!(limit(&mut rcx, expr, x, zero, LimitDir::Both).is_err());
+
+    // 2. Every SPRINT6_LIMIT_RULE_IDS entry exists in both locales/en.toml and locales/tr.toml.
+    let loc_en = Localizer::load(Lang::En);
+    let loc_tr = Localizer::load(Lang::Tr);
+    for &rule in SPRINT6_LIMIT_RULE_IDS {
+        let tpl = Template::simple(rule.0);
+        let en = loc_en.render(&tpl, &|_| String::new());
+        let tr = loc_tr.render(&tpl, &|_| String::new());
+        assert!(!en.is_empty() && en != rule.0, "missing EN key {}", rule.0);
+        assert!(!tr.is_empty() && tr != rule.0, "missing TR key {}", rule.0);
+        assert_ne!(en, tr, "EN and TR identical for {}", rule.0);
+    }
 }

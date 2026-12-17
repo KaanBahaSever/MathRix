@@ -1795,6 +1795,7 @@ impl MathrixWorkspace {
                 .locale
                 .get("chips.prime_factors", "Prime Factors")
                 .to_owned(),
+            ChipAction::Totient => self.locale.get("chips.totient", "φ(n) Totient").to_owned(),
             ChipAction::Divisors => self.locale.get("chips.divisors", "Divisors").to_owned(),
             ChipAction::SolveOde => self.locale.get("chips.solve_ode", "Solve ODE").to_owned(),
             ChipAction::ComputeInComplex => self
@@ -5649,6 +5650,26 @@ fn build_request_body(
                 opts,
             })
         }
+        ChipAction::Limit { var } => Ok(RequestBody::Eval {
+            input: format!("limit({canonical}, {var}, 0)"),
+            opts,
+        }),
+        ChipAction::IsPrime => Ok(RequestBody::Eval {
+            input: format!("isprime({canonical})"),
+            opts,
+        }),
+        ChipAction::PrimeFactors => Ok(RequestBody::Eval {
+            input: format!("factor({canonical})"),
+            opts,
+        }),
+        ChipAction::Totient => Ok(RequestBody::Eval {
+            input: format!("totient({canonical})"),
+            opts,
+        }),
+        ChipAction::Divisors => Ok(RequestBody::Eval {
+            input: format!("divisors({canonical})"),
+            opts,
+        }),
         _ => Err(stub_msg.to_owned()),
     }
 }

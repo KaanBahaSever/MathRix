@@ -425,9 +425,46 @@ impl<'a> Parser<'a> {
     fn parse_call(&mut self, name: String, name_span: Span) -> SId {
         let open = self.bump(); // `(`
         let mut args = Vec::new();
+        let is_limit = name.eq_ignore_ascii_case("limit") || name.eq_ignore_ascii_case("lim");
         if !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
             loop {
-                args.push(self.parse_expr(0));
+                if is_limit && args.len() == 3 {
+                    let dir_arg = match self.peek().kind.clone() {
+                        TokenKind::Str(ref s)
+                            if s == "+"
+                                || s.eq_ignore_ascii_case("plus")
+                                || s.eq_ignore_ascii_case("right") =>
+                        {
+                            let sp = self.bump().span;
+                            Some(self.push(SNodeKind::Ident("plus".to_owned()), sp))
+                        }
+                        TokenKind::Str(ref s)
+                            if s == "-"
+                                || s == "\u{2212}"
+                                || s.eq_ignore_ascii_case("minus")
+                                || s.eq_ignore_ascii_case("left") =>
+                        {
+                            let sp = self.bump().span;
+                            Some(self.push(SNodeKind::Ident("minus".to_owned()), sp))
+                        }
+                        TokenKind::Plus if matches!(self.peek_at(1).kind, TokenKind::RParen) => {
+                            let sp = self.bump().span;
+                            Some(self.push(SNodeKind::Ident("plus".to_owned()), sp))
+                        }
+                        TokenKind::Minus if matches!(self.peek_at(1).kind, TokenKind::RParen) => {
+                            let sp = self.bump().span;
+                            Some(self.push(SNodeKind::Ident("minus".to_owned()), sp))
+                        }
+                        _ => None,
+                    };
+                    if let Some(d) = dir_arg {
+                        args.push(d);
+                    } else {
+                        args.push(self.parse_expr(0));
+                    }
+                } else {
+                    args.push(self.parse_expr(0));
+                }
                 if matches!(self.peek().kind, TokenKind::ArgSep) {
                     self.bump();
                     if matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
@@ -492,6 +529,8 @@ fn constant_from_ident(name: &str) -> Option<Constant> {
         "inf" | "infinity" | "\u{221E}" => Some(Constant::Infinity),
         "gamma" => Some(Constant::EulerGamma),
         "undefined" => Some(Constant::Undefined),
+        "true" => Some(Constant::True),
+        "false" => Some(Constant::False),
         _ => None,
     }
 }
@@ -512,8 +551,28 @@ fn is_known_fn_name(name: &str) -> bool {
             | "log"
             | "log10"
             | "factorial"
+            | "comb"
+            | "ncr"
+            | "binomial"
+            | "perm"
+            | "npr"
             | "diff"
+            | "limit"
+            | "lim"
             | "expand"
             | "simplify"
+            | "list"
+            | "isprime"
+            | "factor"
+            | "gcd"
+            | "lcm"
+            | "egcd"
+            | "modpow"
+            | "modinv"
+            | "totient"
+            | "phi"
+            | "divisors"
+            | "crt"
+            | "jacobi"
     )
 }
