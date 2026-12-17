@@ -4629,10 +4629,12 @@ impl MathrixWorkspace {
         };
 
         let detail_formula_box = selected_ref.and_then(|entry| {
-            self.math_cache.borrow_mut().layout_code(
+            self.math_cache.borrow_mut().layout_code_fitted(
                 entry.formula_code,
                 &ParseConfig::default(),
-                24.0,
+                23.0,
+                13.5,
+                340.0,
                 ColorRole::Ink,
             )
         });
@@ -4641,12 +4643,14 @@ impl MathrixWorkspace {
             .absolute()
             .inset_0()
             .bg(gpui::hsla(0.0, 0.0, 0.0, 0.36))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex()
             .justify_center()
             .pt(px(64.0))
             .child(
                 div()
                     .w(px(800.0))
+                    .max_w_full()
                     .h(px(520.0))
                     .p(px(16.0))
                     .rounded(px(theme.radii.panel))
@@ -4654,6 +4658,8 @@ impl MathrixWorkspace {
                     .border_1()
                     .border_color(to_gpui(c.border))
                     .shadow_lg()
+                    .overflow_hidden()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
@@ -4691,7 +4697,9 @@ impl MathrixWorkspace {
                         div()
                             .flex_1()
                             .min_h(px(0.0))
+                            .min_w(px(0.0))
                             .w_full()
+                            .overflow_hidden()
                             .flex()
                             .flex_row()
                             .gap(px(14.0))
@@ -4700,9 +4708,11 @@ impl MathrixWorkspace {
                                 div()
                                     .id("palette-list")
                                     .w(px(332.0))
+                                    .min_w(px(0.0))
                                     .flex_shrink_0()
                                     .h_full()
                                     .overflow_y_scroll()
+                                    .overflow_x_hidden()
                                     .child(
                                         div()
                                             .w_full()
@@ -4857,6 +4867,7 @@ impl MathrixWorkspace {
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .h_full()
+                                        .overflow_hidden()
                                         .p(px(18.0))
                                         .rounded(px(14.0))
                                         .bg(to_gpui(c.step_bg))
@@ -4868,18 +4879,24 @@ impl MathrixWorkspace {
                                         .gap(px(14.0))
                                         .child(
                                             div()
+                                                .w_full()
+                                                .min_w(px(0.0))
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(12.0))
                                                 // Title + syntax badge
                                                 .child(
                                                     div()
+                                                        .w_full()
+                                                        .min_w(px(0.0))
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
                                                         .gap(px(8.0))
                                                         .child(
                                                             div()
+                                                                .min_w(px(0.0))
+                                                                .overflow_hidden()
                                                                 .text_size(px(16.0))
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
@@ -4905,27 +4922,29 @@ impl MathrixWorkspace {
                                                                 .child(entry.syntax_badge),
                                                         ),
                                                 )
-                                                // Real 2D MathView formula showcase card
+                                                // Real 2D MathView formula showcase card (auto-fitted + overflow-guarded)
                                                 .child(
                                                     div()
+                                                        .id("palette-formula-showcase")
                                                         .w_full()
-                                                        .px(px(16.0))
-                                                        .py(px(14.0))
+                                                        .min_w(px(0.0))
+                                                        .px(px(14.0))
+                                                        .py(px(12.0))
                                                         .rounded(px(12.0))
                                                         .bg(to_gpui(c.card))
                                                         .border_1()
                                                         .border_color(to_gpui(c.border))
+                                                        .overflow_x_scroll()
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .overflow_hidden()
                                                         .child(match detail_formula_box {
                                                             Some(boxed) => {
                                                                 render_math_box(boxed, theme)
                                                             }
                                                             None => div()
                                                                 .font_family(MATH_FONT_FAMILY)
-                                                                .text_size(px(21.0))
+                                                                .text_size(px(20.0))
                                                                 .text_color(to_gpui(c.text))
                                                                 .child(entry.formula_code),
                                                         }),
@@ -5411,6 +5430,7 @@ impl MathrixWorkspace {
             .absolute()
             .inset_0()
             .bg(gpui::hsla(0.0, 0.0, 0.0, 0.42))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .p(px(28.0))
             .flex()
             .items_center()
@@ -5424,6 +5444,7 @@ impl MathrixWorkspace {
                     .border_color(to_gpui(c.border))
                     .shadow_lg()
                     .overflow_hidden()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
                     .child(
@@ -5535,6 +5556,7 @@ impl MathrixWorkspace {
             .absolute()
             .inset_0()
             .bg(gpui::hsla(0.0, 0.0, 0.0, 0.36))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .p(px(28.0))
             .flex()
             .items_center()
@@ -5551,6 +5573,7 @@ impl MathrixWorkspace {
                     .border_color(to_gpui(c.border))
                     .shadow_lg()
                     .overflow_hidden()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
                     .child(
@@ -6120,6 +6143,7 @@ fn choose_default_runnable_action(classification: &Classification) -> ChipAction
             | ChipAction::Expand
             | ChipAction::Decimal
             | ChipAction::Solve { .. }
+            | ChipAction::SolveOde
             | ChipAction::PolarSlope { .. }
             | ChipAction::PlotPolar2D { .. } => return primary.action.clone(),
             _ => {}
@@ -6214,6 +6238,10 @@ fn build_request_body(
         }),
         ChipAction::Eig => Ok(RequestBody::Eval {
             input: format!("eig({canonical})"),
+            opts,
+        }),
+        ChipAction::SolveOde => Ok(RequestBody::Eval {
+            input: format!("dsolve({canonical}, y, x)"),
             opts,
         }),
         _ => Err(stub_msg.to_owned()),

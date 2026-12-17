@@ -494,15 +494,23 @@ pub(crate) const COURSES: &[CourseEntry] = &[
         dept: Department::GeometryDe,
         title_en: "Ordinary Differential Equations",
         title_tr: "Diferansiyel Denklemler",
-        topics_en: "Separable & linear ODEs, characteristic roots, DOPRI5/Radau",
-        topics_tr: "Ayrılabilir ve doğrusal ODE'ler, karakteristik kökler, sayısal çözücüler",
-        status: CourseStatus::Planned,
-        examples: &[CourseExample {
-            label_en: "Integrating factor ∫ exp(2x) dx",
-            label_tr: "İntegral çarpanı ∫ exp(2x) dx",
-            code: "integrate(exp(2*x), x)",
-            action: CourseExampleAction::Worksheet,
-        }],
+        topics_en: "Separable, logistic & linear ODEs, characteristic roots, IVPs, Dormand–Prince RK45",
+        topics_tr: "Ayrılabilir, lojistik ve doğrusal ODE'ler, karakteristik kökler, IVP, Dormand–Prince RK45",
+        status: CourseStatus::Active,
+        examples: &[
+            CourseExample {
+                label_en: "Damped oscillator y'' + 2y' + 5y = 0",
+                label_tr: "Sönümlü salınıcı y'' + 2y' + 5y = 0",
+                code: "dsolve(y'' + 2*y' + 5*y = 0, y, x, y(0) = 1, y'(0) = 1)",
+                action: CourseExampleAction::Worksheet,
+            },
+            CourseExample {
+                label_en: "Logistic RK45 dy/dx = y(1-y)",
+                label_tr: "Lojistik RK45 dy/dx = y(1-y)",
+                code: "rk45(y*(1 - y), x, y, 0, 1/3, 2)",
+                action: CourseExampleAction::Worksheet,
+            },
+        ],
     },
     CourseEntry {
         number: 21,

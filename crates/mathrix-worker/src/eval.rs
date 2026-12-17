@@ -19,6 +19,7 @@ use mathrix_ir::{
 use mathrix_linalg::{LinalgError, eval_linalg_calls};
 use mathrix_nt::{eval_nt_calls, is_top_level_factor_call};
 use mathrix_num::{Ball, Precision, Rational};
+use mathrix_ode::{OdeError, eval_ode_calls};
 use mathrix_proto::{
     AngleDto, DiagnosticDto, DomainDto, ErrorDto, ErrorKind, EvalOpts, GoalDto, MetaDto,
     PrecisionTagDto, ResultDto, SessionLogDto, SizeEstimateDto, SolutionSetKindDto, SolveDto,
@@ -162,6 +163,10 @@ pub fn run_eval(
             start,
         );
     }
+
+    // Evaluate embedded `dsolve(...)` / `rk45(...)` calls BEFORE `eval_diff_calls` so derivative
+    // terms like `diff(y, x)` inside `dsolve(...)` are preserved for the ODE solver.
+    expr = eval_ode_calls(&mut arena, &mut state.syms, expr, cancel).map_err(map_ode_error)?;
 
     let degree_calculus_hint = eval_ctx.angle == AngleMode::Degree
         && contains_calculus_directive(&arena, &state.syms, expr)
@@ -348,6 +353,10 @@ pub fn run_diff(
     )?;
 
     let var_sym = state.syms.intern(var_trimmed);
+    // Evaluate embedded `dsolve(...)` / `rk45(...)` calls BEFORE `eval_diff_calls` so derivative
+    // terms like `diff(y, x)` inside `dsolve(...)` are preserved for the ODE solver.
+    expr = eval_ode_calls(&mut arena, &mut state.syms, expr, cancel).map_err(map_ode_error)?;
+
     let degree_calculus_hint = eval_ctx.angle == AngleMode::Degree
         && (used_degree_trig_in_calculus(&arena, expr) || has_trig_of_var(&arena, expr, var_sym));
     if degree_calculus_hint {
@@ -1846,6 +1855,24 @@ fn has_asymmetric_real_domain(
         }
     }
     false
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn map_ode_error(err: OdeError) -> ErrorDto {
+    let kind = match err {
+        OdeError::Cancelled => ErrorKind::Cancelled,
+        OdeError::MaxStepsExceeded(_) => ErrorKind::Timeout,
+        OdeError::InvalidArgs(_)
+        | OdeError::Unsupported(_)
+        | OdeError::StepSizeUnderflow(_)
+        | OdeError::NonFiniteDerivative(_)
+        | OdeError::Arena(_) => ErrorKind::Domain,
+    };
+    ErrorDto {
+        kind,
+        message: err.to_string(),
+        span: None,
+    }
 }
 
 #[allow(clippy::needless_pass_by_value)]

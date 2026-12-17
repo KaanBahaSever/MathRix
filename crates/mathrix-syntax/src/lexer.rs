@@ -189,8 +189,8 @@ pub(crate) fn lex(src: &str, cfg: ParseConfig) -> Vec<Token> {
             continue;
         }
 
-        // Identifiers (Unicode XID start, including Greek letters; allows `_` and digit/subscript
-        // continuation).
+        // Identifiers (Unicode XID start, including Greek letters; allows `_`, digit/subscript
+        // continuation, and trailing derivative prime marks `'` / `′` like `y'`, `y''`).
         if ch == '_' || is_xid_start(ch) {
             i += ch.len_utf8();
             while i < len {
@@ -201,7 +201,16 @@ pub(crate) fn lex(src: &str, cfg: ParseConfig) -> Vec<Token> {
                     break;
                 }
             }
-            let ident = src[start..i].to_owned();
+            let mut ident = src[start..i].to_owned();
+            while i < len {
+                let c = src[i..].chars().next().expect("i < len");
+                if c == '\'' || c == '\u{2032}' {
+                    ident.push('\'');
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
             out.push(Token {
                 kind: TokenKind::Ident(ident),
                 span: Span::new(start as u32, i as u32),

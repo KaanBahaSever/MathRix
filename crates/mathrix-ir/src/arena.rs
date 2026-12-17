@@ -191,6 +191,10 @@ pub enum BuiltinFn {
     MatSolve,
     /// Physical SI unit conversion `convert(value, "from", "to")`.
     UnitConvert,
+    /// Symbolic ODE solver `dsolve(eq, y, x[, ic1[, ic2]])`.
+    DSolve,
+    /// Numerical Dormand–Prince RK45 ODE solver `rk45(rhs, x, y, x0, y0, x1)`.
+    Rk45,
 }
 
 impl BuiltinFn {
@@ -248,6 +252,8 @@ impl BuiltinFn {
             Self::Norm => "norm",
             Self::MatSolve => "matsolve",
             Self::UnitConvert => "convert",
+            Self::DSolve => "dsolve",
+            Self::Rk45 => "rk45",
         }
     }
 
@@ -311,6 +317,8 @@ impl BuiltinFn {
             ("norm", 1) => Some(Self::Norm),
             ("matsolve" | "linsolve", 2) => Some(Self::MatSolve),
             ("convert", 3) => Some(Self::UnitConvert),
+            ("dsolve", 3..=5) => Some(Self::DSolve),
+            ("rk45", 6) => Some(Self::Rk45),
             _ => None,
         }
     }

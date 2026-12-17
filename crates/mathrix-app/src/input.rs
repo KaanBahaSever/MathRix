@@ -11,10 +11,12 @@ use gpui::{
     Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size,
 };
-use mathrix_editor::{paint_math_box_interactive, parse_code_to_dnode};
-use mathrix_ir::DNode;
-use mathrix_mathlayout::{ColorRole, LayoutItem, MathBox, MathMetrics, layout_dnode_with_role};
-use mathrix_syntax::{DecimalMark, ParseConfig};
+use mathrix_editor::{paint_math_box_interactive, surface_ast_to_dnode};
+use mathrix_ir::{DNode, SNodeKind, SurfaceAst};
+use mathrix_mathlayout::{
+    ColorRole, LayoutItem, MathBox, MathMetrics, attach_source_spans, layout_dnode_with_role,
+};
+use mathrix_syntax::{DecimalMark, ParseConfig, parse};
 use mathrix_theme::Theme;
 
 actions!(
@@ -199,24 +201,22 @@ impl ExprInput {
         let cfg = ParseConfig {
             decimal: self.decimal_mark,
         };
-        let (mbox, visual_slots) = match parse_code_to_dnode(&self.content, &cfg) {
-            Some(dnode) => {
-                let metrics = MathMetrics::default_tex();
-                let boxed = Arc::new(layout_dnode_with_role(
-                    &dnode,
-                    20.5,
-                    &metrics,
-                    ColorRole::Ink,
-                ));
-                let text_slots: Vec<Range<usize>> = self
-                    .content
-                    .match_indices(SLOT_PLACEHOLDER)
-                    .map(|(idx, _)| idx..idx + SLOT_PLACEHOLDER.len())
-                    .collect();
-                let visual_slots = map_visual_slots(&dnode, &text_slots);
-                (Some(boxed), visual_slots)
-            }
-            None => (None, Vec::new()),
+        let parsed = parse(self.content.as_ref(), &cfg);
+        let (mbox, visual_slots) = if parsed.ast.has_errors() {
+            (None, Vec::new())
+        } else {
+            let dnode = surface_ast_to_dnode(&parsed.ast);
+            let metrics = MathMetrics::default_tex();
+            let mut raw_box = layout_dnode_with_role(&dnode, 20.5, &metrics, ColorRole::Ink);
+            attach_source_spans(&parsed.ast, &mut raw_box);
+            let boxed = Arc::new(raw_box);
+            let text_slots: Vec<Range<usize>> = self
+                .content
+                .match_indices(SLOT_PLACEHOLDER)
+                .map(|(idx, _)| idx..idx + SLOT_PLACEHOLDER.len())
+                .collect();
+            let visual_slots = map_visual_slots(&dnode, &text_slots);
+            (Some(boxed), visual_slots)
         };
 
         self.cached_2d_key = Some((self.content.to_string(), self.decimal_mark));
@@ -357,7 +357,14 @@ impl ExprInput {
     }
 
     fn on_next_slot(&mut self, _: &InputNextSlot, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if let Some(range) = find_next_slot(&self.content, self.selected_range.end) {
+        if let Some(range) = find_next_slot(&self.content, self.selected_range.end).or_else(|| {
+            find_next_arg_span(
+                &self.content,
+                self.selected_range.end,
+                self.decimal_mark,
+                false,
+            )
+        }) {
             self.selected_range = range;
             self.selection_reversed = false;
             window.notify_text_selection_changed(&self.focus_handle);
@@ -366,7 +373,16 @@ impl ExprInput {
     }
 
     fn on_prev_slot(&mut self, _: &InputPrevSlot, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if let Some(range) = find_prev_slot(&self.content, self.selected_range.start) {
+        if let Some(range) =
+            find_prev_slot(&self.content, self.selected_range.start).or_else(|| {
+                find_next_arg_span(
+                    &self.content,
+                    self.selected_range.start,
+                    self.decimal_mark,
+                    true,
+                )
+            })
+        {
             self.selected_range = range;
             self.selection_reversed = false;
             window.notify_text_selection_changed(&self.focus_handle);
@@ -654,6 +670,17 @@ impl ExprInput {
                     slot_idx += 1;
                 }
             }
+            // Map click onto the nearest spanned glyph inside the 2D formula so clicking any
+            // character places the live 2D caret directly at that character.
+            if let Some(offset) = hit_test_2d_char_offset(mbox, &self.content, lx, ly) {
+                self.is_selecting = false;
+                if event.modifiers.shift {
+                    self.select_to(offset, window, cx);
+                } else {
+                    self.move_to(offset, window, cx);
+                }
+                return;
+            }
             self.is_selecting = false;
             self.move_to(self.content.len(), window, cx);
             return;
@@ -858,8 +885,8 @@ struct Math2dPrepaint {
     math_box: Arc<MathBox>,
     theme: Theme,
     active_slot: Option<usize>,
-    has_non_slot_selection: bool,
-    selection_color: Hsla,
+    cursor_offset: usize,
+    selection_range: Option<(usize, usize)>,
 }
 
 struct InputPrepaint {
@@ -914,14 +941,15 @@ impl Element for InputTextElement {
             && let Some(mbox) = input.cached_2d_box.clone()
         {
             let active_slot = input.active_visual_slot();
-            let has_non_slot_selection = !input.selected_range.is_empty() && active_slot.is_none();
+            let selection_range = (!input.selected_range.is_empty() && active_slot.is_none())
+                .then_some((input.selected_range.start, input.selected_range.end));
             return InputPrepaint {
                 math_2d: Some(Math2dPrepaint {
                     math_box: mbox,
                     theme: input.theme.clone(),
                     active_slot,
-                    has_non_slot_selection,
-                    selection_color: input.palette.selection,
+                    cursor_offset: input.cursor_offset(),
+                    selection_range,
                 }),
                 line: None,
                 cursor: None,
@@ -1042,22 +1070,15 @@ impl Element for InputTextElement {
             let origin_y =
                 bounds.origin.y + ((bounds.size.height - px(mbox.height())) * 0.5).max(px(0.0));
             let origin = point(bounds.origin.x + px(2.0), origin_y);
-            if m2d.has_non_slot_selection {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(origin.x - px(2.0), origin.y - px(2.0)),
-                        size(px(mbox.width + 6.0), px(mbox.height() + 4.0)),
-                    ),
-                    m2d.selection_color,
-                ));
-            }
-            let show_end_caret = focus_handle.is_focused(window) && !m2d.has_non_slot_selection;
+            let show_caret = focus_handle.is_focused(window) && m2d.selection_range.is_none();
             paint_math_box_interactive(
                 &mbox,
                 Bounds::new(origin, size(px(mbox.width), px(mbox.height()))),
                 &m2d.theme,
                 m2d.active_slot,
-                show_end_caret,
+                Some(m2d.cursor_offset),
+                m2d.selection_range,
+                show_caret,
                 window,
                 cx,
             );
@@ -1256,6 +1277,145 @@ fn collect_visual_slot_indices(node: &DNode, base: usize, out: &mut Vec<usize>) 
     }
 }
 
+/// Maps a 2D box-local mouse click `(lx, ly)` to the closest UTF-8 character offset in `content`.
+fn hit_test_2d_char_offset(mbox: &MathBox, content: &str, lx: f32, ly: f32) -> Option<usize> {
+    let mut best: Option<(f32, usize)> = None;
+    for item in &mbox.items {
+        let (a, b, ix, iy_top, iw, ih) = match item {
+            LayoutItem::GlyphRun {
+                x,
+                y,
+                width,
+                font_size,
+                span: Some((a, b)),
+                ..
+            } => (
+                *a,
+                *b,
+                *x,
+                *y - *font_size * 0.85,
+                *width,
+                *font_size * 1.15,
+            ),
+            LayoutItem::SlotBox {
+                x,
+                y,
+                width,
+                height,
+                span: Some((a, b)),
+                ..
+            } => (*a, *b, *x, *y, *width, *height),
+            _ => continue,
+        };
+        let dx = if lx < ix {
+            ix - lx
+        } else if lx > ix + iw {
+            lx - (ix + iw)
+        } else {
+            0.0
+        };
+        let dy = if ly < iy_top {
+            iy_top - ly
+        } else if ly > iy_top + ih {
+            ly - (iy_top + ih)
+        } else {
+            0.0
+        };
+        let dist2 = dx * dx + dy * dy;
+        let frac = if iw <= 0.5 {
+            0.0
+        } else {
+            ((lx - ix) / iw).clamp(0.0, 1.0)
+        };
+        let raw_off = a + (((b.saturating_sub(a)) as f32) * frac).round() as usize;
+        let off = clamp_char_boundary(content, raw_off);
+        if best.is_none_or(|(prev_d2, _)| dist2 < prev_d2) {
+            best = Some((dist2, off));
+        }
+    }
+    best.map(|(_, off)| off)
+}
+
+/// Cycles through top-level structured arguments (function args, fraction num/den, power base/exp,
+/// matrix cells) via `Tab` / `Shift+Tab` even after all `□` placeholders have been filled.
+pub(crate) fn find_next_arg_span(
+    text: &str,
+    cursor_byte: usize,
+    decimal_mark: DecimalMark,
+    reverse: bool,
+) -> Option<Range<usize>> {
+    let parsed = parse(
+        text,
+        &ParseConfig {
+            decimal: decimal_mark,
+        },
+    );
+    if parsed.ast.has_errors() {
+        return None;
+    }
+    let spans = collect_top_level_arg_spans(&parsed.ast, text.len());
+    if spans.is_empty() {
+        return None;
+    }
+    if reverse {
+        spans
+            .iter()
+            .rev()
+            .find(|r| r.end <= cursor_byte)
+            .or_else(|| spans.last())
+            .cloned()
+    } else {
+        spans
+            .iter()
+            .find(|r| r.start >= cursor_byte)
+            .or_else(|| spans.first())
+            .cloned()
+    }
+}
+
+fn collect_top_level_arg_spans(ast: &SurfaceAst, max_len: usize) -> Vec<Range<usize>> {
+    let mut root = ast.root;
+    while let SNodeKind::Paren(inner) = ast.get(root).kind {
+        root = inner;
+    }
+    let push_id = |out: &mut Vec<Range<usize>>, id| {
+        let sp = ast.get(id).span;
+        let s = (sp.start as usize).min(max_len);
+        let e = (sp.end as usize).min(max_len);
+        if s < e {
+            out.push(s..e);
+        }
+    };
+    let mut out = Vec::new();
+    match &ast.get(root).kind {
+        SNodeKind::Call { args, .. } => {
+            for &a in args {
+                push_id(&mut out, a);
+            }
+        }
+        SNodeKind::Div(a, b) | SNodeKind::Pow(a, b) | SNodeKind::Rel { lhs: a, rhs: b, .. } => {
+            push_id(&mut out, *a);
+            push_id(&mut out, *b);
+        }
+        SNodeKind::Sqrt { index, radicand } => {
+            if let Some(i) = index {
+                push_id(&mut out, *i);
+            }
+            push_id(&mut out, *radicand);
+        }
+        SNodeKind::Matrix { rows } => {
+            for row in rows {
+                for &cell in row {
+                    push_id(&mut out, cell);
+                }
+            }
+        }
+        _ => {}
+    }
+    out.sort_by_key(|r| r.start);
+    out
+}
+
 /// Finds the next `□` placeholder slot at or after `from_byte`, wrapping around to the start.
 pub(crate) fn find_next_slot(text: &str, from_byte: usize) -> Option<Range<usize>> {
     let start = clamp_char_boundary(text, from_byte);
@@ -1298,5 +1458,58 @@ mod tests {
         // No slots returns None
         assert_eq!(find_next_slot("x^2 + 1", 0), None);
         assert_eq!(find_prev_slot("x^2 + 1", 3), None);
+    }
+
+    #[test]
+    fn sprint10_2d_arrow_key_editing_and_tab_argument_cycling_work_cleanly() {
+        // Simulate: insert `integrate(□, x)` -> type `cosx` -> Left, Left, Backspace, `2`, Right
+        let mut text = "integrate(\u{25A1}, x)".to_owned();
+        let slot = find_next_slot(&text, 0).expect("first slot");
+        text.replace_range(slot.clone(), "cosx");
+        assert_eq!(text, "integrate(cosx, x)");
+        let mut cursor = slot.start + "cosx".len(); // right after `cosx` (byte 14)
+
+        // Left, Left -> between `co` and `sx`
+        cursor -= 1; // `cos|x`
+        cursor -= 1; // `co|sx`
+        // Backspace -> delete `o` -> `c|sx`
+        let prev = text[..cursor].char_indices().next_back().unwrap().0;
+        text.replace_range(prev..cursor, "");
+        cursor = prev;
+        // Type `2` -> `c2|sx`
+        text.insert(cursor, '2');
+        cursor += 1;
+        // Right -> `c2s|x`
+        cursor += 1;
+        assert_eq!(text, "integrate(c2sx, x)");
+        assert_eq!(&text[cursor..=cursor], "x");
+
+        // Verify source spans attach onto the laid-out 2D MathBox for live caret rendering
+        let parsed = parse(&text, &ParseConfig::default());
+        assert!(!parsed.ast.has_errors());
+        let dnode = surface_ast_to_dnode(&parsed.ast);
+        let mut mbox =
+            layout_dnode_with_role(&dnode, 20.5, &MathMetrics::default_tex(), ColorRole::Ink);
+        attach_source_spans(&parsed.ast, &mut mbox);
+        assert!(
+            mbox.items.iter().any(|it| matches!(
+                it,
+                LayoutItem::GlyphRun {
+                    span: Some((a, b)),
+                    ..
+                } if *a <= cursor && cursor <= *b
+            )),
+            "expected a spanned GlyphRun covering cursor offset {cursor}"
+        );
+
+        // Verify Tab / Shift+Tab cycles cleanly across filled arguments (`c2sx` <-> `x`)
+        let arg1 = find_next_arg_span(&text, 0, DecimalMark::Dot, false).expect("arg1");
+        assert_eq!(&text[arg1.clone()], "c2sx");
+        let arg2 = find_next_arg_span(&text, arg1.end, DecimalMark::Dot, false).expect("arg2");
+        assert_eq!(&text[arg2.clone()], "x");
+        let wrap = find_next_arg_span(&text, arg2.end, DecimalMark::Dot, false).expect("wrap");
+        assert_eq!(wrap, arg1);
+        let back = find_next_arg_span(&text, arg2.start, DecimalMark::Dot, true).expect("back");
+        assert_eq!(back, arg1);
     }
 }

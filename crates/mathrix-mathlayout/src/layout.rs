@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use mathrix_ir::{Constant, DNode, RelOp, Sign};
+use mathrix_ir::{Constant, DNode, RelOp, SId, SNodeKind, Sign, SurfaceAst};
 use mathrix_syntax::{NumberFormat, format_decimal_str};
 
 use crate::box_model::{
@@ -243,6 +243,7 @@ pub fn to_svg(math_box: &MathBox, fg_hex: &str, op_hex: &str) -> String {
                 height,
                 stroke_width,
                 role,
+                ..
             } => {
                 let color = resolve_color(*role);
                 let px = x + pad;
@@ -286,6 +287,20 @@ fn delim_svg_path(kind: DelimKind, x: f32, y: f32, w: f32, h: f32) -> String {
             let x_l = x + w * 0.16;
             let x_r = x + w * 0.76;
             format!("M{x_l:.2} {y:.2} L{x_r:.2} {y:.2} L{x_r:.2} {y_bot:.2} L{x_l:.2} {y_bot:.2}")
+        }
+        DelimKind::LBrace => {
+            let x_r = x + w * 0.84;
+            let x_l = x + w * 0.16;
+            format!(
+                "M{x_r:.2} {y:.2} Q{x_mid:.2} {y:.2} {x_mid:.2} {y_mid:.2} L{x_l:.2} {y_mid:.2} L{x_mid:.2} {y_mid:.2} Q{x_mid:.2} {y_bot:.2} {x_r:.2} {y_bot:.2}"
+            )
+        }
+        DelimKind::RBrace => {
+            let x_l = x + w * 0.16;
+            let x_r = x + w * 0.84;
+            format!(
+                "M{x_l:.2} {y:.2} Q{x_mid:.2} {y:.2} {x_mid:.2} {y_mid:.2} L{x_r:.2} {y_mid:.2} L{x_mid:.2} {y_mid:.2} Q{x_mid:.2} {y_bot:.2} {x_l:.2} {y_bot:.2}"
+            )
         }
     }
 }
@@ -345,6 +360,7 @@ impl LayoutCtx<'_> {
                 style: font_style,
                 role,
                 text,
+                span: None,
             }],
         }
     }
@@ -591,6 +607,7 @@ impl LayoutCtx<'_> {
                     height: box_h,
                     stroke_width: stroke_w,
                     role: ColorRole::Accent,
+                    span: None,
                 }],
             };
         }
@@ -976,9 +993,9 @@ impl LayoutCtx<'_> {
             let lower_box = self.layout_node(&args[2], lim_style, 0, depth);
             let upper_box = self.layout_node(&args[3], lim_style, 0, depth);
 
-            let lim_x_top = int_w + fs * 0.04;
-            let lim_x_bot = int_w - fs * 0.06;
-            let upper_top_y = -upper_box.ascent * 0.15;
+            let lim_x_top = int_w + fs * 0.14;
+            let lim_x_bot = int_w + fs * 0.04;
+            let upper_top_y = -upper_box.ascent * 0.12;
             let lift = (-upper_top_y).max(0.0);
             let new_ascent = sign_box.ascent + lift;
 
@@ -1273,7 +1290,12 @@ impl LayoutCtx<'_> {
         let stroke_w = (fs * self.metrics.fraction_rule_thickness).max(1.1);
         let delim_w = match left {
             DelimKind::Pipe => (fs * 0.24).max(4.0),
-            DelimKind::LParen | DelimKind::RParen | DelimKind::LBracket | DelimKind::RBracket => {
+            DelimKind::LParen
+            | DelimKind::RParen
+            | DelimKind::LBracket
+            | DelimKind::RBracket
+            | DelimKind::LBrace
+            | DelimKind::RBrace => {
                 (fs * 0.34 + (delim_h - fs).max(0.0) * 0.06).clamp(fs * 0.32, fs * 0.58)
             }
         };
@@ -1483,4 +1505,214 @@ fn greek_or_ident(name: &str) -> String {
         other => other,
     }
     .to_owned()
+}
+
+/// Source-order leaf token extracted from a [`SurfaceAst`] in exact 2D visual layout order so
+/// interactive 2D editors can map any UTF-8 byte cursor/selection directly onto rendered glyphs.
+#[derive(Copy, Clone, Debug)]
+enum SpanToken {
+    Slot(usize, usize),
+    Leaf(usize, usize),
+}
+
+/// Attaches UTF-8 byte spans `(start, end)` from `ast` onto every matching [`LayoutItem::SlotBox`]
+/// and [`LayoutItem::GlyphRun`] inside `math_box` (in-place).
+pub fn attach_source_spans(ast: &SurfaceAst, math_box: &mut MathBox) {
+    let mut tokens = Vec::new();
+    collect_visual_span_tokens(ast, ast.root, &mut tokens, 0);
+
+    let mut slot_spans = tokens.iter().filter_map(|t| match *t {
+        SpanToken::Slot(a, b) => Some((a, b)),
+        SpanToken::Leaf(_, _) => None,
+    });
+    let mut leaf_spans = tokens.iter().filter_map(|t| match *t {
+        SpanToken::Leaf(a, b) => Some((a, b)),
+        SpanToken::Slot(_, _) => None,
+    });
+
+    // Pass 1: attach exact leaf and slot spans in visual emission order.
+    for item in &mut math_box.items {
+        match item {
+            LayoutItem::SlotBox { span, .. } => {
+                *span = slot_spans.next();
+            }
+            LayoutItem::GlyphRun { text, span, .. } if !is_synthetic_punctuation(text) => {
+                *span = leaf_spans.next();
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 2: interpolate operator spans between adjacent spanned runs so cursor stops cleanly
+    // around `+`, `−`, `=`, `·`, `,`, etc.
+    let n = math_box.items.len();
+    for i in 0..n {
+        let is_unspanned_glyph =
+            matches!(math_box.items[i], LayoutItem::GlyphRun { span: None, .. });
+        if !is_unspanned_glyph {
+            continue;
+        }
+        let prev_end = (0..i)
+            .rev()
+            .find_map(|j| item_span(&math_box.items[j]).map(|(_, b)| b));
+        let next_start = (i + 1..n).find_map(|j| item_span(&math_box.items[j]).map(|(a, _)| a));
+        if let (Some(pe), Some(ns)) = (prev_end, next_start)
+            && pe <= ns
+            && let LayoutItem::GlyphRun { span, .. } = &mut math_box.items[i]
+        {
+            *span = Some((pe, ns));
+        }
+    }
+}
+
+fn item_span(item: &LayoutItem) -> Option<(usize, usize)> {
+    match item {
+        LayoutItem::GlyphRun { span, .. } | LayoutItem::SlotBox { span, .. } => *span,
+        _ => None,
+    }
+}
+
+fn is_synthetic_punctuation(text: &str) -> bool {
+    matches!(
+        text,
+        "+" | "−"
+            | "-"
+            | "·"
+            | "="
+            | "≠"
+            | "<"
+            | "≤"
+            | ">"
+            | "≥"
+            | ","
+            | "d"
+            | "→"
+            | "!"
+            | "°"
+            | "…"
+            | "[]"
+    )
+}
+
+fn unwrap_surface_parens(ast: &SurfaceAst, mut id: SId) -> SId {
+    let mut hops = 0u32;
+    while hops < 32 {
+        match ast.get(id).kind {
+            SNodeKind::Paren(inner) => {
+                id = inner;
+                hops += 1;
+            }
+            _ => break,
+        }
+    }
+    id
+}
+
+fn collect_visual_span_tokens(ast: &SurfaceAst, id: SId, out: &mut Vec<SpanToken>, depth: u32) {
+    if depth >= MAX_LAYOUT_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    let node = ast.get(id);
+    let s0 = node.span.start as usize;
+    let s1 = node.span.end as usize;
+
+    match &node.kind {
+        SNodeKind::IntLit(_)
+        | SNodeKind::DecimalLit(_)
+        | SNodeKind::Const(_)
+        | SNodeKind::StrLit(_) => {
+            out.push(SpanToken::Leaf(s0, s1));
+        }
+        SNodeKind::Ident(name) => {
+            if name == "\u{25A1}" {
+                out.push(SpanToken::Slot(s0, s1));
+            } else if let Some((base, sub)) = name.split_once('_')
+                && !base.is_empty()
+                && !sub.is_empty()
+                && !sub.contains('_')
+            {
+                let mid = (s0 + base.len()).min(s1);
+                out.push(SpanToken::Leaf(s0, mid));
+                out.push(SpanToken::Leaf((mid + 1).min(s1), s1));
+            } else {
+                out.push(SpanToken::Leaf(s0, s1));
+            }
+        }
+        SNodeKind::Paren(inner)
+        | SNodeKind::Pos(inner)
+        | SNodeKind::Neg(inner)
+        | SNodeKind::Factorial(inner)
+        | SNodeKind::Degree(inner) => {
+            collect_visual_span_tokens(ast, *inner, out, next);
+        }
+        SNodeKind::Add(a, b)
+        | SNodeKind::Sub(a, b)
+        | SNodeKind::Mul(a, b)
+        | SNodeKind::ImplicitMul(a, b)
+        | SNodeKind::Rel { lhs: a, rhs: b, .. } => {
+            collect_visual_span_tokens(ast, *a, out, next);
+            collect_visual_span_tokens(ast, *b, out, next);
+        }
+        SNodeKind::Div(a, b) => {
+            collect_visual_span_tokens(ast, unwrap_surface_parens(ast, *a), out, next);
+            collect_visual_span_tokens(ast, unwrap_surface_parens(ast, *b), out, next);
+        }
+        SNodeKind::Pow(a, b) => {
+            collect_visual_span_tokens(ast, *a, out, next);
+            collect_visual_span_tokens(ast, unwrap_surface_parens(ast, *b), out, next);
+        }
+        SNodeKind::Sqrt { index, radicand } => {
+            if let Some(i) = index {
+                collect_visual_span_tokens(ast, unwrap_surface_parens(ast, *i), out, next);
+            }
+            collect_visual_span_tokens(ast, unwrap_surface_parens(ast, *radicand), out, next);
+        }
+        SNodeKind::Matrix { rows } => {
+            for row in rows {
+                for &cell in row {
+                    collect_visual_span_tokens(ast, cell, out, next);
+                }
+            }
+        }
+        SNodeKind::Call { name, args } => {
+            let lower = name.to_ascii_lowercase();
+            if lower == "sqrt" && args.len() == 1 {
+                collect_visual_span_tokens(ast, unwrap_surface_parens(ast, args[0]), out, next);
+            } else if lower == "cbrt" && args.len() == 1 {
+                // Synthetic index `3` emitted before radicand.
+                out.push(SpanToken::Leaf(s0, (s0 + 4).min(s1)));
+                collect_visual_span_tokens(ast, unwrap_surface_parens(ast, args[0]), out, next);
+            } else if lower == "nthroot" && args.len() == 2 {
+                collect_visual_span_tokens(ast, unwrap_surface_parens(ast, args[0]), out, next);
+                collect_visual_span_tokens(ast, unwrap_surface_parens(ast, args[1]), out, next);
+            } else if lower == "abs" && args.len() == 1 {
+                collect_visual_span_tokens(ast, args[0], out, next);
+            } else if lower == "list" {
+                for &a in args {
+                    collect_visual_span_tokens(ast, a, out, next);
+                }
+            } else if (lower == "integrate" || lower == "int") && args.len() == 2 {
+                collect_visual_span_tokens(ast, args[0], out, next);
+                collect_visual_span_tokens(ast, args[1], out, next);
+            } else if (lower == "integrate" || lower == "int") && args.len() == 4 {
+                for idx in [3, 2, 0, 1] {
+                    collect_visual_span_tokens(ast, args[idx], out, next);
+                }
+            } else if (lower == "limit" || lower == "lim") && (args.len() == 3 || args.len() == 4) {
+                let fn_end = (s0 + name.len()).min(s1);
+                out.push(SpanToken::Leaf(s0, fn_end));
+                for idx in [1, 2, 0] {
+                    collect_visual_span_tokens(ast, args[idx], out, next);
+                }
+            } else {
+                let fn_end = (s0 + name.len()).min(s1);
+                out.push(SpanToken::Leaf(s0, fn_end));
+                for &a in args {
+                    collect_visual_span_tokens(ast, a, out, next);
+                }
+            }
+        }
+        SNodeKind::Error(_) => out.push(SpanToken::Leaf(s0, s1)),
+    }
 }

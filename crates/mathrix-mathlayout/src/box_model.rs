@@ -47,6 +47,10 @@ pub enum DelimKind {
     LBracket,
     /// Right square bracket `]`.
     RBracket,
+    /// Left curly brace `{`.
+    LBrace,
+    /// Right curly brace `}`.
+    RBrace,
 }
 
 /// `TeX` mathematical typography style controlling script and fraction downsizing.
@@ -118,6 +122,9 @@ pub enum LayoutItem {
         role: ColorRole,
         /// UTF-8 text to paint (single variable, grouped integer, operator, or named function).
         text: String,
+        /// Optional UTF-8 byte range `(start, end)` in the source expression for interactive 2D
+        /// cursor/selection mapping.
+        span: Option<(usize, usize)>,
     },
     /// Filled axis-aligned horizontal or vertical rule (fraction vinculum, radical overbar).
     RuleRect {
@@ -181,6 +188,8 @@ pub enum LayoutItem {
         stroke_width: f32,
         /// Semantic color role.
         role: ColorRole,
+        /// Optional UTF-8 byte range `(start, end)` of this `□` slot in the source expression.
+        span: Option<(usize, usize)>,
     },
 }
 

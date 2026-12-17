@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ContentMask, Context, Corners, Edges, Font, FontStyle as GpuiFontStyle,
-    FontWeight, Hsla, PaintQuad, Pixels, SharedString, TextAlign, TextRun, Window, canvas, div,
-    fill, hsla, point, prelude::*, px, size,
+    FontWeight, Hsla, PaintQuad, PathBuilder, Pixels, SharedString, TextAlign, TextRun, Window,
+    canvas, div, fill, hsla, point, prelude::*, px, size,
 };
 use mathrix_ir::{DNode, SId, SNodeKind, Sign, SurfaceAst};
 use mathrix_mathlayout::{
@@ -313,9 +313,10 @@ fn decimal_str_to_repr(raw: &str) -> Option<DecimalRepr> {
 
 /// Paints a pre-laid-out [`MathBox`] directly into the GPUI `window` at `bounds.origin`.
 ///
-/// Every primitive is rendered with hardware antialiasing (DirectWrite `Cambria Math` /
-/// `STIX Two Math` glyphs or integer-pixel-snapped analytical `paint_quad` strokes) — zero
-/// un-antialiased `PathBuilder::stroke` paths on DX11.
+/// Every primitive uses hardware-antialiased `Cambria Math` / `STIX Two Math` glyphs (with native
+/// Unicode extensible delimiter pieces for tall parens/brackets/braces/integrals), pixel-snapped
+/// analytical `paint_quad` rules, or a smooth filled `TeX` radical polygon (`PathBuilder::fill`)
+/// meeting the overbar with zero gap — never aliased `PathBuilder::stroke`.
 pub fn paint_math_box(
     math_box: &MathBox,
     bounds: Bounds<Pixels>,
@@ -323,21 +324,26 @@ pub fn paint_math_box(
     window: &mut Window,
     cx: &mut App,
 ) {
-    paint_math_box_interactive(math_box, bounds, theme, None, false, window, cx);
+    paint_math_box_interactive(math_box, bounds, theme, None, None, None, false, window, cx);
 }
 
 /// Interactive variant of [`paint_math_box`] used by the in-place 2D math input box.
 ///
 /// - Highlights `active_slot` (`0`-based index among [`LayoutItem::SlotBox`] items) with a crisp
 ///   primary border, soft tinted fill, and live inner vertical caret.
-/// - When `show_end_caret` is `true` and no slot is active, paints a live `2px` vertical caret bar
-///   at the right edge of `math_box`.
+/// - When `selection` is `Some((s0, s1))` with `s0 < s1`, paints a subtle highlight behind every
+///   overlapping `GlyphRun` / `SlotBox` span.
+/// - When `show_caret` is `true` and no slot is active, paints a live `2px` vertical caret at the
+///   exact visual position of `cursor_offset` (falling back to the right edge of `math_box`).
+#[allow(clippy::too_many_arguments)]
 pub fn paint_math_box_interactive(
     math_box: &MathBox,
     bounds: Bounds<Pixels>,
     theme: &Theme,
     active_slot: Option<usize>,
-    show_end_caret: bool,
+    cursor_offset: Option<usize>,
+    selection: Option<(usize, usize)>,
+    show_caret: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -347,6 +353,61 @@ pub fn paint_math_box_interactive(
     let ox = bounds.origin.x;
     let oy = bounds.origin.y;
     let mut slot_counter = 0usize;
+
+    // 1. Optional character-range selection highlight painted behind glyphs.
+    if active_slot.is_none()
+        && let Some((sel_s, sel_e)) = selection
+        && sel_s < sel_e
+    {
+        let sel_bg = to_gpui(theme.colors.primary.with_alpha(0.18));
+        for item in &math_box.items {
+            match item {
+                LayoutItem::GlyphRun {
+                    x,
+                    y,
+                    width,
+                    font_size,
+                    span: Some((a, b)),
+                    ..
+                } => {
+                    let lo = sel_s.max(*a);
+                    let hi = sel_e.min(*b);
+                    if lo < hi {
+                        let span_len = (*b - *a).max(1) as f32;
+                        let f0 = (lo - *a) as f32 / span_len;
+                        let f1 = (hi - *a) as f32 / span_len;
+                        let rx = (f32::from(ox) + *x + *width * f0).round();
+                        let rw = ((*width) * (f1 - f0)).round().max(4.0);
+                        let ry = (f32::from(oy) + *y - *font_size * 0.85).round();
+                        let rh = (*font_size * 1.15).round().max(12.0);
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(rx), px(ry)), size(px(rw), px(rh))),
+                            sel_bg,
+                        ));
+                    }
+                }
+                LayoutItem::SlotBox {
+                    x,
+                    y,
+                    width,
+                    height,
+                    span: Some((a, b)),
+                    ..
+                } if sel_s < *b && sel_e > *a => {
+                    let rx = (f32::from(ox) + *x - 1.0).round();
+                    let ry = (f32::from(oy) + *y - 1.0).round();
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(rx), px(ry)),
+                            size(px(*width + 2.0), px(*height + 2.0)),
+                        ),
+                        sel_bg,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
 
     for item in &math_box.items {
         match item {
@@ -419,46 +480,27 @@ pub fn paint_math_box_interactive(
                     continue;
                 }
                 let (min_x, min_y, max_x, max_y) = points_bounds(points);
-                let bw = (max_x - min_x).max(8.0);
-                let bh = (max_y - min_y).max(16.0);
-                paint_fitted_math_glyph(
-                    "∫",
-                    f32::from(ox) + min_x,
-                    f32::from(oy) + min_y,
-                    bw,
-                    bh,
-                    1.06,
-                    false,
-                    resolve_color_role(*role, theme),
-                    window,
-                    cx,
-                );
+                let bx = f32::from(ox) + min_x;
+                let by = f32::from(oy) + min_y;
+                let bw = (max_x - min_x).max(10.0);
+                let bh = (max_y - min_y).max(18.0);
+                paint_integral_symbol(bx, by, bw, bh, resolve_color_role(*role, theme), window, cx);
             }
-            LayoutItem::RadicalPath { points, role, .. } => {
-                if points.len() < 2 {
+            LayoutItem::RadicalPath {
+                points,
+                stroke_width,
+                role,
+            } => {
+                if points.len() < 4 {
                     continue;
                 }
-                // `mathrix-mathlayout` emits `points[0..4]` for the `√` hook and a separate
-                // pixel-snapped `RuleRect` for the horizontal overbar starting at `points[3][0]`.
-                let hook_slice = if points.len() >= 4 {
-                    &points[..4]
-                } else {
-                    points.as_slice()
-                };
-                let (min_x, min_y, max_x, max_y) = points_bounds(hook_slice);
-                let bw = (max_x - min_x).max(8.0);
-                let bh = (max_y - min_y).max(12.0);
-                paint_fitted_math_glyph(
-                    "√",
-                    f32::from(ox) + min_x,
-                    f32::from(oy) + min_y,
-                    bw,
-                    bh,
-                    1.14,
-                    true,
+                paint_filled_tex_radical(
+                    ox,
+                    oy,
+                    points,
+                    *stroke_width,
                     resolve_color_role(*role, theme),
                     window,
-                    cx,
                 );
             }
             LayoutItem::StretchyDelim {
@@ -481,7 +523,7 @@ pub fn paint_math_box_interactive(
                     f32::from(oy) + *y,
                     *width,
                     *height,
-                    (*stroke_width).max(1.25),
+                    (*stroke_width).max(1.1),
                     resolve_color_role(*role, theme),
                 );
             }
@@ -537,15 +579,282 @@ pub fn paint_math_box_interactive(
         }
     }
 
-    if show_end_caret && active_slot.is_none() {
-        let caret_x = (f32::from(ox) + math_box.width + 2.0).round();
-        let caret_h = (math_box.height() - 4.0).clamp(16.0, 36.0).round();
-        let caret_y = (f32::from(oy) + (math_box.height() - caret_h) * 0.5).round();
+    // 2. Live 2D character-level caret when focused and no placeholder `□` slot is active.
+    if show_caret && active_slot.is_none() {
+        let (caret_x, caret_y, caret_h) = resolve_caret_geometry(math_box, ox, oy, cursor_offset);
         window.paint_quad(fill(
-            Bounds::new(point(px(caret_x), px(caret_y)), size(px(2.0), px(caret_h))),
+            Bounds::new(
+                point(px(caret_x.round()), px(caret_y.round())),
+                size(px(2.0), px(caret_h.round().max(14.0))),
+            ),
             to_gpui(theme.colors.primary),
         ));
     }
+}
+
+fn resolve_caret_geometry(
+    math_box: &MathBox,
+    ox: Pixels,
+    oy: Pixels,
+    cursor_offset: Option<usize>,
+) -> (f32, f32, f32) {
+    let ox_f = f32::from(ox);
+    let oy_f = f32::from(oy);
+    let fallback_h = (math_box.height() - 4.0).clamp(16.0, 34.0);
+    let fallback_y = oy_f + (math_box.height() - fallback_h) * 0.5;
+    let fallback = (ox_f + math_box.width + 2.0, fallback_y, fallback_h);
+
+    let Some(cursor) = cursor_offset else {
+        return fallback;
+    };
+
+    let mut best_inside: Option<(usize, f32, f32, f32)> = None;
+    let mut best_before: Option<(usize, f32, f32, f32)> = None;
+    let mut best_after: Option<(usize, f32, f32, f32)> = None;
+    let mut max_end = 0usize;
+
+    for item in &math_box.items {
+        let (a, b, ix, iy_top, iw, ih) = match item {
+            LayoutItem::GlyphRun {
+                x,
+                y,
+                width,
+                font_size,
+                span: Some((a, b)),
+                ..
+            } => (
+                *a,
+                *b,
+                ox_f + *x,
+                oy_f + *y - *font_size * 0.85,
+                *width,
+                (*font_size * 1.15).clamp(14.0, 32.0),
+            ),
+            LayoutItem::SlotBox {
+                x,
+                y,
+                width,
+                height,
+                span: Some((a, b)),
+                ..
+            } => (*a, *b, ox_f + *x, oy_f + *y, *width, (*height).max(14.0)),
+            _ => continue,
+        };
+        max_end = max_end.max(b);
+        if cursor >= a && cursor <= b {
+            let span_len = b.saturating_sub(a);
+            let frac = if span_len == 0 {
+                0.0
+            } else {
+                (cursor - a) as f32 / (span_len as f32)
+            };
+            let cx = ix + iw * frac;
+            if best_inside.is_none_or(|(prev_len, ..)| span_len < prev_len) {
+                best_inside = Some((span_len, cx, iy_top, ih));
+            }
+        } else if b < cursor {
+            if best_before.is_none_or(|(prev_b, ..)| b >= prev_b) {
+                best_before = Some((b, ix + iw + 1.0, iy_top, ih));
+            }
+        } else if a > cursor && best_after.is_none_or(|(prev_a, ..)| a < prev_a) {
+            best_after = Some((a, ix - 1.0, iy_top, ih));
+        }
+    }
+
+    if let Some((_, cx, cy, ch)) = best_inside {
+        return (cx, cy, ch);
+    }
+    if cursor > max_end && max_end > 0 {
+        return fallback;
+    }
+    if let Some((_, cx, cy, ch)) = best_before {
+        return (cx, cy, ch);
+    }
+    if let Some((_, cx, cy, ch)) = best_after {
+        return (cx, cy, ch);
+    }
+    fallback
+}
+
+/// Paints a smooth filled `TeX` radical check polygon (`PathBuilder::fill`) whose top-right edge
+/// meets the pixel-snapped horizontal vinculum (`RuleRect`) with zero gap and zero overhang.
+fn paint_filled_tex_radical(
+    ox: Pixels,
+    oy: Pixels,
+    points: &[[f32; 2]],
+    stroke_width: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let ox_f = f32::from(ox);
+    let oy_f = f32::from(oy);
+    let rh = stroke_width.max(1.25).round().max(1.0);
+    let oy_top = (oy_f + points[3][1] - stroke_width * 0.5).round();
+    let oy_bot = oy_top + rh;
+    let xr = (ox_f + points[3][0]).round();
+
+    let x0 = ox_f + points[0][0];
+    let y0 = oy_f + points[0][1];
+    let x1 = ox_f + points[1][0];
+    let y1 = oy_f + points[1][1];
+    let x2 = ox_f + points[2][0];
+    let y2 = (oy_f + points[2][1]).round();
+
+    let w_up = rh.max(1.35);
+    let t_down = (rh * 1.65).clamp(2.0, 4.2);
+    let t_tick = (rh * 0.85).clamp(1.0, 2.2);
+    let valley_y = (y2 - (w_up * 1.85).min((y2 - y1).max(4.0) * 0.48)).max(oy_bot + 1.0);
+
+    let mut pb = PathBuilder::fill();
+    pb.move_to(point(px(xr + 0.5), px(oy_top)));
+    pb.line_to(point(px(xr + 0.5), px(oy_bot)));
+    pb.line_to(point(px(x2 + w_up * 0.35), px(y2)));
+    pb.line_to(point(px(x2 - w_up * 0.45), px(y2)));
+    pb.line_to(point(px(x1 - t_down * 0.52), px(y1 + t_tick * 0.40)));
+    pb.line_to(point(px(x0), px(y0 + t_tick * 0.55)));
+    pb.line_to(point(px(x0), px(y0 - t_tick * 0.45)));
+    pb.line_to(point(px(x1 + t_down * 0.52), px(y1 - t_tick * 0.35)));
+    pb.line_to(point(px(x2 + w_up * 0.08), px(valley_y)));
+    pb.line_to(point(px(xr - w_up * 0.65), px(oy_top)));
+    pb.close();
+
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_integral_symbol(
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    box_h: f32,
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if box_h <= 40.0 {
+        let fs = (box_h * 0.86).clamp(18.0, 32.0);
+        paint_single_math_glyph("∫", fs, box_x, box_y, box_w, box_h, color, window, cx);
+    } else {
+        paint_extensible_pieces(
+            "\u{2320}", "\u{23AE}", "\u{2321}", None, 24.0, box_x, box_y, box_w, box_h, color,
+            window, cx,
+        );
+    }
+}
+
+fn shape_math_glyph(
+    glyph: &str,
+    font_size: f32,
+    color: Hsla,
+    window: &mut Window,
+) -> gpui::ShapedLine {
+    let font = Font {
+        family: SharedString::from(MATH_FONT_FAMILY),
+        style: GpuiFontStyle::Normal,
+        weight: FontWeight::NORMAL,
+        ..Default::default()
+    };
+    let run = TextRun {
+        len: glyph.len(),
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window.text_system().shape_line(
+        SharedString::from(glyph.to_owned()),
+        px(font_size),
+        &[run],
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_single_math_glyph(
+    glyph: &str,
+    font_size: f32,
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    box_h: f32,
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let shaped = shape_math_glyph(glyph, font_size, color, window);
+    let line_height = (shaped.ascent + shaped.descent).max(px(1.0));
+    let gx = px(box_x + box_w * 0.5) - shaped.width * 0.5;
+    let gy = px(box_y + box_h * 0.5) - line_height * 0.5;
+    let _ = shaped.paint(
+        point(gx, gy),
+        line_height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_extensible_pieces(
+    top_glyph: &str,
+    ext_glyph: &str,
+    bot_glyph: &str,
+    mid_cusp_glyph: Option<&str>,
+    piece_fs: f32,
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    box_h: f32,
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let top = shape_math_glyph(top_glyph, piece_fs, color, window);
+    let bot = shape_math_glyph(bot_glyph, piece_fs, color, window);
+    let ext = shape_math_glyph(ext_glyph, piece_fs, color, window);
+    let lh = (top.ascent + top.descent).max(px(1.0));
+    let piece_h = f32::from(lh);
+    let gx = px(box_x + box_w * 0.5) - top.width * 0.5;
+
+    let clip = Bounds::new(
+        point(px(box_x - 6.0), px(box_y)),
+        size(px(box_w + 12.0), px(box_h)),
+    );
+    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        let _ = top.paint(point(gx, px(box_y)), lh, TextAlign::Left, None, window, cx);
+        let bot_y = box_y + box_h - piece_h;
+        let _ = bot.paint(point(gx, px(bot_y)), lh, TextAlign::Left, None, window, cx);
+
+        let step = (piece_h * 0.55).max(4.0);
+        let fill_start = box_y + piece_h * 0.52;
+        let fill_end = bot_y + piece_h * 0.12;
+
+        if let Some(cusp_str) = mid_cusp_glyph {
+            let cusp = shape_math_glyph(cusp_str, piece_fs, color, window);
+            let cusp_y = box_y + (box_h - piece_h) * 0.5;
+            let mut y_cur = fill_start;
+            while y_cur < cusp_y - piece_h * 0.15 {
+                let _ = ext.paint(point(gx, px(y_cur)), lh, TextAlign::Left, None, window, cx);
+                y_cur += step;
+            }
+            let _ = cusp.paint(point(gx, px(cusp_y)), lh, TextAlign::Left, None, window, cx);
+            let mut y_lo = cusp_y + piece_h * 0.52;
+            while y_lo < fill_end {
+                let _ = ext.paint(point(gx, px(y_lo)), lh, TextAlign::Left, None, window, cx);
+                y_lo += step;
+            }
+        } else {
+            let mut y_cur = fill_start;
+            while y_cur < fill_end {
+                let _ = ext.paint(point(gx, px(y_cur)), lh, TextAlign::Left, None, window, cx);
+                y_cur += step;
+            }
+        }
+    });
 }
 
 fn points_bounds(points: &[[f32; 2]]) -> (f32, f32, f32, f32) {
@@ -560,75 +869,6 @@ fn points_bounds(points: &[[f32; 2]]) -> (f32, f32, f32, f32) {
         max_y = max_y.max(py_y);
     }
     (min_x, min_y, max_x, max_y)
-}
-
-/// Renders a single hardware-antialiased `Cambria Math` / `STIX Two Math` glyph fitted to the
-/// target bounding box `(box_x, box_y, box_w, box_h)`.
-#[allow(clippy::too_many_arguments)]
-fn paint_fitted_math_glyph(
-    glyph: &str,
-    box_x: f32,
-    box_y: f32,
-    box_w: f32,
-    box_h: f32,
-    height_scale: f32,
-    align_right: bool,
-    color: Hsla,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let font = Font {
-        family: SharedString::from(MATH_FONT_FAMILY),
-        style: GpuiFontStyle::Normal,
-        weight: FontWeight::NORMAL,
-        ..Default::default()
-    };
-    let make_run = || TextRun {
-        len: glyph.len(),
-        font: font.clone(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-
-    let init_fs = (box_h * 0.88).clamp(12.0, 128.0);
-    let probe = window.text_system().shape_line(
-        SharedString::from(glyph.to_owned()),
-        px(init_fs),
-        &[make_run()],
-        None,
-    );
-    let probe_h = f32::from(probe.ascent + probe.descent).max(1.0);
-    let target_h = box_h * height_scale;
-    let fitted_fs = (init_fs * (target_h / probe_h)).clamp(12.0, 144.0);
-    let shaped = if (fitted_fs - init_fs).abs() > 0.75 {
-        window.text_system().shape_line(
-            SharedString::from(glyph.to_owned()),
-            px(fitted_fs),
-            &[make_run()],
-            None,
-        )
-    } else {
-        probe
-    };
-
-    let line_height = (shaped.ascent + shaped.descent).max(px(1.0));
-    let gx = if align_right {
-        // Align right edge cleanly onto the radical overbar join with a tiny overlap.
-        px(box_x + box_w + 1.0) - shaped.width
-    } else {
-        px(box_x + box_w * 0.5) - shaped.width * 0.5
-    };
-    let gy = px(box_y + box_h * 0.5) - line_height * 0.5;
-    let _ = shaped.paint(
-        point(gx, gy),
-        line_height,
-        TextAlign::Left,
-        None,
-        window,
-        cx,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -647,68 +887,43 @@ fn paint_stretchy_delim(
     let top_y = y.round();
     let bot_y = (y + height).round();
     let snapped_h = (bot_y - top_y).max(sw * 2.0);
+    let base_fs = (stroke_width / 0.055).clamp(15.0, 24.0);
 
-    match kind {
-        DelimKind::Pipe => {
-            let cx_x = (x + (width - sw) * 0.5).round();
-            window.paint_quad(fill(
-                Bounds::new(point(px(cx_x), px(top_y)), size(px(sw), px(snapped_h))),
-                color,
-            ));
-        }
-        DelimKind::LParen | DelimKind::RParen => {
-            let glyph = match kind {
-                DelimKind::LParen => "(",
-                DelimKind::RParen => ")",
-                _ => unreachable!(),
-            };
-            paint_fitted_math_glyph(glyph, x, y, width, height, 1.08, false, color, window, cx);
-        }
-        DelimKind::LBracket => {
-            let left_x = (x + width * 0.24).round();
-            let tick_w = (width * 0.62).round().max(sw + 3.0);
-            // Vertical stem
-            window.paint_quad(fill(
-                Bounds::new(point(px(left_x), px(top_y)), size(px(sw), px(snapped_h))),
-                color,
-            ));
-            // Top & bottom inward ticks
-            window.paint_quad(fill(
-                Bounds::new(point(px(left_x), px(top_y)), size(px(tick_w), px(sw))),
-                color,
-            ));
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(left_x), px(top_y + snapped_h - sw)),
-                    size(px(tick_w), px(sw)),
-                ),
-                color,
-            ));
-        }
-        DelimKind::RBracket => {
-            let right_edge = (x + width * 0.76).round();
-            let stem_x = right_edge - sw;
-            let tick_w = (width * 0.62).round().max(sw + 3.0);
-            let tick_x = right_edge - tick_w;
-            // Vertical stem
-            window.paint_quad(fill(
-                Bounds::new(point(px(stem_x), px(top_y)), size(px(sw), px(snapped_h))),
-                color,
-            ));
-            // Top & bottom inward ticks
-            window.paint_quad(fill(
-                Bounds::new(point(px(tick_x), px(top_y)), size(px(tick_w), px(sw))),
-                color,
-            ));
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(tick_x), px(top_y + snapped_h - sw)),
-                    size(px(tick_w), px(sw)),
-                ),
-                color,
-            ));
-        }
+    if matches!(kind, DelimKind::Pipe) {
+        let cx_x = (x + (width - sw) * 0.5).round();
+        window.paint_quad(fill(
+            Bounds::new(point(px(cx_x), px(top_y)), size(px(sw), px(snapped_h))),
+            color,
+        ));
+        return;
     }
+
+    if height <= base_fs * 1.38 {
+        let glyph = match kind {
+            DelimKind::LParen => "(",
+            DelimKind::RParen => ")",
+            DelimKind::LBracket => "[",
+            DelimKind::RBracket => "]",
+            DelimKind::LBrace => "{",
+            DelimKind::RBrace => "}",
+            DelimKind::Pipe => unreachable!(),
+        };
+        paint_single_math_glyph(glyph, base_fs, x, y, width, height, color, window, cx);
+        return;
+    }
+
+    let (top, ext, bot, cusp) = match kind {
+        DelimKind::LParen => ("\u{239B}", "\u{239C}", "\u{239D}", None),
+        DelimKind::RParen => ("\u{239E}", "\u{239F}", "\u{23A0}", None),
+        DelimKind::LBracket => ("\u{23A1}", "\u{23A2}", "\u{23A3}", None),
+        DelimKind::RBracket => ("\u{23A4}", "\u{23A5}", "\u{23A6}", None),
+        DelimKind::LBrace => ("\u{23A7}", "\u{23AA}", "\u{23A9}", Some("\u{23A8}")),
+        DelimKind::RBrace => ("\u{23AB}", "\u{23AA}", "\u{23AD}", Some("\u{23AC}")),
+        DelimKind::Pipe => unreachable!(),
+    };
+    paint_extensible_pieces(
+        top, ext, bot, cusp, base_fs, x, y, width, height, color, window, cx,
+    );
 }
 
 /// Renders an already laid-out [`Arc<MathBox>`] as a lightweight, properly sized GPUI element
@@ -927,6 +1142,26 @@ impl MathViewCache {
         });
         self.entries.insert(key, computed.clone());
         computed
+    }
+
+    /// Lays out `src` scaled down cleanly to fit within `max_width` (down to `min_font_size`)
+    /// so wide showcase formulas in `Ctrl+K` never overflow their card bounds.
+    pub fn layout_code_fitted(
+        &mut self,
+        src: &str,
+        config: &ParseConfig,
+        max_font_size: f32,
+        min_font_size: f32,
+        max_width: f32,
+        base_role: ColorRole,
+    ) -> Option<Arc<MathBox>> {
+        let initial = self.layout_code(src, config, max_font_size, base_role)?;
+        if initial.width <= max_width || max_width <= 40.0 {
+            return Some(initial);
+        }
+        let scaled_fs =
+            (max_font_size * (max_width / initial.width)).clamp(min_font_size, max_font_size);
+        self.layout_code(src, config, scaled_fs, base_role)
     }
 
     /// Lays out (or fetches from cache) a labeled equation pair such as `x₁ = (2 − √2)`.

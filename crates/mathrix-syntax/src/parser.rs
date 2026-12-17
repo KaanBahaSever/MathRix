@@ -733,16 +733,23 @@ impl<'a> Parser<'a> {
             if tail.is_empty() || !is_shorthand_var_or_const(tail) {
                 continue;
             }
+            let prefix_end = span.start.saturating_add(prefix.len() as u32);
+            let digits_end = prefix_end.saturating_add(digits.len() as u32);
+            let tail_span = Span::new(digits_end, span.end);
             let tail_node = if let Some(c) = constant_from_ident(tail) {
-                self.push(SNodeKind::Const(c), span)
+                self.push(SNodeKind::Const(c), tail_span)
             } else {
-                self.push(SNodeKind::Ident(tail.to_owned()), span)
+                self.push(SNodeKind::Ident(tail.to_owned()), tail_span)
             };
             let arg_node = if digits.is_empty() {
                 tail_node
             } else {
-                let num_node = self.push(SNodeKind::IntLit(digits.to_owned()), span);
-                self.push(SNodeKind::ImplicitMul(num_node, tail_node), span)
+                let num_span = Span::new(prefix_end, digits_end);
+                let num_node = self.push(SNodeKind::IntLit(digits.to_owned()), num_span);
+                self.push(
+                    SNodeKind::ImplicitMul(num_node, tail_node),
+                    num_span.merge(tail_span),
+                )
             };
             return Some(if prefix == "sqrt" {
                 self.push(
@@ -927,5 +934,7 @@ fn is_known_fn_name(name: &str) -> bool {
             | "matsolve"
             | "linsolve"
             | "convert"
+            | "dsolve"
+            | "rk45"
     )
 }

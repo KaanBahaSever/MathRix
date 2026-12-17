@@ -100,10 +100,22 @@
 
 ---
 
+## Sprint 9 — Natural Shorthands, Indefinite Integral Fix, In-Place 2D Input & Hardware-AA Symbols
+- [x] **Natural Shorthands & Indefinite Integral Auto-Diff Fix (`mathrix-syntax`, `mathrix-ir`, `mathrix-classify`, `mathrix-app`):** Added joined (`cosx`, `sin2x`, `lnx`, `secx`, `cscx`), spaced (`cos x`, `sin 2x`), and prefix integral (`integral cosx`, `int x^2`) syntax; fixed 2-arg `integrate` classification so `integrate(cosx, x)` evaluates directly to `sin(x)` instead of auto-differentiating
+- [x] **In-Place Interactive 2D Math Input & Crisp Hardware-AA Rendering (`mathrix-editor`, `mathrix-app`):** Replaced the separate top preview strip with live in-place 2D editing inside the input box (`2D | Kod`/`2D | Code` toggle, clickable `□` slots, `Tab`/`Shift+Tab`), eliminated aliased DX11 `PathBuilder::stroke` calls, and enlarged neutral-ink 2D keypad buttons
+
+---
+
+## Sprint 10 — `mathrix-ode` (12th MIT Wall), Extensible 2D Typography, Live 2D Caret & Modal Polish (`v0.3` Phase 2)
+- [x] **Pure-Rust Symbolic & Numerical ODE Crate (`crates/mathrix-ode`, 12th `MIT OR Apache-2.0` Wall, `#![forbid(unsafe_code)]`):** Reusable zero-GPL crate with adaptive Dormand–Prince 5(4) FSAL `rk45` vector/scalar solver (`CancelToken` + finiteness/step-budget guards) and exact symbolic `dsolve` (1st-order separable including logistic, 1st-order linear via integrating factor, 2nd-order constant-coefficient linear with distinct real / repeated / complex-conjugate roots, plus IVPs `y(x0)=y0`, `y'(x0)=v0`); prime derivative syntax (`y'`, `y''`) wired through `mathrix-syntax`, `mathrix-ir`, `mathrix-classify`, `mathrix-worker`, CLI, MCP, `Ctrl+K` reference, and `Ctrl+D` Courses (`25+` tests)
+- [x] **2D Typography & Interactive 2D Editing Polish (`mathrix-mathlayout`, `mathrix-editor`, `mathrix-app`):** Fixed `Ctrl+K` overflow with width-fitted 2D showcase boxes (`layout_code_fitted`) + `min_w_0`/`overflow_x_scroll`; stopped modal scroll-wheel leakage across `Ctrl+K`, `Ctrl+D`, and Fullscreen Plot; attached AST source spans onto 2D boxes (`attach_source_spans`) for live character-level 2D caret/selection (`←`/`→`/`Backspace`/`Delete`/click) and post-slot `Tab` argument cycling; upgraded tall delimiters `( )`/`[ ]`/`{ }` and `∫` to uniform-weight Unicode extensible pieces and replaced the radical check with a seamless zero-gap filled TeX polygon (`PathBuilder::fill`)
+
+---
+
 ## Upcoming Milestones (Tracked in `docs/ROADMAP.md`)
-- [ ] **`v0.1` Completion:** Interactive in-place 2D `MathEditor` tree cursor/selection, full `OpSpec` registry, PDF (`krilla`) / PNG (`tiny-skia`) exporters
+- [ ] **`v0.1` Completion:** Full `OpSpec` registry, PDF (`krilla`) / PNG (`tiny-skia`) exporters
 - [ ] **`v0.2` Remainder:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits
-- [ ] **`v0.3` Remainder & `v0.3.x`:** `mathrix-ode`, `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
+- [ ] **`v0.3` Remainder & `v0.3.x`:** `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
 - [ ] **`v0.4` & `v0.4.x`:** `mathrix-structures` + `mathrix-proof` Layer 1 (`Proven`/`Refuted`/`Unknown`), Lebesgue measure, Borel/Baire, finite topologies/σ-algebras/groups, Markov, PDE grids, GPU `df64` GEMM + Freivalds
 - [ ] **`v0.5`:** Interactive Proof Notebook (Layer 2), Rubi Phase 2 compile-time rule compiler
 - [ ] **`v0.6+`:** `mathrix-lean` (external Lean 4 LSP), `mathrix-geom` (LM/DogLeg), optional PARI/GAP

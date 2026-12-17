@@ -2999,6 +2999,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathrix-ode"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-ir",
+ "mathrix-num",
+ "mathrix-syntax",
+ "thiserror",
+]
+
+[[package]]
 name = "mathrix-plot"
 version = "0.1.0-alpha.0"
 dependencies = [
@@ -3106,6 +3116,7 @@ dependencies = [
  "mathrix-linalg",
  "mathrix-nt",
  "mathrix-num",
+ "mathrix-ode",
  "mathrix-proto",
  "mathrix-rules",
  "mathrix-simplify",

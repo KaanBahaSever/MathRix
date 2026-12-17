@@ -71,7 +71,7 @@ mathrix/
     ├── mathrix-num/                   # dashu number tower + pure-Rust ball arithmetic
     ├── mathrix-eval-vm/               # f64x4 SIMD + Interval64 (next_up/next_down) plot bytecode VM
     ├── mathrix-linalg/                # [rocket] Pure-Rust exact rational + numerical LU/QR/SVD/Eigen (Sprint 8)
-    ├── mathrix-ode/                   # [rocket] DOPRI5, DOP853, Radau IIA5, BDF/ESDIRK + events
+    ├── mathrix-ode/                   # [rocket] Symbolic dsolve + Dormand-Prince RK45 adaptive solver (Sprint 10)
     ├── mathrix-units/                 # [rocket] Pure-Rust 7-dim SI units, compound parser & affine °C/°F/K (Sprint 8)
     ├── mathrix-plot/                  # [rocket] gpui-plot drawing primitives (2D/3D, TimeSeriesStream)
     ├── mathrix-gpu/                   # [rocket] wgpu compute: VRAM raster, df64 GEMM, Monte Carlo

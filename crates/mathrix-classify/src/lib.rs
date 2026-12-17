@@ -423,6 +423,7 @@ fn detect_kind(ast: &SurfaceAst, root: SId, free_vars: &[String]) -> InputKind {
                     InputKind::DefiniteIntegral
                 }
                 "limit" | "lim" if args.len() >= 3 => InputKind::ConstantExpr,
+                "dsolve" | "rk45" => InputKind::ConstantExpr,
                 "point" | "polar" | "cartesian" if args.len() == 2 => InputKind::Point2D,
                 _ if !free_vars.is_empty() => InputKind::FunctionExpr,
                 _ => InputKind::ConstantExpr,
@@ -674,11 +675,12 @@ fn contains_diff_call(ast: &SurfaceAst, root: SId) -> bool {
         match &ast.get(id).kind {
             SNodeKind::Call { name, args } => {
                 let lower = name.to_ascii_lowercase();
-                if lower == "diff" || lower == "derivative" {
+                if lower == "diff" || lower == "derivative" || name.ends_with('\'') {
                     return true;
                 }
                 stack.extend(args.iter().copied());
             }
+            SNodeKind::Ident(name) if name.ends_with('\'') => return true,
             SNodeKind::Paren(a)
             | SNodeKind::Neg(a)
             | SNodeKind::Pos(a)
