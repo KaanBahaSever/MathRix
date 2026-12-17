@@ -113,6 +113,7 @@
 ---
 
 ## Upcoming Milestones (Tracked in `docs/ROADMAP.md`)
+- [ ] **Math Rendering Overhaul (Next Priority):** Bundle a dedicated open-source OpenType Math font (`STIX Two Math` / `Latin Modern Math`, OFL) directly inside `mathrix-app`, render math symbols/radicals/delimiters/integrals via true font glyph outlines / high-DPI supersampled SVG (`tiny-skia`/`resvg`) or OpenType `MATH` `GlyphAssembly` (replacing GPUI piecewise line/Unicode assembly hacks), and render the top-bar `ℝ | ℂ` toggle with genuine mathematician Blackboard Bold glyphs from the bundled math font
 - [ ] **`v0.1` Completion:** Full `OpSpec` registry, PDF (`krilla`) / PNG (`tiny-skia`) exporters
 - [ ] **`v0.2` Remainder:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits
 - [ ] **`v0.3` Remainder & `v0.3.x`:** `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
