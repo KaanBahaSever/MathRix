@@ -546,20 +546,20 @@ fn build_chips(
                 ChipAction::Differentiate { var: var.clone() },
             )),
             vec![
-                ChipSpec::secondary(ChipId::Simplify, "chips.simplify", ChipAction::Simplify),
-                ChipSpec::secondary(ChipId::Expand, "chips.expand", ChipAction::Expand),
-                ChipSpec::secondary(
-                    ChipId::Plot2D,
-                    "chips.plot_2d",
-                    ChipAction::Plot2D { var: var.clone() },
-                ),
-                // Overflow behind `+ More`
-                ChipSpec::secondary(ChipId::Factor, "chips.factor", ChipAction::Factor),
                 ChipSpec::secondary(
                     ChipId::Integrate,
                     "chips.integral",
                     ChipAction::Integrate { var: var.clone() },
                 ),
+                ChipSpec::secondary(ChipId::Simplify, "chips.simplify", ChipAction::Simplify),
+                ChipSpec::secondary(
+                    ChipId::Plot2D,
+                    "chips.plot_2d",
+                    ChipAction::Plot2D { var: var.clone() },
+                ),
+                // Overflow behind `+ More` (keeps K10 `1 primary + <=3 secondary`)
+                ChipSpec::secondary(ChipId::Expand, "chips.expand", ChipAction::Expand),
+                ChipSpec::secondary(ChipId::Factor, "chips.factor", ChipAction::Factor),
                 ChipSpec::secondary(
                     ChipId::Limit,
                     "chips.limit",
@@ -834,7 +834,7 @@ mod tests {
         let sec_ids: Vec<ChipId> = expr.secondary.iter().map(|s| s.id).collect();
         assert_eq!(
             sec_ids,
-            vec![ChipId::Simplify, ChipId::Expand, ChipId::Plot2D]
+            vec![ChipId::Integrate, ChipId::Simplify, ChipId::Plot2D]
         );
     }
 

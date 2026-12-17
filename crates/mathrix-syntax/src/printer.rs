@@ -477,11 +477,29 @@ fn fmt_latex(node: &DNode, parent_prec: u8, out: &mut String) {
                 fmt_latex(&args[0], P_PROD, out);
                 return;
             }
+            if (name == "integrate" || name == "int") && (args.len() == 2 || args.len() == 4) {
+                out.push_str("\\int");
+                if args.len() == 4 {
+                    out.push_str("_{");
+                    fmt_latex(&args[2], 0, out);
+                    out.push_str("}^{");
+                    fmt_latex(&args[3], 0, out);
+                    out.push('}');
+                }
+                out.push(' ');
+                fmt_latex(&args[0], P_PROD, out);
+                out.push_str(" \\, d");
+                fmt_latex(&args[1], 0, out);
+                return;
+            }
             match name.as_str() {
-                "sin" | "cos" | "tan" | "exp" | "ln" | "log" => {
+                "sin" | "cos" | "tan" | "cot" | "sinh" | "cosh" | "tanh" | "exp" | "ln" | "log" => {
                     out.push('\\');
                     out.push_str(name);
                 }
+                "asin" => out.push_str("\\arcsin"),
+                "acos" => out.push_str("\\arccos"),
+                "atan" => out.push_str("\\arctan"),
                 _ => {
                     out.push_str("\\operatorname{");
                     out.push_str(name);
@@ -715,6 +733,21 @@ fn fmt_unicode(node: &DNode, parent_prec: u8, fmt: &NumberFormat, out: &mut Stri
                 }
                 out.push_str(") ");
                 fmt_unicode(&args[0], P_PROD, fmt, out);
+                return;
+            }
+            if (name == "integrate" || name == "int") && (args.len() == 2 || args.len() == 4) {
+                out.push('∫');
+                if args.len() == 4 {
+                    out.push_str("_(");
+                    fmt_unicode(&args[2], 0, fmt, out);
+                    out.push_str(")^(");
+                    fmt_unicode(&args[3], 0, fmt, out);
+                    out.push(')');
+                }
+                out.push(' ');
+                fmt_unicode(&args[0], P_PROD, fmt, out);
+                out.push_str(" d");
+                fmt_unicode(&args[1], 0, fmt, out);
                 return;
             }
             out.push_str(name);

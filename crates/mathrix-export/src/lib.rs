@@ -240,10 +240,26 @@ fn typst_node(node: &DNode, parent_prec: u8) -> String {
                         typst_node(expr, TP_PROD)
                     )
                 }
+                ("integrate" | "int", [expr, var]) => format!(
+                    "integral {} dif {}",
+                    typst_node(expr, TP_PROD),
+                    typst_node(var, 0)
+                ),
+                ("integrate" | "int", [expr, var, a, b]) => format!(
+                    "integral_({})^({}) {} dif {}",
+                    typst_node(a, 0),
+                    typst_node(b, 0),
+                    typst_node(expr, TP_PROD),
+                    typst_node(var, 0)
+                ),
+                ("asin", [x]) => format!("arcsin({})", typst_node(x, 0)),
+                ("acos", [x]) => format!("arccos({})", typst_node(x, 0)),
+                ("atan", [x]) => format!("arctan({})", typst_node(x, 0)),
                 _ => {
                     let head = match low.as_str() {
-                        "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "ln" | "log" | "exp"
-                        | "det" | "gcd" | "lcm" | "min" | "max" | "lim" => low,
+                        "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "sinh" | "cosh"
+                        | "tanh" | "ln" | "log" | "exp" | "det" | "gcd" | "lcm" | "min" | "max"
+                        | "lim" => low,
                         _ => format!(r#"op("{name}")"#),
                     };
                     let joined: Vec<String> = args.iter().map(|a| typst_node(a, 0)).collect();
@@ -441,6 +457,18 @@ fn mathml_node(node: &DNode, parent_prec: u8) -> String {
                         mathml_node(expr, TP_PROD)
                     )
                 }
+                ("integrate" | "int", [expr, var]) => format!(
+                    r#"<mrow><mo>∫</mo>{}<mspace width="0.17em"/><mi mathvariant="normal">d</mi>{}</mrow>"#,
+                    mathml_node(expr, TP_PROD),
+                    mathml_node(var, 0)
+                ),
+                ("integrate" | "int", [expr, var, a, b]) => format!(
+                    r#"<mrow><msubsup><mo>∫</mo>{}{}</msubsup>{}<mspace width="0.17em"/><mi mathvariant="normal">d</mi>{}</mrow>"#,
+                    mathml_node(a, 0),
+                    mathml_node(b, 0),
+                    mathml_node(expr, TP_PROD),
+                    mathml_node(var, 0)
+                ),
                 _ => {
                     let mut out = format!("<mrow><mi>{}</mi><mo>(</mo>", escape_xml(name));
                     for (i, a) in args.iter().enumerate() {
@@ -772,6 +800,39 @@ mod tests {
 
         let list_typ = export_expression("list(1, 2, 3, 6)", ExportFormat::Typst).unwrap();
         assert_eq!(list_typ, "[1, 2, 3, 6]");
+
+        let int_tex = export_expression("integrate(x^2, x)", ExportFormat::Latex).unwrap();
+        assert!(
+            int_tex.contains(r"\int") && int_tex.contains("dx"),
+            "unexpected LaTeX: {int_tex}"
+        );
+
+        let def_tex =
+            export_expression("integrate(sin(x), x, 0, pi)", ExportFormat::Latex).unwrap();
+        assert!(
+            def_tex.contains(r"\int_{0}^{\pi}"),
+            "unexpected def LaTeX: {def_tex}"
+        );
+
+        let def_typ =
+            export_expression("integrate(sin(x), x, 0, pi)", ExportFormat::Typst).unwrap();
+        assert!(
+            def_typ.contains("integral_(0)^(pi)") && def_typ.contains("dif x"),
+            "unexpected Typst: {def_typ}"
+        );
+
+        let def_ml =
+            export_expression("integrate(sin(x), x, 0, pi)", ExportFormat::HtmlMathMl).unwrap();
+        assert!(
+            def_ml.contains("<msubsup><mo>∫</mo>"),
+            "unexpected MathML: {def_ml}"
+        );
+
+        let def_svg = export_expression("integrate(sin(x), x, 0, pi)", ExportFormat::Svg).unwrap();
+        assert!(
+            def_svg.contains("<svg") && def_svg.contains("<path"),
+            "unexpected SVG: {def_svg}"
+        );
     }
 
     #[test]

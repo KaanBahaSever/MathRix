@@ -97,6 +97,20 @@ pub enum BuiltinFn {
     Cos,
     /// Tangent (argument in radians in `CoreIR`).
     Tan,
+    /// Cotangent `cot(x) = cos(x) / sin(x)` (argument in radians in `CoreIR`).
+    Cot,
+    /// Inverse sine `asin(x)` (principal value in `[-π/2, π/2]`).
+    Asin,
+    /// Inverse cosine `acos(x)` (principal value in `[0, π]`).
+    Acos,
+    /// Inverse tangent `atan(x)` (principal value in `(-π/2, π/2)`).
+    Atan,
+    /// Hyperbolic sine `sinh(x)`.
+    Sinh,
+    /// Hyperbolic cosine `cosh(x)`.
+    Cosh,
+    /// Hyperbolic tangent `tanh(x)`.
+    Tanh,
     /// Exponential `exp(x)`.
     Exp,
     /// Natural logarithm `ln(x)`.
@@ -113,6 +127,8 @@ pub enum BuiltinFn {
     Perm,
     /// Symbolic differentiation `diff(expr, var[, order])`.
     Diff,
+    /// Symbolic indefinite or definite integral `integrate(expr, var[, a, b])`.
+    Integrate,
     /// Symbolic limit `limit(expr, var, point[, dir])`.
     Limit,
     /// Explicit expansion request `expand(expr)`.
@@ -154,6 +170,13 @@ impl BuiltinFn {
             Self::Sin => "sin",
             Self::Cos => "cos",
             Self::Tan => "tan",
+            Self::Cot => "cot",
+            Self::Asin => "asin",
+            Self::Acos => "acos",
+            Self::Atan => "atan",
+            Self::Sinh => "sinh",
+            Self::Cosh => "cosh",
+            Self::Tanh => "tanh",
             Self::Exp => "exp",
             Self::Ln => "ln",
             Self::Log10 | Self::LogBase => "log",
@@ -161,6 +184,7 @@ impl BuiltinFn {
             Self::Comb => "comb",
             Self::Perm => "perm",
             Self::Diff => "diff",
+            Self::Integrate => "integrate",
             Self::Limit => "limit",
             Self::Expand => "expand",
             Self::Simplify => "simplify",
@@ -182,7 +206,7 @@ impl BuiltinFn {
     /// Returns `true` if this is a forward trigonometric function whose argument is an angle.
     #[inline]
     pub const fn is_forward_trig(self) -> bool {
-        matches!(self, Self::Sin | Self::Cos | Self::Tan)
+        matches!(self, Self::Sin | Self::Cos | Self::Tan | Self::Cot)
     }
 
     /// Looks up a builtin by canonical lowercase identifier and arity.
@@ -192,6 +216,13 @@ impl BuiltinFn {
             ("sin", 1) => Some(Self::Sin),
             ("cos", 1) => Some(Self::Cos),
             ("tan", 1) => Some(Self::Tan),
+            ("cot", 1) => Some(Self::Cot),
+            ("asin" | "arcsin", 1) => Some(Self::Asin),
+            ("acos" | "arccos", 1) => Some(Self::Acos),
+            ("atan" | "arctan", 1) => Some(Self::Atan),
+            ("sinh", 1) => Some(Self::Sinh),
+            ("cosh", 1) => Some(Self::Cosh),
+            ("tanh", 1) => Some(Self::Tanh),
             ("exp", 1) => Some(Self::Exp),
             ("ln", 1) => Some(Self::Ln),
             ("log" | "log10", 1) => Some(Self::Log10),
@@ -200,6 +231,7 @@ impl BuiltinFn {
             ("comb" | "ncr" | "binomial", 2) => Some(Self::Comb),
             ("perm" | "npr", 2) => Some(Self::Perm),
             ("diff", 2 | 3) => Some(Self::Diff),
+            ("integrate" | "int", 2 | 4) => Some(Self::Integrate),
             ("limit" | "lim", 3 | 4) => Some(Self::Limit),
             ("expand", 1) => Some(Self::Expand),
             ("simplify", 1) => Some(Self::Simplify),

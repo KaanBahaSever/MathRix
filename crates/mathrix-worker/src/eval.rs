@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use mathrix_calculus::{
-    diff, eval_diff_calls, eval_limit_calls, has_trig_of_var, polar_slope,
+    diff, eval_diff_calls, eval_integrate_calls, eval_limit_calls, has_trig_of_var, polar_slope,
     used_degree_trig_in_calculus,
 };
 use mathrix_ir::{
@@ -683,7 +683,8 @@ fn subscript_num(n: usize) -> String {
         .collect()
 }
 
-/// Evaluates embedded `diff(...)`, `limit(...)`, and top-level `polar_slope(r, theta)` directives.
+/// Evaluates embedded `diff(...)`, `integrate(...)`, `limit(...)`, and top-level
+/// `polar_slope(r, theta)` directives.
 fn eval_calculus_directives(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId, Interrupted> {
     if let Node::Apply(Func::User(fn_sym), args) = rcx.arena.get(expr).clone()
         && rcx.syms.name(fn_sym) == "polar_slope"
@@ -691,16 +692,18 @@ fn eval_calculus_directives(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<Ex
         && let Node::Symbol(theta_sym) = rcx.arena.get(args[1]).clone()
     {
         let r_expr = eval_diff_calls(rcx, args[0])?;
+        let r_expr = eval_integrate_calls(rcx, r_expr)?;
         let r_expr = eval_limit_calls(rcx, r_expr)?;
         return polar_slope(rcx, r_expr, theta_sym);
     }
     let after_diff = eval_diff_calls(rcx, expr)?;
-    eval_limit_calls(rcx, after_diff)
+    let after_int = eval_integrate_calls(rcx, after_diff)?;
+    eval_limit_calls(rcx, after_int)
 }
 
-/// Returns `true` if `root` contains a calculus directive (`diff(...)`, `limit(...)`, or
-/// `polar_slope(...)`) so plain degree-mode trigonometry (`sin(x)`) never triggers a false
-/// calculus warning.
+/// Returns `true` if `root` contains a calculus directive (`diff(...)`, `integrate(...)`,
+/// `limit(...)`, or `polar_slope(...)`) so plain degree-mode trigonometry (`sin(x)`) never
+/// triggers a false calculus warning.
 ///
 /// Uses an explicit worklist so arbitrarily deep DAGs can never overflow the Rust call stack.
 fn contains_calculus_directive(arena: &Arena, syms: &SymbolTable, root: ExprId) -> bool {
@@ -719,7 +722,9 @@ fn contains_calculus_directive(arena: &Arena, syms: &SymbolTable, root: ExprId) 
             }
             Node::Apply(func, args) => {
                 let is_calc = match func {
-                    Func::Builtin(BuiltinFn::Diff | BuiltinFn::Limit) => true,
+                    Func::Builtin(BuiltinFn::Diff | BuiltinFn::Integrate | BuiltinFn::Limit) => {
+                        true
+                    }
                     Func::User(s) => syms.name(*s) == "polar_slope",
                     Func::Builtin(_) => false,
                 };

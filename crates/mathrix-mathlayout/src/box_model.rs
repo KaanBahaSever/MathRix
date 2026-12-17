@@ -141,6 +141,15 @@ pub enum LayoutItem {
         /// Semantic color role.
         role: ColorRole,
     },
+    /// Smooth vector polyline for a tall publication-grade integral sign (`∫`).
+    IntegralPath {
+        /// Ordered polyline vertices `[x, y]` tracing the top hook, stem, and bottom hook.
+        points: Vec<[f32; 2]>,
+        /// Stroke width (pixels).
+        stroke_width: f32,
+        /// Semantic color role (neutral operator ink).
+        role: ColorRole,
+    },
     /// Vertically stretched delimiter (`(`, `)`, `|`, `[`, `]`) spanning `[y, y + height]`.
     StretchyDelim {
         /// Delimiter shape.
@@ -186,7 +195,7 @@ impl LayoutItem {
                 *x += dx;
                 *y += dy;
             }
-            Self::RadicalPath { points, .. } => {
+            Self::RadicalPath { points, .. } | Self::IntegralPath { points, .. } => {
                 for pt in points {
                     pt[0] += dx;
                     pt[1] += dy;
@@ -231,7 +240,7 @@ impl LayoutItem {
                 height,
                 ..
             } => [*x, *y, *x + *width, *y + *height],
-            Self::RadicalPath { points, .. } => {
+            Self::RadicalPath { points, .. } | Self::IntegralPath { points, .. } => {
                 let mut x_lo = f32::INFINITY;
                 let mut y_lo = f32::INFINITY;
                 let mut x_hi = f32::NEG_INFINITY;
@@ -336,6 +345,11 @@ impl MathBox {
                     }
                 }
                 LayoutItem::RadicalPath {
+                    points,
+                    stroke_width,
+                    ..
+                }
+                | LayoutItem::IntegralPath {
                     points,
                     stroke_width,
                     ..

@@ -359,6 +359,34 @@ pub(crate) const MATH_REFERENCE: &[MathReferenceEntry] = &[
         template: "crt(□, □, □, □)",
         example: "crt(2, 3, 3, 5)",
     },
+    MathReferenceEntry {
+        id: "integral",
+        title_en: "Indefinite Integral — ∫ f(x) dx",
+        title_tr: "Belirsiz İntegral — ∫ f(x) dx",
+        syntax_badge: "integrate(f, x)",
+        keywords: "integral belirsiz integral indefinite antiderivative ilkel ters turev türev integrate int rubi u-sub ibp kismi kısmi",
+        formula_code: "integrate(x^2, x) = x^3 / 3",
+        what_en: "Computes exact symbolic antiderivatives via Rubi Phase 1 rules: linearity, power, elementary trig/hyperbolic/inverse-trig, u-substitution, LIATE/cyclic integration by parts, and partial fractions.",
+        what_tr: "Doğrusallık, kuvvet, temel trigonometrik/hiperbolik/ters-trigonometrik kurallar, u-dönüşümü, kısmi integrasyon (LIATE/döngüsel) ve basit kesirlerle tam belirsiz integral hesaplar.",
+        usage_en: "Type integrate(expr, x) or int(expr, x). Example: integrate(x * exp(x^2), x) → exp(x²)/2.",
+        usage_tr: "integrate(ifade, x) veya int(ifade, x) yazın. Örnek: integrate(x * exp(x^2), x) → exp(x²)/2.",
+        template: "integrate(□, x)",
+        example: "integrate(x * exp(x^2), x)",
+    },
+    MathReferenceEntry {
+        id: "definite_integral",
+        title_en: "Definite & Improper Integral — ∫ₐᵇ f(x) dx",
+        title_tr: "Belirli & Genelleştirilmiş İntegral — ∫ₐᵇ f(x) dx",
+        syntax_badge: "integrate(f, x, a, b)",
+        keywords: "definite integral belirli integral genellestirilmis genelleştirilmiş improper newton leibniz alan area pole kutup inf",
+        formula_code: "integrate(1/(1 + x^2), x, 0, inf) = pi/2",
+        what_en: "Evaluates definite and improper (±∞) integrals via Newton–Leibniz and symbolic boundary limits, with mandatory interior pole detection so divergent integrals never fabricate finite values.",
+        what_tr: "Newton–Leibniz ve sembolik sınır limitleriyle belirli ve genelleştirilmiş (±∞) integralleri hesaplar; aralık içi kutup denetimiyle ıraksak integrallerde sahte sonlu sonuç üretmez.",
+        usage_en: "Type integrate(expr, x, a, b) or int(expr, x, a, b). Use inf / -inf for improper limits.",
+        usage_tr: "integrate(ifade, x, a, b) veya int(ifade, x, a, b) yazın. Sonsuz sınırlar için inf / -inf kullanın.",
+        template: "integrate(□, x, □, □)",
+        example: "integrate(1/(1 + x^2), x, 0, inf)",
+    },
 ];
 
 /// Searches [`MATH_REFERENCE`] using Turkish-aware case folding.
@@ -554,6 +582,18 @@ const ALGEBRA_KEYS: &[KeypadKey] = &[
 
 const CALCULUS_KEYS: &[KeypadKey] = &[
     KeypadKey {
+        display_code: "integrate(□, x)",
+        template: "integrate(□, x)",
+        caption_en: "Integral",
+        caption_tr: "İntegral",
+    },
+    KeypadKey {
+        display_code: "integrate(□, x, □, □)",
+        template: "integrate(□, x, □, □)",
+        caption_en: "Def. Integral",
+        caption_tr: "Belirli İnt.",
+    },
+    KeypadKey {
         display_code: "limit(□, x, □)",
         template: "limit(□, x, □)",
         caption_en: "Limit",
@@ -676,6 +716,8 @@ mod tests {
             ("modüler", "modpow"),
             ("totient", "totient"),
             ("çin kalan", "crt"),
+            ("integral", "integral"),
+            ("belirli integral", "definite_integral"),
         ];
         for (query, expected_id) in cases {
             let hits = search_math_reference(query);

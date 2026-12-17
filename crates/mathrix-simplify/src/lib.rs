@@ -255,6 +255,19 @@ pub fn eval_ball_in_domain<S: BuildHasher>(
                 Some(eval_ball_in_domain(arena, *x, env, prec, domain)?.cos(prec))
             }
             (BuiltinFn::Tan, [x]) => eval_ball_in_domain(arena, *x, env, prec, domain)?.tan(prec),
+            (BuiltinFn::Cot, [x]) => eval_ball_in_domain(arena, *x, env, prec, domain)?.cot(prec),
+            (BuiltinFn::Asin, [x]) => eval_ball_in_domain(arena, *x, env, prec, domain)?.asin(prec),
+            (BuiltinFn::Acos, [x]) => eval_ball_in_domain(arena, *x, env, prec, domain)?.acos(prec),
+            (BuiltinFn::Atan, [x]) => {
+                Some(eval_ball_in_domain(arena, *x, env, prec, domain)?.atan(prec))
+            }
+            (BuiltinFn::Sinh, [x]) => {
+                Some(eval_ball_in_domain(arena, *x, env, prec, domain)?.sinh(prec))
+            }
+            (BuiltinFn::Cosh, [x]) => {
+                Some(eval_ball_in_domain(arena, *x, env, prec, domain)?.cosh(prec))
+            }
+            (BuiltinFn::Tanh, [x]) => eval_ball_in_domain(arena, *x, env, prec, domain)?.tanh(prec),
             (BuiltinFn::Exp, [x]) => {
                 Some(eval_ball_in_domain(arena, *x, env, prec, domain)?.exp(prec))
             }

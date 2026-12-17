@@ -12,8 +12,12 @@
 //! - First-class polar tangent slope via [`polar_slope`]:
 //!   `dy/dx = (r'(θ)·sin(θ) + r(θ)·cos(θ)) / (r'(θ)·cos(θ) - r(θ)·sin(θ))`.
 
+mod integrate;
 mod limit;
 
+pub use integrate::{
+    SPRINT7_INTEGRATE_RULE_IDS, eval_integrate_calls, integrate, integrate_definite,
+};
 pub use limit::{LimitDir, SPRINT6_LIMIT_RULE_IDS, eval_limit_calls, limit};
 
 use mathrix_ir::{
@@ -803,6 +807,59 @@ fn diff_builtin(
             let cos_u = rcx.arena.apply_builtin(BuiltinFn::Cos, vec![*u])?;
             let neg_two = rcx.arena.int(-2i64)?;
             let outer = rcx.arena.pow(cos_u, neg_two)?;
+            apply_chain_step(rcx, expr, *u, outer, "calc.diff_trig", var, var_expr)
+        }
+        (BuiltinFn::Cot, [u]) => {
+            let sin_u = rcx.arena.apply_builtin(BuiltinFn::Sin, vec![*u])?;
+            let neg_two = rcx.arena.int(-2i64)?;
+            let csc2 = rcx.arena.pow(sin_u, neg_two)?;
+            let outer = rcx.arena.neg(csc2)?;
+            apply_chain_step(rcx, expr, *u, outer, "calc.diff_trig", var, var_expr)
+        }
+        (BuiltinFn::Asin, [u]) => {
+            let one = rcx.arena.int(1i64)?;
+            let two = rcx.arena.int(2i64)?;
+            let u2 = rcx.arena.pow(*u, two)?;
+            let rad = rcx.arena.sub(one, u2)?;
+            let neg_half = rcx
+                .arena
+                .rat(Rational::from_i64_pair(-1, 2).expect("-1/2"))?;
+            let outer = rcx.arena.pow(rad, neg_half)?;
+            apply_chain_step(rcx, expr, *u, outer, "calc.diff_trig", var, var_expr)
+        }
+        (BuiltinFn::Acos, [u]) => {
+            let one = rcx.arena.int(1i64)?;
+            let two = rcx.arena.int(2i64)?;
+            let u2 = rcx.arena.pow(*u, two)?;
+            let rad = rcx.arena.sub(one, u2)?;
+            let neg_half = rcx
+                .arena
+                .rat(Rational::from_i64_pair(-1, 2).expect("-1/2"))?;
+            let inv_s = rcx.arena.pow(rad, neg_half)?;
+            let outer = rcx.arena.neg(inv_s)?;
+            apply_chain_step(rcx, expr, *u, outer, "calc.diff_trig", var, var_expr)
+        }
+        (BuiltinFn::Atan, [u]) => {
+            let one = rcx.arena.int(1i64)?;
+            let two = rcx.arena.int(2i64)?;
+            let u2 = rcx.arena.pow(*u, two)?;
+            let den = rcx.arena.add(vec![one, u2])?;
+            let neg_one = rcx.arena.int(-1i64)?;
+            let outer = rcx.arena.pow(den, neg_one)?;
+            apply_chain_step(rcx, expr, *u, outer, "calc.diff_trig", var, var_expr)
+        }
+        (BuiltinFn::Sinh, [u]) => {
+            let outer = rcx.arena.apply_builtin(BuiltinFn::Cosh, vec![*u])?;
+            apply_chain_step(rcx, expr, *u, outer, "calc.diff_trig", var, var_expr)
+        }
+        (BuiltinFn::Cosh, [u]) => {
+            let outer = rcx.arena.apply_builtin(BuiltinFn::Sinh, vec![*u])?;
+            apply_chain_step(rcx, expr, *u, outer, "calc.diff_trig", var, var_expr)
+        }
+        (BuiltinFn::Tanh, [u]) => {
+            let cosh_u = rcx.arena.apply_builtin(BuiltinFn::Cosh, vec![*u])?;
+            let neg_two = rcx.arena.int(-2i64)?;
+            let outer = rcx.arena.pow(cosh_u, neg_two)?;
             apply_chain_step(rcx, expr, *u, outer, "calc.diff_trig", var, var_expr)
         }
         (BuiltinFn::Exp, [u]) => {

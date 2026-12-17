@@ -1061,6 +1061,78 @@ fn eval_builtin_limit(
                 ExtVal::Indeterminate => Ok(ExtVal::Indeterminate),
             }
         }
+        (BuiltinFn::Cot, [u]) => {
+            let c = rcx.arena.apply_builtin(BuiltinFn::Cos, vec![*u])?;
+            let s = rcx.arena.apply_builtin(BuiltinFn::Sin, vec![*u])?;
+            let ratio = rcx.arena.div(c, s)?;
+            eval_canonical(rcx, ratio, var, approach, rec_depth + 1, lhop_depth)
+        }
+        (BuiltinFn::Atan, [u]) => {
+            match eval_canonical(rcx, *u, var, approach, rec_depth + 1, lhop_depth)? {
+                ExtVal::PosInf => {
+                    let half = rcx.arena.rat(Rational::from_i64_pair(1, 2).expect("1/2"))?;
+                    let pi = rcx.arena.constant(Constant::Pi)?;
+                    Ok(ExtVal::Finite(rcx.arena.mul(vec![half, pi])?))
+                }
+                ExtVal::NegInf => {
+                    let neg_half = rcx
+                        .arena
+                        .rat(Rational::from_i64_pair(-1, 2).expect("-1/2"))?;
+                    let pi = rcx.arena.constant(Constant::Pi)?;
+                    Ok(ExtVal::Finite(rcx.arena.mul(vec![neg_half, pi])?))
+                }
+                ExtVal::Finite(v) => {
+                    let applied = rcx.arena.apply_builtin(BuiltinFn::Atan, vec![v])?;
+                    Ok(ExtVal::Finite(simplify_silent(rcx, applied)?))
+                }
+                ExtVal::Dne => Ok(ExtVal::Dne),
+                ExtVal::Indeterminate => Ok(ExtVal::Indeterminate),
+            }
+        }
+        (BuiltinFn::Asin | BuiltinFn::Acos, [u]) => {
+            match eval_canonical(rcx, *u, var, approach, rec_depth + 1, lhop_depth)? {
+                ExtVal::Finite(v) => {
+                    let applied = rcx.arena.apply_builtin(bf, vec![v])?;
+                    Ok(ExtVal::Finite(simplify_silent(rcx, applied)?))
+                }
+                _ => Ok(ExtVal::Dne),
+            }
+        }
+        (BuiltinFn::Sinh, [u]) => {
+            match eval_canonical(rcx, *u, var, approach, rec_depth + 1, lhop_depth)? {
+                ExtVal::PosInf => Ok(ExtVal::PosInf),
+                ExtVal::NegInf => Ok(ExtVal::NegInf),
+                ExtVal::Finite(v) => {
+                    let applied = rcx.arena.apply_builtin(BuiltinFn::Sinh, vec![v])?;
+                    Ok(ExtVal::Finite(simplify_silent(rcx, applied)?))
+                }
+                ExtVal::Dne => Ok(ExtVal::Dne),
+                ExtVal::Indeterminate => Ok(ExtVal::Indeterminate),
+            }
+        }
+        (BuiltinFn::Cosh, [u]) => {
+            match eval_canonical(rcx, *u, var, approach, rec_depth + 1, lhop_depth)? {
+                ExtVal::PosInf | ExtVal::NegInf => Ok(ExtVal::PosInf),
+                ExtVal::Finite(v) => {
+                    let applied = rcx.arena.apply_builtin(BuiltinFn::Cosh, vec![v])?;
+                    Ok(ExtVal::Finite(simplify_silent(rcx, applied)?))
+                }
+                ExtVal::Dne => Ok(ExtVal::Dne),
+                ExtVal::Indeterminate => Ok(ExtVal::Indeterminate),
+            }
+        }
+        (BuiltinFn::Tanh, [u]) => {
+            match eval_canonical(rcx, *u, var, approach, rec_depth + 1, lhop_depth)? {
+                ExtVal::PosInf => Ok(ExtVal::Finite(rcx.arena.int(1i64)?)),
+                ExtVal::NegInf => Ok(ExtVal::Finite(rcx.arena.int(-1i64)?)),
+                ExtVal::Finite(v) => {
+                    let applied = rcx.arena.apply_builtin(BuiltinFn::Tanh, vec![v])?;
+                    Ok(ExtVal::Finite(simplify_silent(rcx, applied)?))
+                }
+                ExtVal::Dne => Ok(ExtVal::Dne),
+                ExtVal::Indeterminate => Ok(ExtVal::Indeterminate),
+            }
+        }
         _ => Ok(ExtVal::Indeterminate),
     }
 }

@@ -8,9 +8,11 @@
 //! - Handles hidden `mathrix-app worker --stdio` before initializing GPUI so `Supervisor::start`
 //!   can spawn `current_exe() worker --stdio` cleanly without path fragility on Windows/macOS/Linux.
 
+mod courses;
 mod i18n;
 mod input;
 mod persistence;
+mod prefs;
 mod reference;
 mod theme_adapter;
 mod worker_bridge;

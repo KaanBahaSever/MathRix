@@ -84,9 +84,17 @@
 
 ---
 
+## Sprint 7 — Rubi Phase 1 Symbolic/Definite Integration, Vector 2D `∫`, `Courses` Drawer (`Ctrl+D`) & Preferences Persistence (`v0.2` Core Phase 2)
+- [x] **Rubi Phase 1 Symbolic & Definite Integral Engine (`mathrix-ir`, `mathrix-num`, `mathrix-simplify`, `mathrix-calculus/src/integrate.rs`, `mathrix-worker`):** Added `BuiltinFn::Integrate` (`integrate`/`int`, 2 or 4 args) + inverse trig / hyperbolic / `cot` builtins (`asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `cot`) with zero-`libm` arbitrary-precision `Ball` evaluators, derivatives, and limits; implemented linearity, power, reciprocal, elementary, smart `u`-substitution, LIATE & cyclic integration by parts, polynomial long division & partial fractions, improper `±inf` integrals via Sprint 6 `limit(...)`, and mandatory interior pole/singularity detection (`integrate(1/x^2, x, -1, 1) = inf`, `integrate(1/x, x, -1, 1) = undefined`); verified with 40+ tests including automatic `diff(F(x), x) == f(x)` cross-checks and EN/TR steps
+- [x] **2D Vector Integral Sign & Multi-Format Export (`mathrix-mathlayout`, `mathrix-editor`, `mathrix-syntax`, `mathrix-export`):** Added smooth 24-point neutral-ink `LayoutItem::IntegralPath` (`∫` with optional lower/upper limits + `dx`, zero blue ink) painted in `MathView` and exported cleanly to LaTeX (`\int` / `\int_{a}^{b}`), Typst (`integral` / `integral_(a)^(b)`), MathML (`<msubsup><mo>∫</mo>`), and SVG
+- [x] **`Courses / Dersler` Drawer (`Ctrl+D`) & Integral UI (`mathrix-classify`, `mathrix-app/src/courses.rs`):** Structured all 5 departments / 34 undergraduate courses from `05-curriculum-map.md` (EN/TR titles, active/planned badges, department filters, Turkish-folded search, 1-click **Try in Worksheet** / **Open in Graphing**); promoted `Integrate` chip on function expressions (preserving K10 `1 + <=3`), added `integrate(□, x)` & `integrate(□, x, □, □)` 2D keypad keys and EN/TR `Ctrl+K` reference cards
+- [x] **Atomic Local Preferences Persistence (`crates/mathrix-app/src/prefs.rs`, `ADR-0013`):** Zero-C pure-Rust `serde_json` atomic temp+rename persistence in `%LOCALAPPDATA%\MathRix\state.json` / `~/.local/share/mathrix/state.json` storing theme, dark/light mode, language, `Deg/Rad`, `ℝ/ℂ`, decimal mark, active page, and recent `.mathrix` paths with silent default fallback on missing/corrupt files
+
+---
+
 ## Upcoming Milestones (Tracked in `docs/ROADMAP.md`)
-- [ ] **`v0.1` Completion:** Interactive in-place 2D `MathEditor` tree cursor/selection, full `OpSpec` registry, PDF (`krilla`) / PNG (`tiny-skia`) exporters, app-local SQLite `state.db`
-- [ ] **`v0.2` Remainder:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits, Rubi Phase 1 integration, Courses drawer (`Ctrl+D`)
+- [ ] **`v0.1` Completion:** Interactive in-place 2D `MathEditor` tree cursor/selection, full `OpSpec` registry, PDF (`krilla`) / PNG (`tiny-skia`) exporters
+- [ ] **`v0.2` Remainder:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits
 - [ ] **`v0.3` & `v0.3.x`:** `mathrix-linalg` (`faer`), `mathrix-ode`, `mathrix-units`, `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
 - [ ] **`v0.4` & `v0.4.x`:** `mathrix-structures` + `mathrix-proof` Layer 1 (`Proven`/`Refuted`/`Unknown`), Lebesgue measure, Borel/Baire, finite topologies/σ-algebras/groups, Markov, PDE grids, GPU `df64` GEMM + Freivalds
 - [ ] **`v0.5`:** Interactive Proof Notebook (Layer 2), Rubi Phase 2 compile-time rule compiler

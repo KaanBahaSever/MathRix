@@ -44,9 +44,11 @@ use mathrix_proto::{
 use mathrix_syntax::{DecimalMark, ParseConfig, parse};
 use mathrix_theme::{GridKind, Theme, ThemeId, ThemeMode, ThemeSpec};
 
+use crate::courses::{CourseExampleAction, CourseStatus, Department, filter_courses};
 use crate::i18n::{UiLocale, fold_turkish_search};
 use crate::input::{ExprInput, InputEvent, InputPalette, SLOT_PLACEHOLDER};
 use crate::persistence::{default_worksheet_path, load_worksheet, save_worksheet_atomic};
+use crate::prefs::{AppPrefs, PrefDecimalMark, PrefPage, load_default_prefs, save_default_prefs};
 use crate::reference::{KeypadTab, MathReferenceEntry, search_math_reference};
 use crate::theme_adapter::{
     AppTheme, CODE_FONT_FAMILY, MATH_FONT_FAMILY, UI_FONT_FAMILY, card_shadow, to_gpui,
@@ -57,17 +59,20 @@ actions!(
     mathrix_workspace,
     [
         OpenCommandPalette,
+        OpenCourses,
         CancelActiveJob,
         SaveWorksheet,
         OpenWorksheet
     ]
 );
 
-/// Registers workspace-level shortcuts (`Ctrl+K`, `Ctrl+S`, `Ctrl+O`, `Esc`).
+/// Registers workspace-level shortcuts (`Ctrl+K`, `Ctrl+D`, `Ctrl+S`, `Ctrl+O`, `Esc`).
 pub(crate) fn bind_workspace_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-k", OpenCommandPalette, None),
         KeyBinding::new("cmd-k", OpenCommandPalette, None),
+        KeyBinding::new("ctrl-d", OpenCourses, None),
+        KeyBinding::new("cmd-d", OpenCourses, None),
         KeyBinding::new("ctrl-s", SaveWorksheet, None),
         KeyBinding::new("cmd-s", SaveWorksheet, None),
         KeyBinding::new("ctrl-o", OpenWorksheet, None),
@@ -300,6 +305,11 @@ pub(crate) struct MathrixWorkspace {
     palette_open: bool,
     palette_query: String,
     palette_selected_ref_id: Option<&'static str>,
+    courses_open: bool,
+    courses_input: Entity<ExprInput>,
+    courses_query: String,
+    courses_dept: Option<Department>,
+    prefs: AppPrefs,
     keypad_open: bool,
     keypad_tab: KeypadTab,
     // `.mathrix` persistence state & lossless round-trip metadata (ADR-0013)
@@ -335,7 +345,20 @@ impl Focusable for MathrixWorkspace {
 impl MathrixWorkspace {
     /// Constructs a new empty MathRix workspace focused on the bottom expression input.
     pub(crate) fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
-        let lang = LangDto::En;
+        let prefs = load_default_prefs();
+        cx.update_global::<AppTheme, _>(|t, _| t.set_spec(prefs.theme_spec()));
+        let lang = prefs.lang;
+        let angle = prefs.angle;
+        let domain = prefs.domain;
+        let decimal_setting = match prefs.decimal_mark {
+            PrefDecimalMark::Auto => DecimalSetting::Auto,
+            PrefDecimalMark::Dot => DecimalSetting::Dot,
+            PrefDecimalMark::Comma => DecimalSetting::Comma,
+        };
+        let active_page = match prefs.active_page {
+            PrefPage::Worksheet => AppPage::Worksheet,
+            PrefPage::Graphing => AppPage::Graphing,
+        };
         let locale = UiLocale::load(lang);
         let theme = cx.global::<AppTheme>().theme.clone();
         let input_palette = make_input_palette(&theme);
@@ -355,6 +378,12 @@ impl MathrixWorkspace {
             )
             .to_owned();
         let palette_input = cx.new(|cx| ExprInput::new(palette_placeholder, input_palette, cx));
+        let courses_placeholder = if lang == LangDto::Tr {
+            "34 derste ara: sayılar, analiz, integral, kriptografi, geometri…"
+        } else {
+            "Search 34 courses: number theory, analysis, integral, cryptography…"
+        };
+        let courses_input = cx.new(|cx| ExprInput::new(courses_placeholder, input_palette, cx));
         let graph_input = cx.new(|cx| {
             ExprInput::new(
                 "Add curve: sin(x), x^2 - 2, r = 1 + cos(theta)…",
@@ -365,10 +394,14 @@ impl MathrixWorkspace {
 
         let plot_theme = theme.clone();
         let init_plot_labels = build_plot_labels(&locale);
+        let plot_angle = match angle {
+            AngleDto::Deg => AngleMode::Degree,
+            AngleDto::Rad => AngleMode::Radian,
+        };
         let graph_plot_view = cx.new(|cx| {
             let mut pv = PlotView::new(plot_theme);
             pv.set_show_header(false, cx);
-            pv.set_angle_mode(AngleMode::Degree, cx);
+            pv.set_angle_mode(plot_angle, cx);
             pv.set_labels(init_plot_labels, cx);
             pv.set_series(&[], cx);
             pv
@@ -376,6 +409,7 @@ impl MathrixWorkspace {
 
         let sub_input = cx.subscribe_in(&input, window, Self::on_input_event);
         let sub_palette = cx.subscribe_in(&palette_input, window, Self::on_palette_input_event);
+        let sub_courses = cx.subscribe_in(&courses_input, window, Self::on_courses_input_event);
         let sub_graph_input = cx.subscribe_in(&graph_input, window, Self::on_graph_input_event);
         let sub_plot = cx.subscribe(&graph_plot_view, Self::on_plot_view_event);
 
@@ -386,26 +420,37 @@ impl MathrixWorkspace {
             scroll_handle: ScrollHandle::new(),
             brand_icon,
             math_cache: RefCell::new(MathViewCache::new()),
-            active_page: AppPage::Worksheet,
+            active_page,
             input,
             palette_input,
             graph_input,
             graph_plot_view,
             graph_studio: GraphStudioState::new(),
             fullscreen_plot: None,
-            _subscriptions: vec![sub_input, sub_palette, sub_graph_input, sub_plot],
+            _subscriptions: vec![
+                sub_input,
+                sub_palette,
+                sub_courses,
+                sub_graph_input,
+                sub_plot,
+            ],
             bridge: WorkerBridge::new(),
             cells: Vec::new(),
             next_cell_id: 1,
-            domain: DomainDto::Real,
-            angle: AngleDto::Deg,
+            domain,
+            angle,
             output_format: OutputFormat::Dual,
-            decimal_setting: DecimalSetting::Auto,
+            decimal_setting,
             lang,
             locale,
             palette_open: false,
             palette_query: String::new(),
             palette_selected_ref_id: None,
+            courses_open: false,
+            courses_input,
+            courses_query: String::new(),
+            courses_dept: None,
+            prefs,
             keypad_open: false,
             keypad_tab: KeypadTab::Basic,
             current_file: None,
@@ -634,6 +679,65 @@ impl MathrixWorkspace {
         self.toggle_palette(window, cx);
     }
 
+    fn on_open_courses(
+        &mut self,
+        _: &OpenCourses,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.toggle_courses(window, cx);
+    }
+
+    fn on_courses_input_event(
+        &mut self,
+        _: &Entity<ExprInput>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match event {
+            InputEvent::Changed(text) => {
+                self.courses_query.clone_from(text);
+                cx.notify();
+            }
+            InputEvent::Submit(_) => {
+                if let Some(first) = filter_courses(self.courses_dept, &self.courses_query).first()
+                    && let Some(ex) = first.examples.first()
+                {
+                    self.run_course_example(ex.code, ex.action, window, cx);
+                }
+            }
+            InputEvent::Cancel => {
+                self.courses_open = false;
+                window.focus(&self.input.focus_handle(cx), cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn persist_prefs(&mut self, cx: &Context<'_, Self>) {
+        self.prefs
+            .set_theme_spec(cx.global::<AppTheme>().theme.spec());
+        self.prefs.lang = self.lang;
+        self.prefs.angle = self.angle;
+        self.prefs.domain = self.domain;
+        self.prefs.decimal_mark = match self.decimal_setting {
+            DecimalSetting::Auto => PrefDecimalMark::Auto,
+            DecimalSetting::Dot => PrefDecimalMark::Dot,
+            DecimalSetting::Comma => PrefDecimalMark::Comma,
+        };
+        self.prefs.active_page = match self.active_page {
+            AppPage::Worksheet => PrefPage::Worksheet,
+            AppPage::Graphing => PrefPage::Graphing,
+        };
+        let snapshot = self.prefs.clone();
+        cx.background_executor()
+            .spawn(async move {
+                save_default_prefs(&snapshot);
+            })
+            .detach();
+    }
+
     fn on_cancel_action(
         &mut self,
         _: &CancelActiveJob,
@@ -777,6 +881,8 @@ impl MathrixWorkspace {
                 match res {
                     Ok(()) => {
                         ws.current_file = Some(target.clone());
+                        ws.prefs.record_recent_worksheet(&target);
+                        ws.persist_prefs(cx);
                         let tpl = ws.locale.get("file.saved_path", "Saved to {path}");
                         ws.status_banner =
                             Some(tpl.replace("{path}", &target.display().to_string()));
@@ -816,6 +922,8 @@ impl MathrixWorkspace {
                 match res {
                     Ok(parsed) => {
                         ws.current_file = Some(path_owned.clone());
+                        ws.prefs.record_recent_worksheet(&path_owned);
+                        ws.persist_prefs(cx);
                         ws.read_only_doc = parsed.read_only;
                         ws.doc_title = parsed.doc.title;
                         ws.doc_definitions = parsed.doc.definitions;
@@ -1266,6 +1374,7 @@ impl MathrixWorkspace {
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.palette_open = !self.palette_open;
         if self.palette_open {
+            self.courses_open = false;
             self.palette_query.clear();
             self.palette_selected_ref_id = None;
             self.palette_input.update(cx, |inp, cx| {
@@ -1274,6 +1383,58 @@ impl MathrixWorkspace {
             window.focus(&self.palette_input.focus_handle(cx), cx);
         } else {
             window.focus(&self.input.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_courses(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.courses_open = !self.courses_open;
+        if self.courses_open {
+            self.palette_open = false;
+            self.courses_query.clear();
+            self.courses_input.update(cx, |inp, cx| {
+                inp.clear(window, cx);
+            });
+            window.focus(&self.courses_input.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.input.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn run_course_example(
+        &mut self,
+        code: &str,
+        action: CourseExampleAction,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.courses_open = false;
+        match action {
+            CourseExampleAction::Worksheet => {
+                self.active_page = AppPage::Worksheet;
+                self.persist_prefs(cx);
+                self.submit_expression(code, window, cx);
+                window.focus(&self.input.focus_handle(cx), cx);
+            }
+            CourseExampleAction::Graph2D => {
+                let cfg = PlotConfigDto {
+                    kind: SceneKind::Curve2D,
+                    expr: code.to_owned(),
+                    ..PlotConfigDto::default()
+                };
+                self.open_in_graphing(&cfg, Vec::new(), cx);
+                self.persist_prefs(cx);
+            }
+            CourseExampleAction::GraphPolar => {
+                let cfg = PlotConfigDto {
+                    kind: SceneKind::Polar2D,
+                    expr: code.to_owned(),
+                    ..PlotConfigDto::default()
+                };
+                self.open_in_graphing(&cfg, Vec::new(), cx);
+                self.persist_prefs(cx);
+            }
         }
         cx.notify();
     }
@@ -1307,6 +1468,12 @@ impl MathrixWorkspace {
     fn cancel_or_close(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.fullscreen_plot.is_some() {
             self.fullscreen_plot = None;
+            window.focus(&self.input.focus_handle(cx), cx);
+            cx.notify();
+            return;
+        }
+        if self.courses_open {
+            self.courses_open = false;
             window.focus(&self.input.focus_handle(cx), cx);
             cx.notify();
             return;
@@ -1357,6 +1524,14 @@ impl MathrixWorkspace {
         self.palette_input.update(cx, |inp, cx| {
             inp.set_appearance(pal, pal_placeholder, cx);
         });
+        let courses_placeholder = if self.lang == LangDto::Tr {
+            "34 derste ara: sayılar, analiz, integral, kriptografi, geometri…"
+        } else {
+            "Search 34 courses: number theory, analysis, integral, cryptography…"
+        };
+        self.courses_input.update(cx, |inp, cx| {
+            inp.set_appearance(pal, courses_placeholder, cx);
+        });
         self.graph_input.update(cx, |inp, cx| {
             inp.set_appearance(pal, graph_placeholder, cx);
         });
@@ -1397,6 +1572,7 @@ impl MathrixWorkspace {
             DomainDto::Real => DomainDto::Complex,
             DomainDto::Complex => DomainDto::Real,
         };
+        self.persist_prefs(cx);
         cx.notify();
     }
 
@@ -1406,12 +1582,14 @@ impl MathrixWorkspace {
             AngleDto::Rad => AngleDto::Deg,
         };
         self.sync_plot_angle(cx);
+        self.persist_prefs(cx);
         cx.notify();
     }
 
     fn switch_to_radians_and_rerun(&mut self, cell_id: u64, cx: &mut Context<'_, Self>) {
         self.angle = AngleDto::Rad;
         self.sync_plot_angle(cx);
+        self.persist_prefs(cx);
         let action = self
             .cells
             .iter()
@@ -1428,18 +1606,21 @@ impl MathrixWorkspace {
         };
         self.locale = UiLocale::load(self.lang);
         self.sync_input_appearances(cx);
+        self.persist_prefs(cx);
         cx.notify();
     }
 
     fn cycle_theme(&mut self, cx: &mut Context<'_, Self>) {
         cx.update_global::<AppTheme, _>(|t, _| t.cycle_next());
         self.sync_input_appearances(cx);
+        self.persist_prefs(cx);
         cx.notify();
     }
 
     fn set_theme(&mut self, spec: ThemeSpec, cx: &mut Context<'_, Self>) {
         cx.update_global::<AppTheme, _>(|t, _| t.set_spec(spec));
         self.sync_input_appearances(cx);
+        self.persist_prefs(cx);
         cx.notify();
     }
 
@@ -1918,6 +2099,15 @@ impl MathrixWorkspace {
             },
             PaletteItem {
                 title: if is_tr {
+                    "Dersler & Müfredat Kataloğu (34 Ders)".to_owned()
+                } else {
+                    "Courses & Curriculum Catalog (34 Courses)".to_owned()
+                },
+                hint: "Ctrl+D".to_owned(),
+                cmd: PaletteCmd::OpenCourses,
+            },
+            PaletteItem {
+                title: if is_tr {
                     "Açı modunu değiştir (Derece / Radyan)".to_owned()
                 } else {
                     "Toggle Angle Mode (Deg / Rad)".to_owned()
@@ -2077,6 +2267,10 @@ impl MathrixWorkspace {
                     ..PlotConfigDto::default()
                 };
                 self.open_in_graphing(&cfg, Vec::new(), cx);
+            }
+            PaletteCmd::OpenCourses => {
+                self.toggle_courses(window, cx);
+                return;
             }
             PaletteCmd::SaveWorksheet => self.save_worksheet(cx),
             PaletteCmd::OpenWorksheet => {
@@ -2256,6 +2450,7 @@ impl MathrixWorkspace {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.active_page = AppPage::Worksheet;
+                                        this.persist_prefs(cx);
                                         let h = this.input.focus_handle(cx);
                                         window.focus(&h, cx);
                                         cx.notify();
@@ -2268,6 +2463,7 @@ impl MathrixWorkspace {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.active_page = AppPage::Graphing;
+                                        this.persist_prefs(cx);
                                         let h = this.graph_input.focus_handle(cx);
                                         window.focus(&h, cx);
                                         cx.notify();
@@ -5286,6 +5482,297 @@ impl MathrixWorkspace {
                     ),
             )
     }
+
+    /// On-demand `Courses / Dersler` curriculum catalog modal (`Ctrl+D` or `Ctrl+K → Courses`),
+    /// surfacing all 5 departments / 34 undergraduate courses without cluttering the top bar.
+    fn render_courses_modal(&self, theme: &Theme, cx: &mut Context<'_, Self>) -> gpui::Div {
+        let c = theme.colors;
+        let is_tr = self.lang == LangDto::Tr;
+        let header_title = if is_tr {
+            "Dersler · 5 Bölüm, 34 Lisans Matematik Dersi"
+        } else {
+            "Courses · 5 Departments, 34 Undergraduate Courses"
+        };
+        let all_lbl = if is_tr { "Tümü (34)" } else { "All (34)" };
+        let close_lbl = if is_tr { "Kapat (Esc)" } else { "Close (Esc)" };
+        let matches = filter_courses(self.courses_dept, &self.courses_query);
+        let active_dept = self.courses_dept;
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.36))
+            .p(px(28.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(900.0))
+                    .max_w_full()
+                    .h(px(640.0))
+                    .max_h_full()
+                    .rounded(px(theme.radii.panel))
+                    .bg(to_gpui(c.card))
+                    .border_1()
+                    .border_color(to_gpui(c.border))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(18.0))
+                            .py(px(12.0))
+                            .border_b_1()
+                            .border_color(to_gpui(c.border))
+                            .bg(to_gpui(c.sidebar))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(to_gpui(c.text))
+                                    .child(header_title),
+                            )
+                            .child(
+                                div()
+                                    .id("courses-close")
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(8.0))
+                                    .bg(to_gpui(c.card))
+                                    .border_1()
+                                    .border_color(to_gpui(c.border))
+                                    .text_size(px(12.0))
+                                    .text_color(to_gpui(c.muted))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.courses_open = false;
+                                        window.focus(&this.input.focus_handle(cx), cx);
+                                        cx.notify();
+                                    }))
+                                    .child(close_lbl),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(18.0))
+                            .py(px(12.0))
+                            .border_b_1()
+                            .border_color(to_gpui(c.border))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(self.courses_input.clone())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("course-dept-all")
+                                            .cursor_pointer()
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(999.0))
+                                            .bg(to_gpui(if active_dept.is_none() {
+                                                c.chip_primary_bg
+                                            } else {
+                                                c.bg
+                                            }))
+                                            .border_1()
+                                            .border_color(to_gpui(c.border))
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(to_gpui(if active_dept.is_none() {
+                                                c.chip_primary_text
+                                            } else {
+                                                c.muted
+                                            }))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.courses_dept = None;
+                                                cx.notify();
+                                            }))
+                                            .child(all_lbl),
+                                    )
+                                    .children(Department::ALL.into_iter().enumerate().map(
+                                        |(idx, dept)| {
+                                            let selected = active_dept == Some(dept);
+                                            div()
+                                                .id(("course-dept", idx))
+                                                .cursor_pointer()
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(999.0))
+                                                .bg(to_gpui(if selected {
+                                                    c.chip_primary_bg
+                                                } else {
+                                                    c.bg
+                                                }))
+                                                .border_1()
+                                                .border_color(to_gpui(c.border))
+                                                .text_size(px(12.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(to_gpui(if selected {
+                                                    c.chip_primary_text
+                                                } else {
+                                                    c.muted
+                                                }))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.courses_dept = Some(dept);
+                                                    cx.notify();
+                                                }))
+                                                .child(dept.label(self.lang))
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("courses-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .p(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .children(matches.into_iter().map(|course| {
+                                let is_active = course.status == CourseStatus::Active;
+                                div()
+                                    .p(px(14.0))
+                                    .rounded(px(theme.radii.card))
+                                    .bg(to_gpui(c.bg))
+                                    .border_1()
+                                    .border_color(to_gpui(c.border))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .font_family(CODE_FONT_FAMILY)
+                                                            .text_color(to_gpui(c.muted))
+                                                            .child(format!(
+                                                                "#{:02}",
+                                                                course.number
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(14.0))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(to_gpui(c.text))
+                                                            .child(course.title(self.lang)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(to_gpui(if is_active {
+                                                        c.chip_primary_bg
+                                                    } else {
+                                                        c.card
+                                                    }))
+                                                    .border_1()
+                                                    .border_color(to_gpui(c.border))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(to_gpui(if is_active {
+                                                        c.chip_primary_text
+                                                    } else {
+                                                        c.muted
+                                                    }))
+                                                    .child(course.status.badge(self.lang)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(to_gpui(c.muted))
+                                            .child(course.topics(self.lang)),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(2.0))
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .children(course.examples.iter().enumerate().map(
+                                                |(e_idx, ex)| {
+                                                    let code = ex.code;
+                                                    let action = ex.action;
+                                                    let btn_tag = match (action, is_tr) {
+                                                        (CourseExampleAction::Worksheet, true) => {
+                                                            "Defterde Dene"
+                                                        }
+                                                        (CourseExampleAction::Worksheet, false) => {
+                                                            "Try in Worksheet"
+                                                        }
+                                                        (_, true) => "Grafikte Aç",
+                                                        (_, false) => "Open in Graphing",
+                                                    };
+                                                    div()
+                                                        .id((
+                                                            "course-ex",
+                                                            (usize::from(course.number) << 4)
+                                                                | e_idx,
+                                                        ))
+                                                        .cursor_pointer()
+                                                        .px(px(10.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(to_gpui(c.card))
+                                                        .border_1()
+                                                        .border_color(to_gpui(c.border))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.run_course_example(
+                                                                    code, action, window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(to_gpui(c.text))
+                                                                .child(ex.label(self.lang)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(to_gpui(c.muted))
+                                                                .child(format!("· {btn_tag}")),
+                                                        )
+                                                },
+                                            )),
+                                    )
+                            })),
+                    ),
+            )
+    }
 }
 
 impl Render for MathrixWorkspace {
@@ -5316,6 +5803,7 @@ impl Render for MathrixWorkspace {
             .text_color(to_gpui(c.text))
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_open_palette))
+            .on_action(cx.listener(Self::on_open_courses))
             .on_action(cx.listener(Self::on_cancel_action))
             .on_action(cx.listener(Self::on_save_worksheet))
             .on_action(cx.listener(Self::on_open_worksheet))
@@ -5393,6 +5881,9 @@ impl Render for MathrixWorkspace {
             .when_some(fs_overlay, |root, overlay| {
                 root.child(self.render_fullscreen_plot_modal(&overlay, &theme, cx))
             })
+            .when(self.courses_open, |root| {
+                root.child(self.render_courses_modal(&theme, cx))
+            })
             .when(self.palette_open, |root| {
                 root.child(self.render_command_palette(&theme, cx))
             })
@@ -5410,6 +5901,7 @@ struct PaletteItem {
 enum PaletteCmd {
     RunExpr(String),
     PlotExpr(SceneKind, String),
+    OpenCourses,
     SaveWorksheet,
     OpenWorksheet,
     CopyLastExport(ExportFormat),
@@ -5635,6 +6127,10 @@ fn build_request_body(
         ChipAction::Differentiate { var } => Ok(RequestBody::Diff {
             input: canonical.to_owned(),
             var: var.clone(),
+            opts,
+        }),
+        ChipAction::Integrate { var } => Ok(RequestBody::Eval {
+            input: format!("integrate({canonical}, {var})"),
             opts,
         }),
         ChipAction::Solve { var } => Ok(RequestBody::Solve {

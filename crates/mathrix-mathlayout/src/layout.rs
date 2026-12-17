@@ -198,6 +198,11 @@ pub fn to_svg(math_box: &MathBox, fg_hex: &str, op_hex: &str) -> String {
                 points,
                 stroke_width,
                 role,
+            }
+            | LayoutItem::IntegralPath {
+                points,
+                stroke_width,
+                role,
             } => {
                 if points.len() >= 2 {
                     let color = resolve_color(*role);
@@ -882,6 +887,136 @@ impl LayoutCtx<'_> {
         }
     }
 
+    /// Lays out indefinite `∫ f(x) dx` or definite `∫_a^b f(x) dx` with a smooth tall vector `∫`
+    /// rendered strictly in neutral operator ink (`ColorRole::Operator`).
+    fn layout_integral(&self, args: &[DNode], style: MathStyle, depth: u32) -> MathBox {
+        let fs = self.style_fs(style);
+        let body_raw = self.layout_node(&args[0], style, P_PROD, depth);
+        let body = if matches!(args[0], DNode::Sum(_)) {
+            self.wrap_delims(body_raw, DelimKind::LParen, DelimKind::RParen, style)
+        } else {
+            body_raw
+        };
+        let var_box = self.layout_node(&args[1], style, 0, depth);
+        let d_box = self.glyph("d", style, FontStyle::Roman, self.base_role);
+
+        // Tall balanced integral sign centered around the mathematical axis.
+        let axis = fs * self.metrics.axis_height;
+        let min_h = fs * 1.95;
+        let target_h = (body.height() + fs * 0.45).max(min_h);
+        let half_h = target_h * 0.5;
+        let int_ascent = (axis + half_h).max(body.ascent + fs * 0.2);
+        let int_descent = (half_h - axis).max(body.descent + fs * 0.2);
+        let int_h = int_ascent + int_descent;
+        let int_w = (fs * 0.56).max(10.0);
+        let stroke_w = (fs * 0.085).clamp(1.4, 2.6);
+
+        // Smooth 24-segment vector S-curve for `∫`: top hook curls right, diagonal stem, bottom hook curls left.
+        let x0 = int_w * 0.08;
+        let x1 = int_w * 0.92;
+        let y_top = stroke_w * 0.6;
+        let y_bot = int_h - stroke_w * 0.6;
+        let hook_h = (int_h * 0.14).clamp(4.0, fs * 0.38);
+
+        let mut pts = Vec::with_capacity(25);
+        // Top hook (6 points curling right-to-center)
+        for i in 0..=6 {
+            let t = i as f32 / 6.0;
+            let angle = std::f32::consts::PI * (0.12 + 0.88 * t);
+            let cx = int_w * 0.68;
+            let rx = x1 - cx;
+            let px = cx + rx * angle.cos();
+            let py = y_top + hook_h * (1.0 - angle.sin());
+            pts.push([px, py]);
+        }
+        // Main gently slanted stem (11 points)
+        let stem_top_x = pts.last().map_or(int_w * 0.56, |p| p[0]);
+        let stem_top_y = pts.last().map_or(y_top + hook_h, |p| p[1]);
+        let stem_bot_x = int_w * 0.44;
+        let stem_bot_y = y_bot - hook_h;
+        for i in 1..=10 {
+            let t = i as f32 / 10.0;
+            let px = stem_top_x + (stem_bot_x - stem_top_x) * t;
+            let py = stem_top_y + (stem_bot_y - stem_top_y) * t;
+            pts.push([px, py]);
+        }
+        // Bottom hook (6 points curling center-to-left)
+        for i in 1..=6 {
+            let t = i as f32 / 6.0;
+            let angle = std::f32::consts::PI * (0.88 * t);
+            let cx = int_w * 0.30;
+            let rx = stem_bot_x - cx;
+            let px = cx + rx * angle.cos().clamp(-1.0, 1.0);
+            let py = (y_bot - hook_h) + hook_h * angle.sin();
+            pts.push([px.max(x0), py.min(y_bot)]);
+        }
+
+        let mut sign_box = MathBox {
+            width: int_w,
+            ascent: int_ascent,
+            descent: int_descent,
+            items: vec![LayoutItem::IntegralPath {
+                points: pts,
+                stroke_width: stroke_w,
+                role: ColorRole::Operator,
+            }],
+        };
+
+        // Definite integral limits `a` (bottom) and `b` (top) to the right of `∫`.
+        if args.len() == 4 {
+            let lim_style = style.script_child();
+            let lower_box = self.layout_node(&args[2], lim_style, 0, depth);
+            let upper_box = self.layout_node(&args[3], lim_style, 0, depth);
+
+            let lim_x_top = int_w + fs * 0.04;
+            let lim_x_bot = int_w - fs * 0.06;
+            let upper_top_y = -upper_box.ascent * 0.15;
+            let lift = (-upper_top_y).max(0.0);
+            let new_ascent = sign_box.ascent + lift;
+
+            let lower_y_top = (new_ascent + sign_box.descent) - lower_box.height() * 0.72;
+            let new_descent = sign_box
+                .descent
+                .max(lower_y_top + lower_box.height() - new_ascent);
+
+            let mut items = Vec::with_capacity(
+                sign_box.items.len() + upper_box.items.len() + lower_box.items.len(),
+            );
+            for mut it in sign_box.items {
+                it.translate(0.0, lift);
+                items.push(it);
+            }
+            for mut it in upper_box.items {
+                it.translate(lim_x_top, upper_top_y + lift);
+                items.push(it);
+            }
+            for mut it in lower_box.items {
+                it.translate(lim_x_bot.max(0.0), lower_y_top);
+                items.push(it);
+            }
+            let total_w = int_w
+                .max(lim_x_top + upper_box.width)
+                .max(lim_x_bot.max(0.0) + lower_box.width)
+                + fs * 0.06;
+            sign_box = MathBox {
+                width: total_w,
+                ascent: new_ascent,
+                descent: new_descent,
+                items,
+            };
+        }
+
+        hbox(vec![
+            sign_box,
+            kern(fs * self.metrics.thin_space * 1.4),
+            body,
+            kern(fs * self.metrics.med_space * 0.8),
+            d_box,
+            kern(fs * 0.04),
+            var_box,
+        ])
+    }
+
     /// Centers `under_box` directly beneath `op_box` (used for `\lim_{x \to a}`).
     fn stack_underscript(&self, op_box: MathBox, under_box: MathBox, style: MathStyle) -> MathBox {
         let fs = self.style_fs(style);
@@ -931,6 +1066,12 @@ impl LayoutCtx<'_> {
             }
             let inner = hbox(arg_parts);
             return self.wrap_delims(inner, DelimKind::LBracket, DelimKind::RBracket, style);
+        }
+        // Publication-grade 2D `\int f(x) dx` and `\int_a^b f(x) dx` with crisp vector `∫`!
+        if (name.eq_ignore_ascii_case("integrate") || name.eq_ignore_ascii_case("int"))
+            && (args.len() == 2 || args.len() == 4)
+        {
+            return self.layout_integral(args, style, depth);
         }
         // Publication-grade 2D `\lim_{x \to a} f(x)` with stacked underscript!
         if (name.eq_ignore_ascii_case("limit") || name.eq_ignore_ascii_case("lim"))
@@ -1145,6 +1286,8 @@ fn is_roman_operator_name(name: &str) -> bool {
             | "lim"
             | "limit"
             | "diff"
+            | "integrate"
+            | "int"
             | "solve"
             | "expand"
             | "simplify"

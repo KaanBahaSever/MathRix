@@ -581,6 +581,8 @@ impl Rule for SimplifyPowRule {
         {
             let sound = matches!(cx.arena.get(inner_exp), Node::Integer(_))
                 || is_provably_nonnegative(cx.arena, cx.syms, inner_base, cx.ctx.domain)
+                || (k.is_neg_one()
+                    && as_rational(cx.arena, inner_exp).is_some_and(|r| r.is_positive()))
                 || (cx.ctx.domain == DomainMode::Real
                     && matches!(
                         cx.arena.get(inner_exp),
@@ -769,11 +771,9 @@ impl Rule for BuiltinEvalRule {
                     let after = intern_rational(cx.arena, q.abs())?;
                     return Ok(Some(Rewrite::simple(after, "arith.fold_mul")));
                 }
-                // `abs(abs(u)) -> abs(u)` (sound in both ℝ and ℂ).
-                if matches!(
-                    cx.arena.get(*x),
-                    Node::Apply(mathrix_ir::Func::Builtin(mathrix_ir::BuiltinFn::Abs), _)
-                ) {
+                // `abs(u) -> u` whenever `u` is provably non-negative under the active domain
+                // (e.g. `abs(e) -> e`, `abs(pi) -> pi`, `abs(abs(v)) -> abs(v)`).
+                if is_provably_nonnegative(cx.arena, cx.syms, *x, cx.ctx.domain) {
                     return Ok(Some(Rewrite::simple(*x, "arith.fold_mul")));
                 }
                 // `abs(-u) -> abs(u)` and `abs(c * u) -> |c| * abs(u)` for negative rational `c`

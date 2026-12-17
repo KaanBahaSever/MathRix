@@ -2849,6 +2849,7 @@ dependencies = [
  "mathrix-syntax",
  "mathrix-theme",
  "mathrix-worker",
+ "serde",
  "serde_json",
  "toml 0.8.23",
 ]

@@ -24,7 +24,28 @@ impl Rule for ExactTrigRule {
         let Node::Apply(Func::Builtin(bf), args) = cx.arena.get(e).clone() else {
             return Ok(None);
         };
-        if !bf.is_forward_trig() || args.len() != 1 {
+        if args.len() != 1 {
+            return Ok(None);
+        }
+
+        // Exact special values for inverse trig and hyperbolic functions (`atan`, `asin`, `acos`,
+        // `sinh`, `cosh`, `tanh`).
+        if matches!(
+            bf,
+            BuiltinFn::Asin
+                | BuiltinFn::Acos
+                | BuiltinFn::Atan
+                | BuiltinFn::Sinh
+                | BuiltinFn::Cosh
+                | BuiltinFn::Tanh
+        ) {
+            if let Some(after) = eval_inverse_or_hyperbolic_exact(cx, bf, args[0])? {
+                return Ok(Some(Rewrite::simple(after, "trig.exact_value")));
+            }
+            return Ok(None);
+        }
+
+        if !bf.is_forward_trig() {
             return Ok(None);
         }
 
@@ -60,6 +81,7 @@ impl Rule for ExactTrigRule {
             BuiltinFn::Sin => eval_sin_twelfths(cx, k)?,
             BuiltinFn::Cos => eval_sin_twelfths(cx, (k + 6) % 24)?,
             BuiltinFn::Tan => eval_tan_twelfths(cx, k)?,
+            BuiltinFn::Cot => eval_tan_twelfths(cx, (6 - k).rem_euclid(12))?,
             _ => None,
         };
 
@@ -188,5 +210,89 @@ fn eval_tan_twelfths(cx: &mut RewriteCtx<'_>, k: i64) -> Result<Option<ExprId>, 
         Ok(Some(cx.arena.mul(vec![neg_one, pos])?))
     } else {
         Ok(Some(pos))
+    }
+}
+
+/// Evaluates exact standard values of `asin`, `acos`, `atan`, `sinh`, `cosh`, and `tanh`.
+fn eval_inverse_or_hyperbolic_exact(
+    cx: &mut RewriteCtx<'_>,
+    bf: BuiltinFn,
+    arg: ExprId,
+) -> Result<Option<ExprId>, Interrupted> {
+    let rat = as_rational(cx.arena, arg);
+    let pi_frac =
+        |arena: &mut mathrix_ir::Arena, num: i64, den: i64| -> Result<ExprId, Interrupted> {
+            let pi = arena.constant(Constant::Pi)?;
+            if num == 1 && den == 1 {
+                return Ok(pi);
+            }
+            let q = arena.rat(Rational::from_i64_pair(num, den).expect("valid"))?;
+            arena.mul(vec![q, pi])
+        };
+    match bf {
+        BuiltinFn::Sinh | BuiltinFn::Tanh => {
+            if rat.as_ref().is_some_and(Rational::is_zero) {
+                return Ok(Some(cx.arena.int(0i64)?));
+            }
+            Ok(None)
+        }
+        BuiltinFn::Cosh => {
+            if rat.as_ref().is_some_and(Rational::is_zero) {
+                return Ok(Some(cx.arena.int(1i64)?));
+            }
+            Ok(None)
+        }
+        BuiltinFn::Atan => {
+            if let Some(q) = rat {
+                if q.is_zero() {
+                    return Ok(Some(cx.arena.int(0i64)?));
+                }
+                if q.is_one() {
+                    return Ok(Some(pi_frac(cx.arena, 1, 4)?));
+                }
+                if q == Rational::from(-1i64) {
+                    return Ok(Some(pi_frac(cx.arena, -1, 4)?));
+                }
+            }
+            Ok(None)
+        }
+        BuiltinFn::Asin => {
+            if let Some(q) = rat {
+                if q.is_zero() {
+                    return Ok(Some(cx.arena.int(0i64)?));
+                }
+                if q.is_one() {
+                    return Ok(Some(pi_frac(cx.arena, 1, 2)?));
+                }
+                if q == Rational::from(-1i64) {
+                    return Ok(Some(pi_frac(cx.arena, -1, 2)?));
+                }
+                if q == Rational::from_i64_pair(1, 2).expect("1/2") {
+                    return Ok(Some(pi_frac(cx.arena, 1, 6)?));
+                }
+                if q == Rational::from_i64_pair(-1, 2).expect("-1/2") {
+                    return Ok(Some(pi_frac(cx.arena, -1, 6)?));
+                }
+            }
+            Ok(None)
+        }
+        BuiltinFn::Acos => {
+            if let Some(q) = rat {
+                if q.is_one() {
+                    return Ok(Some(cx.arena.int(0i64)?));
+                }
+                if q.is_zero() {
+                    return Ok(Some(pi_frac(cx.arena, 1, 2)?));
+                }
+                if q == Rational::from(-1i64) {
+                    return Ok(Some(pi_frac(cx.arena, 1, 1)?));
+                }
+                if q == Rational::from_i64_pair(1, 2).expect("1/2") {
+                    return Ok(Some(pi_frac(cx.arena, 1, 3)?));
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
     }
 }

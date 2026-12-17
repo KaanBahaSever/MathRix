@@ -760,6 +760,146 @@ impl Ball {
         s.div(&c, prec)
     }
 
+    /// Rigorous `cot(x) = cos(x) / sin(x)`. Returns `None` if `sin(x)` contains zero.
+    pub fn cot(&self, prec: Precision) -> Option<Self> {
+        let work = Precision::clamped(prec.0.saturating_add(16));
+        let (s, c) = self.sin_cos(work);
+        c.div(&s, prec)
+    }
+
+    /// Rigorous `sinh(x) = (exp(x) - exp(-x)) / 2` (zero platform `libm`).
+    pub fn sinh(&self, prec: Precision) -> Self {
+        let work = Precision::clamped(prec.0.saturating_add(24));
+        let ep = self.exp(work);
+        let em = self.neg().exp(work);
+        ep.sub(&em, work).mul_pow2(-1).round_to(prec)
+    }
+
+    /// Rigorous `cosh(x) = (exp(x) + exp(-x)) / 2` (zero platform `libm`).
+    pub fn cosh(&self, prec: Precision) -> Self {
+        let work = Precision::clamped(prec.0.saturating_add(24));
+        let ep = self.exp(work);
+        let em = self.neg().exp(work);
+        ep.add(&em, work).mul_pow2(-1).round_to(prec)
+    }
+
+    /// Rigorous `tanh(x) = sinh(x) / cosh(x)` (zero platform `libm`).
+    pub fn tanh(&self, prec: Precision) -> Option<Self> {
+        let work = Precision::clamped(prec.0.saturating_add(24));
+        let ep = self.exp(work);
+        let em = self.neg().exp(work);
+        let num = ep.sub(&em, work);
+        let den = ep.add(&em, work);
+        num.div(&den, prec)
+    }
+
+    /// Rigorous `atan(x)` using repeated half-angle reduction `atan(t) = 2*atan(t / (1 + sqrt(1+t^2)))`
+    /// and alternating Taylor series with proven remainder bound (zero platform `libm`).
+    pub fn atan(&self, prec: Precision) -> Self {
+        if !self.is_finite() {
+            return Self {
+                mid: FBig::ZERO,
+                rad: Mag::INF,
+            };
+        }
+        if self.is_exact_zero() {
+            return Self::zero();
+        }
+        let work = Precision::clamped(prec.0.saturating_add(48));
+        // Repeatedly halve `t -> t / (1 + sqrt(1 + t^2))` until `|t| <= 1/16`.
+        let mut t = self.clone();
+        let mut halvings: i64 = 0;
+        let one = Self::one();
+        while halvings < 64 {
+            let t_mag = Mag::from_fbig_abs_up(&t.mid).add_up(t.rad);
+            if t_mag <= Mag::from_pow2(-4) {
+                break;
+            }
+            let t2 = t.mul(&t, work);
+            let Some(root) = one.add(&t2, work).sqrt(work) else {
+                return Self {
+                    mid: FBig::ZERO,
+                    rad: Mag::INF,
+                };
+            };
+            let denom = one.add(&root, work);
+            let Some(next) = t.div(&denom, work) else {
+                return Self {
+                    mid: FBig::ZERO,
+                    rad: Mag::INF,
+                };
+            };
+            t = next;
+            halvings += 1;
+        }
+
+        // Now `|t| <= 1/16`: alternating series `atan(t) = sum_{k>=0} (-1)^k t^(2k+1) / (2k+1)`.
+        let t2 = t.mul(&t, work);
+        let t2_mag = Mag::from_fbig_abs_up(&t2.mid).add_up(t2.rad);
+        let target = Mag::from_pow2(-(i64::from(work.0) + 4));
+        let mut sum = t.clone();
+        let mut pow_t = t;
+        let mut k: u64 = 1;
+        let max_terms = u64::from(work.0) + 128;
+        let tail_mag = loop {
+            pow_t = pow_t.mul(&t2, work).neg();
+            let denom = Self::from_i64((2 * k + 1) as i64);
+            let term = pow_t.div(&denom, work).unwrap_or_else(Self::zero);
+            sum = sum.add(&term, work);
+            let tm = Mag::from_fbig_abs_up(&term.mid).add_up(term.rad);
+            let next_b = tm.mul_up(t2_mag);
+            let tail = next_b.mul_up(Mag::from_pow2(1));
+            if tail <= target || k >= max_terms {
+                break tail;
+            }
+            k += 1;
+        };
+        let reduced = Self {
+            mid: sum.mid,
+            rad: sum.rad.add_up(tail_mag),
+        };
+        reduced.mul_pow2(halvings).round_to(prec)
+    }
+
+    /// Rigorous `asin(x)` for `|x| <= 1` via `asin(x) = atan(x / sqrt(1 - x^2))`.
+    /// Returns `None` if `|x| > 1` or if `1 - x^2` straddles zero without being an exact `±1`.
+    pub fn asin(&self, prec: Precision) -> Option<Self> {
+        if !self.is_finite() {
+            return None;
+        }
+        if self.is_exact_zero() {
+            return Some(Self::zero());
+        }
+        let work = Precision::clamped(prec.0.saturating_add(32));
+        let one = Self::one();
+        // Exact endpoints `x == ±1`
+        if self.rad.is_zero() {
+            let diff_pos = self.sub(&one, work);
+            if diff_pos.is_exact_zero() {
+                return Some(Self::pi(work).mul_pow2(-1).round_to(prec));
+            }
+            let diff_neg = self.add(&one, work);
+            if diff_neg.is_exact_zero() {
+                return Some(Self::pi(work).mul_pow2(-1).neg().round_to(prec));
+            }
+        }
+        let one_minus_x2 = one.sub(&self.mul(self, work), work);
+        if !one_minus_x2.is_strictly_positive() {
+            return None;
+        }
+        let denom = one_minus_x2.sqrt(work)?;
+        let ratio = self.div(&denom, work)?;
+        Some(ratio.atan(prec))
+    }
+
+    /// Rigorous `acos(x) = pi/2 - asin(x)` for `|x| <= 1`.
+    pub fn acos(&self, prec: Precision) -> Option<Self> {
+        let work = Precision::clamped(prec.0.saturating_add(24));
+        let half_pi = Self::pi(work).mul_pow2(-1);
+        let a = self.asin(work)?;
+        Some(half_pi.sub(&a, prec))
+    }
+
     /// Guaranteed-digit decimal conversion (Sprint 1 Contract v1.1 §1).
     ///
     /// Returns `Some(DecimalRepr)` **only** when every real point in `[mid - rad, mid + rad]`

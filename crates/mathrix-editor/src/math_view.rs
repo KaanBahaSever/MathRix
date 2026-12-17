@@ -385,6 +385,11 @@ pub fn paint_math_box(
                 points,
                 stroke_width,
                 role,
+            }
+            | LayoutItem::IntegralPath {
+                points,
+                stroke_width,
+                role,
             } => {
                 if points.len() < 2 {
                     continue;

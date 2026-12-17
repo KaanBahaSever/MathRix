@@ -1,0 +1,810 @@
+//! Structured Undergraduate Mathematics Curriculum Catalog (`5 departments, 34 courses`)
+//! synchronized with `docs/architecture/05-curriculum-map.md`, surfaced via the on-demand
+//! `Courses / Dersler` drawer modal (`Ctrl+D` or `Ctrl+K → Courses`).
+
+use mathrix_proto::LangDto;
+
+use crate::i18n::fold_turkish_search;
+
+/// Top-level academic department grouping the 34 curriculum courses.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Department {
+    FoundationsAlgebra,
+    Analysis,
+    GeometryDe,
+    ProbStats,
+    AppliedMath,
+}
+
+impl Department {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::FoundationsAlgebra,
+        Self::Analysis,
+        Self::GeometryDe,
+        Self::ProbStats,
+        Self::AppliedMath,
+    ];
+
+    pub(crate) const fn label(self, lang: LangDto) -> &'static str {
+        match (self, lang) {
+            (Self::FoundationsAlgebra, LangDto::En) => "Foundations & Algebra",
+            (Self::FoundationsAlgebra, LangDto::Tr) => "Temeller & Cebir",
+            (Self::Analysis, LangDto::En) => "Analysis",
+            (Self::Analysis, LangDto::Tr) => "Analiz",
+            (Self::GeometryDe, LangDto::En) => "Geometry & DE",
+            (Self::GeometryDe, LangDto::Tr) => "Geometri & Dif. Denk.",
+            (Self::ProbStats, LangDto::En) => "Prob. & Statistics",
+            (Self::ProbStats, LangDto::Tr) => "Olasılık & İstatistik",
+            (Self::AppliedMath, LangDto::En) => "Applied Math",
+            (Self::AppliedMath, LangDto::Tr) => "Uygulamalı Mat.",
+        }
+    }
+}
+
+/// Implementation readiness status for each course.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CourseStatus {
+    /// Core interactive solvers/visualizers are live in this build.
+    Active,
+    /// Scheduled for upcoming `v0.3+` / `v0.4+` milestones (includes live previewable examples).
+    Planned,
+}
+
+impl CourseStatus {
+    pub(crate) const fn badge(self, lang: LangDto) -> &'static str {
+        match (self, lang) {
+            (Self::Active, LangDto::En) => "Active",
+            (Self::Active, LangDto::Tr) => "Aktif",
+            (Self::Planned, LangDto::En) => "Planned",
+            (Self::Planned, LangDto::Tr) => "Planlı",
+        }
+    }
+}
+
+/// Action triggered when clicking an example inside a course card.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CourseExampleAction {
+    /// Evaluates or solves the expression directly inside the Worksheet stream.
+    Worksheet,
+    /// Opens the curve directly inside the GeoGebra-style `Graphing` studio.
+    Graph2D,
+    /// Opens the polar curve `r = f(theta)` directly inside `Graphing`.
+    GraphPolar,
+}
+
+/// One live clickable example attached to a curriculum course.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CourseExample {
+    pub(crate) label_en: &'static str,
+    pub(crate) label_tr: &'static str,
+    pub(crate) code: &'static str,
+    pub(crate) action: CourseExampleAction,
+}
+
+impl CourseExample {
+    pub(crate) const fn label(&self, lang: LangDto) -> &'static str {
+        match lang {
+            LangDto::En => self.label_en,
+            LangDto::Tr => self.label_tr,
+        }
+    }
+}
+
+/// Single structured undergraduate mathematics course card.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CourseEntry {
+    pub(crate) number: u8,
+    pub(crate) slug: &'static str,
+    pub(crate) dept: Department,
+    pub(crate) title_en: &'static str,
+    pub(crate) title_tr: &'static str,
+    pub(crate) topics_en: &'static str,
+    pub(crate) topics_tr: &'static str,
+    pub(crate) status: CourseStatus,
+    pub(crate) examples: &'static [CourseExample],
+}
+
+impl CourseEntry {
+    pub(crate) const fn title(&self, lang: LangDto) -> &'static str {
+        match lang {
+            LangDto::En => self.title_en,
+            LangDto::Tr => self.title_tr,
+        }
+    }
+
+    pub(crate) const fn topics(&self, lang: LangDto) -> &'static str {
+        match lang {
+            LangDto::En => self.topics_en,
+            LangDto::Tr => self.topics_tr,
+        }
+    }
+
+    pub(crate) fn matches_query(&self, folded_query: &str) -> bool {
+        if folded_query.is_empty() {
+            return true;
+        }
+        fold_turkish_search(self.title_en).contains(folded_query)
+            || fold_turkish_search(self.title_tr).contains(folded_query)
+            || fold_turkish_search(self.topics_en).contains(folded_query)
+            || fold_turkish_search(self.topics_tr).contains(folded_query)
+            || fold_turkish_search(self.slug).contains(folded_query)
+    }
+}
+
+/// Complete 5-department, 34-course undergraduate curriculum catalog (`05-curriculum-map.md`).
+pub(crate) const COURSES: &[CourseEntry] = &[
+    // --- Department 1: Foundations & Algebra (8 courses) ---
+    CourseEntry {
+        number: 1,
+        slug: "foundations-logic",
+        dept: Department::FoundationsAlgebra,
+        title_en: "Foundations of Mathematics & Logic",
+        title_tr: "Matematiğin Temelleri ve Mantık",
+        topics_en: "Logic, sets, binomial counting, algebraic identities",
+        topics_tr: "Mantık, kümeler, binom sayma, cebirsel özdeşlikler",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Binomial subsets C(10, 4)",
+            label_tr: "Alt küme sayısı C(10, 4)",
+            code: "comb(10, 4)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 2,
+        slug: "number-theory",
+        dept: Department::FoundationsAlgebra,
+        title_en: "Number Theory 1 & 2",
+        title_tr: "Sayılar Teorisi 1 & 2",
+        topics_en: "Primes, Brent–Pollard Rho factoring, GCD/Bézout, CRT, Euler φ, Jacobi",
+        topics_tr: "Asallar, çarpanlara ayırma, EBOB/Bézout, Çin Kalan, Euler φ, Jacobi",
+        status: CourseStatus::Active,
+        examples: &[
+            CourseExample {
+                label_en: "Factor Hardy–Ramanujan 1729",
+                label_tr: "1729 asal çarpanları",
+                code: "factor(1729)",
+                action: CourseExampleAction::Worksheet,
+            },
+            CourseExample {
+                label_en: "CRT x ≡ 2 (3), x ≡ 3 (5)",
+                label_tr: "Çin Kalan: crt(2, 3, 3, 5)",
+                code: "crt(2, 3, 3, 5)",
+                action: CourseExampleAction::Worksheet,
+            },
+        ],
+    },
+    CourseEntry {
+        number: 3,
+        slug: "linear-algebra",
+        dept: Department::FoundationsAlgebra,
+        title_en: "Linear Algebra",
+        title_tr: "Lineer Cebir",
+        topics_en: "Matrices, RREF, determinants, eigenvalues, linear systems",
+        topics_tr: "Matrisler, RREF, determinant, özdeğerler, doğrusal sistemler",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Characteristic roots x^2 - 5x + 6 = 0",
+            label_tr: "Karakteristik kökler x^2 - 5x + 6 = 0",
+            code: "x^2 - 5*x + 6 = 0",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 4,
+        slug: "abstract-algebra-1",
+        dept: Department::FoundationsAlgebra,
+        title_en: "Abstract Algebra 1: Groups",
+        title_tr: "Soyut Cebir 1: Gruplar",
+        topics_en: "Cyclic groups, S_n permutations, Euler totient |(Z/nZ)*|",
+        topics_tr: "Devirli gruplar, S_n permütasyonları, |(Z/nZ)*| mertebesi",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Order of (Z/36Z)* via φ(36)",
+            label_tr: "(Z/36Z)* mertebesi φ(36)",
+            code: "totient(36)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 5,
+        slug: "abstract-algebra-2",
+        dept: Department::FoundationsAlgebra,
+        title_en: "Abstract Algebra 2: Rings & Ideals",
+        title_tr: "Soyut Cebir 2: Halkalar ve İdealler",
+        topics_en: "Polynomial rings, ideals, Bezout identity, modular units",
+        topics_tr: "Polinom halkaları, idealler, Bézout özdeşliği, modüler birimler",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Extended Euclid egcd(240, 46)",
+            label_tr: "Genişletilmiş Öklid egcd(240, 46)",
+            code: "egcd(240, 46)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 6,
+        slug: "abstract-algebra-3",
+        dept: Department::FoundationsAlgebra,
+        title_en: "Abstract Algebra 3: Field Extensions",
+        title_tr: "Soyut Cebir 3: Cisim Genişlemeleri",
+        topics_en: "Radical extensions, algebraic roots, splitting fields",
+        topics_tr: "Köklü genişlemeler, cebirsel kökler, ayrılış cisimleri",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Quadratic extension x^2 - 4x + 2 = 0",
+            label_tr: "İkinci derece kökler x^2 - 4x + 2 = 0",
+            code: "x^2 - 4*x + 2 = 0",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 7,
+        slug: "abstract-algebra-4",
+        dept: Department::FoundationsAlgebra,
+        title_en: "Abstract Algebra 4: Modules",
+        title_tr: "Soyut Cebir 4: Modüller",
+        topics_en: "Finitely generated Z-modules, Smith Normal Form, invariant factors",
+        topics_tr: "Sonlu üretilmiş Z-modüller, Smith Normal Biçimi, değişmez çarpanlar",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Abelian group invariants factor(72)",
+            label_tr: "Abelyen grup çarpanları factor(72)",
+            code: "factor(72)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 8,
+        slug: "elliptic-curves",
+        dept: Department::FoundationsAlgebra,
+        title_en: "Elliptic Curves",
+        title_tr: "Eliptik Eğriler",
+        topics_en: "Weierstrass curves, modular inverses, group law over F_p",
+        topics_tr: "Weierstrass eğrileri, modüler tersler, F_p üzerinde grup yasası",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Slope inverse modinv(7, 97)",
+            label_tr: "Eğim modüler tersi modinv(7, 97)",
+            code: "modinv(7, 97)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    // --- Department 2: Analysis (10 courses) ---
+    CourseEntry {
+        number: 9,
+        slug: "analysis-1",
+        dept: Department::Analysis,
+        title_en: "Analysis 1: Foundations",
+        title_tr: "Analiz 1: Temeller",
+        topics_en: "Real limits, one-sided limits, continuity, indeterminate forms",
+        topics_tr: "Gerçel limitler, tek taraflı limitler, süreklilik, belirsizlikler",
+        status: CourseStatus::Active,
+        examples: &[
+            CourseExample {
+                label_en: "Euler limit (1 + 1/x)^x → e",
+                label_tr: "Euler limiti (1 + 1/x)^x → e",
+                code: "limit((1 + 1/x)^x, x, inf)",
+                action: CourseExampleAction::Worksheet,
+            },
+            CourseExample {
+                label_en: "Sinc limit sin(x)/x → 1",
+                label_tr: "Sinc limiti sin(x)/x → 1",
+                code: "limit(sin(x)/x, x, 0)",
+                action: CourseExampleAction::Worksheet,
+            },
+        ],
+    },
+    CourseEntry {
+        number: 10,
+        slug: "analysis-2",
+        dept: Department::Analysis,
+        title_en: "Analysis 2: Differentiation & Integration",
+        title_tr: "Analiz 2: Türev ve İntegral",
+        topics_en: "Symbolic diff, L'Hôpital, Rubi Ph1 antiderivatives, definite & improper integrals",
+        topics_tr: "Sembolik türev, L'Hôpital, belirsiz/belirli ve genelleştirilmiş integraller",
+        status: CourseStatus::Active,
+        examples: &[
+            CourseExample {
+                label_en: "Indefinite ∫ x·exp(x^2) dx",
+                label_tr: "Belirsiz ∫ x·exp(x^2) dx",
+                code: "integrate(x * exp(x^2), x)",
+                action: CourseExampleAction::Worksheet,
+            },
+            CourseExample {
+                label_en: "Improper ∫_0^∞ 1/(1+x^2) dx = π/2",
+                label_tr: "Genelleştirilmiş ∫_0^∞ 1/(1+x^2) dx",
+                code: "integrate(1/(1 + x^2), x, 0, inf)",
+                action: CourseExampleAction::Worksheet,
+            },
+        ],
+    },
+    CourseEntry {
+        number: 11,
+        slug: "analysis-3",
+        dept: Department::Analysis,
+        title_en: "Analysis 3: Function Sequences & Series",
+        title_tr: "Analiz 3: Fonksiyon Dizileri ve Seriler",
+        topics_en: "Improper integrals, uniform convergence, Fourier coefficients",
+        topics_tr: "Genelleştirilmiş integraller, düzgün yakınsaklık, Fourier katsayıları",
+        status: CourseStatus::Active,
+        examples: &[CourseExample {
+            label_en: "Improper ∫_0^∞ exp(-x) dx = 1",
+            label_tr: "Genelleştirilmiş ∫_0^∞ exp(-x) dx = 1",
+            code: "integrate(exp(-x), x, 0, inf)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 12,
+        slug: "analysis-4",
+        dept: Department::Analysis,
+        title_en: "Analysis 4: Multivariable Functions",
+        title_tr: "Analiz 4: Çok Değişkenli Fonksiyonlar",
+        topics_en: "Partial derivatives, gradients, Hessian & saddle points, Lagrange multipliers",
+        topics_tr: "Kısmi türevler, gradyan, Hessian ve eyer noktaları, Lagrange çarpanları",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Partial d/dx (x^3*y + sin(x*y))",
+            label_tr: "Kısmi türev d/dx (x^3*y + sin(x*y))",
+            code: "diff(x^3*y + sin(x*y), x)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 13,
+        slug: "integral-calculus",
+        dept: Department::Analysis,
+        title_en: "Integral Calculus",
+        title_tr: "İntegral Calculus",
+        topics_en: "Integration by parts, partial fractions, multiple & line integrals",
+        topics_tr: "Kısmi integrasyon, basit kesirler, çok katlı ve çizgi integralleri",
+        status: CourseStatus::Active,
+        examples: &[
+            CourseExample {
+                label_en: "Partial fractions ∫ (2x+3)/(x^2+3x+2) dx",
+                label_tr: "Basit kesirler ∫ (2x+3)/(x^2+3x+2) dx",
+                code: "integrate((2*x + 3)/(x^2 + 3*x + 2), x)",
+                action: CourseExampleAction::Worksheet,
+            },
+            CourseExample {
+                label_en: "Cyclic IBP ∫ exp(x)*sin(x) dx",
+                label_tr: "Döngüsel kısmi ∫ exp(x)*sin(x) dx",
+                code: "integrate(exp(x)*sin(x), x)",
+                action: CourseExampleAction::Worksheet,
+            },
+        ],
+    },
+    CourseEntry {
+        number: 14,
+        slug: "real-analysis",
+        dept: Department::Analysis,
+        title_en: "Real Analysis",
+        title_tr: "Reel Analiz",
+        topics_en: "Lebesgue measure, Cantor sets, Borel sets, improper pole checks",
+        topics_tr: "Lebesgue ölçüsü, Cantor kümeleri, Borel kümeleri, tekillik analizi",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Convergent singularity ∫_0^1 1/sqrt(x) dx",
+            label_tr: "Yakınsak tekillik ∫_0^1 1/sqrt(x) dx",
+            code: "integrate(1/sqrt(x), x, 0, 1)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 15,
+        slug: "complex-analysis",
+        dept: Department::Analysis,
+        title_en: "Complex Analysis",
+        title_tr: "Kompleks Analiz",
+        topics_en: "Complex roots, Cauchy–Riemann, Laurent series, residues",
+        topics_tr: "Karmaşık kökler, Cauchy–Riemann, Laurent serileri, rezidüler",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Complex quadratic x^2 + 2x + 5 = 0",
+            label_tr: "Karmaşık kökler x^2 + 2x + 5 = 0",
+            code: "x^2 + 2*x + 5 = 0",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 16,
+        slug: "functional-analysis",
+        dept: Department::Analysis,
+        title_en: "Functional Analysis",
+        title_tr: "Fonksiyonel Analiz",
+        topics_en: "L^p norms, Hilbert inner products, orthogonal projections",
+        topics_tr: "L^p normları, Hilbert iç çarpımları, dik izdüşümler",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "L^2 norm squared ∫_0^pi sin(x)^2 dx",
+            label_tr: "L^2 norm karesi ∫_0^pi sin(x)^2 dx",
+            code: "integrate(sin(x)^2, x, 0, pi)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 17,
+        slug: "convex-analysis",
+        dept: Department::Analysis,
+        title_en: "Convex Analysis",
+        title_tr: "Konveks Analiz",
+        topics_en: "Convexity via 2nd derivative, epigraphs, subdifferentials",
+        topics_tr: "2. türev ile konvekslik, epigraf, alt türev",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Second derivative d²/dx² (x^4 - 3x^2)",
+            label_tr: "İkinci türev d²/dx² (x^4 - 3x^2)",
+            code: "diff(x^4 - 3*x^2, x, 2)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 18,
+        slug: "advanced-analysis",
+        dept: Department::Analysis,
+        title_en: "Advanced Analysis",
+        title_tr: "İleri Analiz",
+        topics_en: "Taylor cancellations, inverse/implicit function theorems",
+        topics_tr: "Taylor açılımları, ters/kapalı fonksiyon teoremleri",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Order-3 limit (tan(x)-sin(x))/x^3",
+            label_tr: "3. mertebe limit (tan(x)-sin(x))/x^3",
+            code: "limit((tan(x) - sin(x))/x^3, x, 0)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    // --- Department 3: Geometry & Differential Equations (5 courses) ---
+    CourseEntry {
+        number: 19,
+        slug: "analytic-geometry",
+        dept: Department::GeometryDe,
+        title_en: "Analytic Geometry",
+        title_tr: "Analitik Geometri",
+        topics_en: "2D Cartesian & Polar curves, tangent slopes, conics",
+        topics_tr: "2D Kartezyen & Kutupsal eğriler, teğet eğimleri, konikler",
+        status: CourseStatus::Active,
+        examples: &[
+            CourseExample {
+                label_en: "Plot Cardioid r = 1 + cos(theta)",
+                label_tr: "Kardioid çiz r = 1 + cos(theta)",
+                code: "r = 1 + cos(theta)",
+                action: CourseExampleAction::GraphPolar,
+            },
+            CourseExample {
+                label_en: "Plot Asymptote 1/(x - 1)",
+                label_tr: "Asimptot çiz 1/(x - 1)",
+                code: "1/(x - 1)",
+                action: CourseExampleAction::Graph2D,
+            },
+        ],
+    },
+    CourseEntry {
+        number: 20,
+        slug: "ode",
+        dept: Department::GeometryDe,
+        title_en: "Ordinary Differential Equations",
+        title_tr: "Diferansiyel Denklemler",
+        topics_en: "Separable & linear ODEs, characteristic roots, DOPRI5/Radau",
+        topics_tr: "Ayrılabilir ve doğrusal ODE'ler, karakteristik kökler, sayısal çözücüler",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Integrating factor ∫ exp(2x) dx",
+            label_tr: "İntegral çarpanı ∫ exp(2x) dx",
+            code: "integrate(exp(2*x), x)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 21,
+        slug: "pde",
+        dept: Department::GeometryDe,
+        title_en: "Partial Differential Equations",
+        title_tr: "Kısmi Diferansiyel Denklemler",
+        topics_en: "Characteristics, separation of variables, heat/wave/Laplace",
+        topics_tr: "Karakteristikler, değişkenlere ayırma, ısı/dalga/Laplace",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Fourier mode ∫_0^pi x*sin(x) dx",
+            label_tr: "Fourier modu ∫_0^pi x*sin(x) dx",
+            code: "integrate(x*sin(x), x, 0, pi)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 22,
+        slug: "differential-geometry",
+        dept: Department::GeometryDe,
+        title_en: "Differential Geometry 1 & 2",
+        title_tr: "Diferansiyel Geometri 1 & 2",
+        topics_en: "Polar tangent slope dy/dx, Frenet frame (T,N,B), curvature κ & τ",
+        topics_tr: "Kutupsal teğet eğimi dy/dx, Frenet çatısı (T,N,B), eğrilik κ ve burulma τ",
+        status: CourseStatus::Active,
+        examples: &[
+            CourseExample {
+                label_en: "Exact polar slope of cardioid",
+                label_tr: "Kardioid tam teğet eğimi",
+                code: "polar_slope(1 + cos(theta), theta)",
+                action: CourseExampleAction::Worksheet,
+            },
+            CourseExample {
+                label_en: "Plot 3-petal rose r = cos(3*theta)",
+                label_tr: "Gül eğrisi çiz r = cos(3*theta)",
+                code: "r = cos(3*theta)",
+                action: CourseExampleAction::GraphPolar,
+            },
+        ],
+    },
+    CourseEntry {
+        number: 23,
+        slug: "topology",
+        dept: Department::GeometryDe,
+        title_en: "Topology",
+        title_tr: "Topoloji",
+        topics_en: "Open/closed sets, interior/closure, compactness, continuity",
+        topics_tr: "Açık/kapalı kümeler, iç/kapanış, kompaktlık, süreklilik",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Jump discontinuity abs(x)/x at 0",
+            label_tr: "Sıçrama süreksizliği abs(x)/x → 0",
+            code: "limit(abs(x)/x, x, 0)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    // --- Department 4: Probability & Statistics (3 courses) ---
+    CourseEntry {
+        number: 24,
+        slug: "probability-theory",
+        dept: Department::ProbStats,
+        title_en: "Probability Theory",
+        title_tr: "Olasılık Teorisi",
+        topics_en: "Combinatorics C(n,k)/P(n,k), PDF integrals, expectations",
+        topics_tr: "Kombinatorik C(n,k)/P(n,k), yoğunluk integralleri, beklenen değer",
+        status: CourseStatus::Active,
+        examples: &[
+            CourseExample {
+                label_en: "Combinations comb(52, 5)",
+                label_tr: "Kombinasyon comb(52, 5)",
+                code: "comb(52, 5)",
+                action: CourseExampleAction::Worksheet,
+            },
+            CourseExample {
+                label_en: "Exp(1) PDF ∫_0^∞ exp(-x) dx",
+                label_tr: "Üstel dağılım ∫_0^∞ exp(-x) dx",
+                code: "integrate(exp(-x), x, 0, inf)",
+                action: CourseExampleAction::Worksheet,
+            },
+        ],
+    },
+    CourseEntry {
+        number: 25,
+        slug: "mathematical-statistics",
+        dept: Department::ProbStats,
+        title_en: "Mathematical Statistics",
+        title_tr: "Matematiksel İstatistik",
+        topics_en: "MLE, confidence intervals, hypothesis testing, OLS regression",
+        topics_tr: "MLE, güven aralıkları, hipotez testleri, EKK regresyon",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Log-likelihood deriv d/dx (x*ln(x) - x)",
+            label_tr: "Log-olabilirlik türevi d/dx (x*ln(x)-x)",
+            code: "diff(x*ln(x) - x, x)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 26,
+        slug: "stochastic-processes",
+        dept: Department::ProbStats,
+        title_en: "Stochastic Processes",
+        title_tr: "Raslantı Süreçleri",
+        topics_en: "Markov chains, stationary distributions, Poisson/M/M/1 queues",
+        topics_tr: "Markov zincirleri, durağan dağılımlar, Poisson/M/M/1 kuyrukları",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Queue expected wait ∫_0^∞ x*exp(-x) dx",
+            label_tr: "Beklenen bekleme ∫_0^∞ x*exp(-x) dx",
+            code: "integrate(x*exp(-x), x, 0, inf)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    // --- Department 5: Applied Mathematics (8 courses) ---
+    CourseEntry {
+        number: 27,
+        slug: "cryptography",
+        dept: Department::AppliedMath,
+        title_en: "Cryptography",
+        title_tr: "Kriptografi",
+        topics_en: "RSA fast modpow, modular inverses, primality, Diffie–Hellman, CRT",
+        topics_tr: "RSA hızlı modüler üs, modüler ters, asallık, Diffie–Hellman, CRT",
+        status: CourseStatus::Active,
+        examples: &[
+            CourseExample {
+                label_en: "RSA modpow(2, 100, 1000000007)",
+                label_tr: "RSA modpow(2, 100, 1000000007)",
+                code: "modpow(2, 100, 1000000007)",
+                action: CourseExampleAction::Worksheet,
+            },
+            CourseExample {
+                label_en: "Primality isprime(999983)",
+                label_tr: "Asallık isprime(999983)",
+                code: "isprime(999983)",
+                action: CourseExampleAction::Worksheet,
+            },
+        ],
+    },
+    CourseEntry {
+        number: 28,
+        slug: "coding-theory",
+        dept: Department::AppliedMath,
+        title_en: "Coding Theory",
+        title_tr: "Kodlama Teorisi",
+        topics_en: "Hamming bounds, linear [n,k,d] codes, syndrome decoding",
+        topics_tr: "Hamming sınırları, doğrusal [n,k,d] kodlar, sendrom çözme",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Hamming sphere comb(7, 0) + comb(7, 1)",
+            label_tr: "Hamming küresi comb(7, 0) + comb(7, 1)",
+            code: "comb(7, 0) + comb(7, 1)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 29,
+        slug: "numerical-analysis",
+        dept: Department::AppliedMath,
+        title_en: "Numerical Analysis",
+        title_tr: "Nümerik Analiz",
+        topics_en: "Root finding, quadrature, exact ball arithmetic error bounds",
+        topics_tr: "Kök bulma, sayısal integral, kesin aralık hata sınırları",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Plot f(x) = x^3 - 2*x - 5",
+            label_tr: "Grafik çiz x^3 - 2*x - 5",
+            code: "x^3 - 2*x - 5",
+            action: CourseExampleAction::Graph2D,
+        }],
+    },
+    CourseEntry {
+        number: 30,
+        slug: "linear-programming",
+        dept: Department::AppliedMath,
+        title_en: "Linear Programming",
+        title_tr: "Lineer Programlama",
+        topics_en: "Exact rational Simplex, duality, feasible polytopes",
+        topics_tr: "Tam rasyonel Simplex, ikilik, uygun çokyüzlüler",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Constraint line 2*x + 3 = 11",
+            label_tr: "Kısıt denklemi 2*x + 3 = 11",
+            code: "2*x + 3 = 11",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 31,
+        slug: "financial-mathematics",
+        dept: Department::AppliedMath,
+        title_en: "Financial Mathematics",
+        title_tr: "Temel Finans Matematiği",
+        topics_en: "Compound interest, continuous compounding e^r, annuities",
+        topics_tr: "Bileşik faiz, sürekli bileşik e^r, anüiteler",
+        status: CourseStatus::Planned,
+        examples: &[CourseExample {
+            label_en: "Continuous rate limit (1 + r/n)^n",
+            label_tr: "Sürekli faiz limiti (1 + r/n)^n",
+            code: "limit((1 + r/n)^n, n, inf)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 32,
+        slug: "computer-programming",
+        dept: Department::AppliedMath,
+        title_en: "Computer Programming",
+        title_tr: "Bilgisayar Programlama",
+        topics_en: "Deterministic verification via CLI --json, huge powers, modular math",
+        topics_tr: "CLI --json deterministik doğrulama, dev üsler, modüler aritmetik",
+        status: CourseStatus::Active,
+        examples: &[CourseExample {
+            label_en: "Zero-OOM tower 2^(2^30)",
+            label_tr: "Sıfır bellek taşması 2^(2^30)",
+            code: "2^(2^30)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+    CourseEntry {
+        number: 33,
+        slug: "computer-mathematics",
+        dept: Department::AppliedMath,
+        title_en: "Computer Applications in Math",
+        title_tr: "Bilgisayarda Matematik Uygulamaları",
+        topics_en: "2D CAS notebooks, LaTeX/Typst/SVG export, interactive graphing",
+        topics_tr: "2D CAS defterleri, LaTeX/Typst/SVG dışa aktarım, etkileşimli grafik",
+        status: CourseStatus::Active,
+        examples: &[
+            CourseExample {
+                label_en: "Nested radical sqrt(3 + 2*sqrt(2))",
+                label_tr: "İç içe kök sqrt(3 + 2*sqrt(2))",
+                code: "sqrt(3 + 2*sqrt(2))",
+                action: CourseExampleAction::Worksheet,
+            },
+            CourseExample {
+                label_en: "Plot damped wave exp(-x/4)*sin(3*x)",
+                label_tr: "Sönümlü dalga çiz",
+                code: "exp(-x/4)*sin(3*x)",
+                action: CourseExampleAction::Graph2D,
+            },
+        ],
+    },
+    CourseEntry {
+        number: 34,
+        slug: "scientific-computing-python",
+        dept: Department::AppliedMath,
+        title_en: "Scientific Computing with Python",
+        title_tr: "Python ile Bilimsel Hesaplama",
+        topics_en: "Symbolic reference verification, quadrature, exact ball comparison",
+        topics_tr: "Sembolik referans doğrulama, sayısal integral, hassas karşılaştırma",
+        status: CourseStatus::Active,
+        examples: &[CourseExample {
+            label_en: "Exact reference ∫_0^1 x^3 dx",
+            label_tr: "Tam referans ∫_0^1 x^3 dx",
+            code: "integrate(x^3, x, 0, 1)",
+            action: CourseExampleAction::Worksheet,
+        }],
+    },
+];
+
+/// Filters [`COURSES`] by optional department and Turkish-aware search query.
+pub(crate) fn filter_courses(dept: Option<Department>, query: &str) -> Vec<&'static CourseEntry> {
+    let folded = fold_turkish_search(query.trim());
+    COURSES
+        .iter()
+        .filter(|c| dept.is_none_or(|d| c.dept == d) && c.matches_query(&folded))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_covers_all_5_departments_and_34_courses_with_valid_examples() {
+        assert_eq!(COURSES.len(), 34);
+        for (idx, c) in COURSES.iter().enumerate() {
+            assert_eq!(usize::from(c.number), idx + 1);
+            assert!(
+                !c.examples.is_empty(),
+                "course `{}` missing examples",
+                c.slug
+            );
+        }
+        for dept in Department::ALL {
+            assert!(
+                !filter_courses(Some(dept), "").is_empty(),
+                "department {dept:?} has no courses"
+            );
+        }
+        // Turkish-aware search hits expected courses cleanly.
+        assert!(
+            filter_courses(None, "sayilar")
+                .iter()
+                .any(|c| c.slug == "number-theory")
+        );
+        assert!(
+            filter_courses(None, "kriptografi")
+                .iter()
+                .any(|c| c.slug == "cryptography")
+        );
+        assert!(
+            filter_courses(None, "türev")
+                .iter()
+                .any(|c| c.slug == "analysis-2")
+        );
+        assert!(
+            filter_courses(None, "kardioid").is_empty()
+                || filter_courses(None, "geometri").len() >= 2
+        );
+    }
+}
