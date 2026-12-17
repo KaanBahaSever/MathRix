@@ -286,6 +286,26 @@ fn typst_node(node: &DNode, parent_prec: u8) -> String {
                 TP_REL,
             )
         }
+        DNode::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let r_cnt = usize::from(*rows);
+            let c_cnt = usize::from(*cols);
+            let mut row_strs = Vec::with_capacity(r_cnt);
+            for r in 0..r_cnt {
+                let mut cols_s = Vec::with_capacity(c_cnt);
+                for c in 0..c_cnt {
+                    if let Some(cell) = entries.get(r * c_cnt + c) {
+                        cols_s.push(typst_node(cell, 0));
+                    }
+                }
+                row_strs.push(cols_s.join(", "));
+            }
+            format!("mat({})", row_strs.join("; "))
+        }
+        DNode::Str(s) => format!(r#""{}""#, s.replace('"', r#"\""#)),
         DNode::Error(raw) => format!(r#""{}""#, raw.replace('"', r#"\""#)),
     }
 }
@@ -503,6 +523,29 @@ fn mathml_node(node: &DNode, parent_prec: u8) -> String {
                 TP_REL,
             )
         }
+        DNode::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let r_cnt = usize::from(*rows);
+            let c_cnt = usize::from(*cols);
+            let mut out = String::from("<mrow><mo>[</mo><mtable>");
+            for r in 0..r_cnt {
+                out.push_str("<mtr>");
+                for c in 0..c_cnt {
+                    out.push_str("<mtd>");
+                    if let Some(cell) = entries.get(r * c_cnt + c) {
+                        out.push_str(&mathml_node(cell, 0));
+                    }
+                    out.push_str("</mtd>");
+                }
+                out.push_str("</mtr>");
+            }
+            out.push_str("</mtable><mo>]</mo></mrow>");
+            out
+        }
+        DNode::Str(s) => format!("<mtext>\"{}\"</mtext>", escape_xml(s)),
         DNode::Error(raw) => format!("<merror><mtext>{}</mtext></merror>", escape_xml(raw)),
     }
 }

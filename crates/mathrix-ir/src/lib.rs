@@ -288,7 +288,11 @@ mod tests {
                 verify_snf(arena, *a);
                 verify_snf(arena, *b);
             }
-            Node::Integer(_) | Node::Symbol(_) | Node::Constant(_) => {}
+            Node::Integer(_)
+            | Node::Symbol(_)
+            | Node::Constant(_)
+            | Node::Matrix { .. }
+            | Node::Str(_) => {}
         }
     }
 

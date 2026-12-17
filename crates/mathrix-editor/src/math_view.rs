@@ -201,6 +201,22 @@ fn convert_snode(ast: &SurfaceAst, id: SId, depth: u32) -> DNode {
             lhs: Box::new(convert_snode(ast, *lhs, next)),
             rhs: Box::new(convert_snode(ast, *rhs, next)),
         },
+        SNodeKind::StrLit(s) => DNode::Str(s.clone()),
+        SNodeKind::Matrix { rows } => {
+            let r_cnt = rows.len();
+            let c_cnt = rows.first().map_or(0, Vec::len);
+            let mut entries = Vec::with_capacity(r_cnt * c_cnt);
+            for row in rows {
+                for &cell in row {
+                    entries.push(convert_snode(ast, cell, next));
+                }
+            }
+            DNode::Matrix {
+                rows: u16::try_from(r_cnt).unwrap_or(0),
+                cols: u16::try_from(c_cnt).unwrap_or(0),
+                entries,
+            }
+        }
         SNodeKind::Error(raw) => DNode::Error(raw.clone()),
     }
 }

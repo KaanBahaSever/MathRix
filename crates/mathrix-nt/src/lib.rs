@@ -821,7 +821,31 @@ pub fn is_top_level_factor_call(arena: &mathrix_ir::Arena, expr: ExprId) -> bool
 pub fn eval_nt_calls(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId, Interrupted> {
     rcx.tick()?;
     match rcx.arena.get(expr).clone() {
-        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => Ok(expr),
+        Node::Integer(_)
+        | Node::Rational(_)
+        | Node::Symbol(_)
+        | Node::Constant(_)
+        | Node::Str(_) => Ok(expr),
+        Node::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let mut changed = false;
+            let mut next = Vec::with_capacity(entries.len());
+            for &e in &entries {
+                let ne = eval_nt_calls(rcx, e)?;
+                if ne != e {
+                    changed = true;
+                }
+                next.push(ne);
+            }
+            if changed {
+                rcx.arena.matrix(rows, cols, next)
+            } else {
+                Ok(expr)
+            }
+        }
         Node::Add(xs) => {
             let mut changed = false;
             let mut next = Vec::with_capacity(xs.len());

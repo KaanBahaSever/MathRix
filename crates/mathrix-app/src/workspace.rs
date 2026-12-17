@@ -1978,6 +1978,10 @@ impl MathrixWorkspace {
                 .to_owned(),
             ChipAction::Totient => self.locale.get("chips.totient", "φ(n) Totient").to_owned(),
             ChipAction::Divisors => self.locale.get("chips.divisors", "Divisors").to_owned(),
+            ChipAction::Det => self.locale.get("chips.det", "det(A)").to_owned(),
+            ChipAction::MatInv => self.locale.get("chips.mat_inv", "A⁻¹").to_owned(),
+            ChipAction::Rref => self.locale.get("chips.rref", "RREF").to_owned(),
+            ChipAction::Eig => self.locale.get("chips.eig", "eig(A)").to_owned(),
             ChipAction::SolveOde => self.locale.get("chips.solve_ode", "Solve ODE").to_owned(),
             ChipAction::ComputeInComplex => self
                 .locale
@@ -6060,6 +6064,8 @@ const fn input_kind_label(kind: InputKind, is_tr: bool) -> &'static str {
         (InputKind::ConstantExpr, true) => "İfade",
         (InputKind::ConstantExpr, false) => "Expression",
         (InputKind::Invalid, true) => "Girdi",
+        (InputKind::Matrix, true) => "Matris",
+        (InputKind::Matrix, false) => "Matrix",
         (InputKind::Invalid, false) => "Input",
     }
 }
@@ -6164,6 +6170,22 @@ fn build_request_body(
         }),
         ChipAction::Divisors => Ok(RequestBody::Eval {
             input: format!("divisors({canonical})"),
+            opts,
+        }),
+        ChipAction::Det => Ok(RequestBody::Eval {
+            input: format!("det({canonical})"),
+            opts,
+        }),
+        ChipAction::MatInv => Ok(RequestBody::Eval {
+            input: format!("inv({canonical})"),
+            opts,
+        }),
+        ChipAction::Rref => Ok(RequestBody::Eval {
+            input: format!("rref({canonical})"),
+            opts,
+        }),
+        ChipAction::Eig => Ok(RequestBody::Eval {
+            input: format!("eig({canonical})"),
             opts,
         }),
         _ => Err(stub_msg.to_owned()),

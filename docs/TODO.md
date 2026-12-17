@@ -92,10 +92,18 @@
 
 ---
 
+## Sprint 8 — Matrices, Linear Algebra (`mathrix-linalg`), SI Units (`mathrix-units`) & 2D Matrix Layout (`v0.3` Phase 1)
+- [x] **Matrix Syntax, CoreIR, 2D Stretchy Brackets & Multi-Format Export (`mathrix-ir`, `mathrix-syntax`, `mathrix-mathlayout`, `mathrix-editor`, `mathrix-export`):** Added `Node::Matrix { rows, cols, entries }`, `Node::Str`, and 16 built-ins (`det`, `inv`, `transpose`, `trace`, `rank`, `rref`, `eig`, `nullspace`, `lu`, `qr`, `svd`, `dot`, `cross`, `norm`, `matsolve`, `convert`); parsed `[[1, 2], [3, 4]]` matrices, `[1, 2, 3]` vectors, and quoted unit strings with lossless `print_code` round-trip; implemented neutral-ink aligned 2D `[ ... ]` matrix rendering in `mathrix-mathlayout` + `MathView` and LaTeX (`\begin{bmatrix}`), Typst (`mat(...)`), MathML (`<mtable>`), and SVG export
+- [x] **Pure-Rust Linear Algebra Crate (`crates/mathrix-linalg`, 10th `MIT OR Apache-2.0` Wall, `#![forbid(unsafe_code)]`):** Zero external GPL/FFI dependencies; exact rational engine (`add/sub/mul/pow`, `A^(-1)`, `A^0 = I`, `transpose`, `trace`, exact `det` with zero rounding error on 4×4/5×5 Hilbert matrices, Gauss-Jordan `rref`, `rank`, `inv`, `nullspace`, `matsolve`, `dot`, 3D `cross`, exact `norm_sq`) plus numerically stable `f64` partial-pivoted `PA = LU`, Householder `QR`, one-sided Jacobi `SVD`, and Hessenberg + Francis double-shift QR `eig` (exact algebraic closed form for 2×2, `ℝ/ℂ`-aware), verified by 35+ unit/integration tests
+- [x] **Pure-Rust SI Units & Dimensional Analysis (`crates/mathrix-units`, 11th `MIT OR Apache-2.0` Wall, `#![forbid(unsafe_code)]`):** 7-component SI base dimension vector `[L, M, T, I, Θ, N, J]`, compound expression parser (`kg*m/s^2`, `m/s^2`, `km/h`, `1/s`), exact 2019 SI definitions across length/time/mass/force/pressure/energy/power/frequency/angle (`π`-exact `deg↔rad`)/velocity/acceleration/affine temperature (`K`/`°C`/`°F`), explicit `DimensionMismatch` errors (zero silent fabrication), wired into `convert(val, "from", "to")` across worker/CLI/MCP
+- [x] **Matrix Smart Chips, 2D Keypad, `Ctrl+K` Reference & Live `Courses` (`mathrix-classify`, `mathrix-app`):** Added K10-bounded matrix chips (`det(A)`, `A⁻¹`, `RREF`, `eig(A)`), 2D keypad buttons (`[[□,□],[□,□]]`, `det(□)`, `rref(□)`, `convert(□,"m","ft")`), 6 bilingual EN/TR `Ctrl+K` reference cards, and marked Linear Algebra & Scientific Computing/Units live in `Courses` (`Ctrl+D`)
+
+---
+
 ## Upcoming Milestones (Tracked in `docs/ROADMAP.md`)
 - [ ] **`v0.1` Completion:** Interactive in-place 2D `MathEditor` tree cursor/selection, full `OpSpec` registry, PDF (`krilla`) / PNG (`tiny-skia`) exporters
 - [ ] **`v0.2` Remainder:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits
-- [ ] **`v0.3` & `v0.3.x`:** `mathrix-linalg` (`faer`), `mathrix-ode`, `mathrix-units`, `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
+- [ ] **`v0.3` Remainder & `v0.3.x`:** `mathrix-ode`, `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
 - [ ] **`v0.4` & `v0.4.x`:** `mathrix-structures` + `mathrix-proof` Layer 1 (`Proven`/`Refuted`/`Unknown`), Lebesgue measure, Borel/Baire, finite topologies/σ-algebras/groups, Markov, PDE grids, GPU `df64` GEMM + Freivalds
 - [ ] **`v0.5`:** Interactive Proof Notebook (Layer 2), Rubi Phase 2 compile-time rule compiler
 - [ ] **`v0.6+`:** `mathrix-lean` (external Lean 4 LSP), `mathrix-geom` (LM/DogLeg), optional PARI/GAP

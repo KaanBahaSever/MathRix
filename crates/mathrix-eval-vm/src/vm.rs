@@ -596,6 +596,8 @@ fn compile_node(
             Err(CompileError::UnsupportedFunction(syms.name(*s).to_owned()))
         }
         Node::Rel(_, _, _) => Err(CompileError::RelationalExpression),
+        Node::Matrix { .. } => Err(CompileError::UnsupportedFunction("matrix".to_owned())),
+        Node::Str(_) => Err(CompileError::UnsupportedFunction("string".to_owned())),
     }
 }
 

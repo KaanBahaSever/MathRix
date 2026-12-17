@@ -31,6 +31,12 @@ impl Rule for SimplifyAddRule {
         let Node::Add(terms) = cx.arena.get(e).clone() else {
             return Ok(None);
         };
+        if terms
+            .iter()
+            .any(|&t| matches!(cx.arena.get(t), Node::Matrix { .. }))
+        {
+            return Ok(None);
+        }
 
         // Propagate Undefined.
         if terms
@@ -211,7 +217,12 @@ fn collect_domain_assumptions(
                 stack.push(a);
                 stack.push(b);
             }
-            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Constant(_)
+            | Node::Matrix { .. }
+            | Node::Str(_) => {}
         }
     }
     Ok(())
@@ -253,6 +264,13 @@ impl Rule for SimplifyMulRule {
         let Node::Mul(factors) = cx.arena.get(e).clone() else {
             return Ok(None);
         };
+        // Matrices are non-commutative and evaluated by `mathrix-linalg`.
+        if factors
+            .iter()
+            .any(|&f| matches!(cx.arena.get(f), Node::Matrix { .. }))
+        {
+            return Ok(None);
+        }
 
         if factors
             .iter()
@@ -462,6 +480,9 @@ impl Rule for SimplifyPowRule {
         let Node::Pow(base, exp) = cx.arena.get(e).clone() else {
             return Ok(None);
         };
+        if matches!(cx.arena.get(base), Node::Matrix { .. }) {
+            return Ok(None);
+        }
 
         if matches!(cx.arena.get(base), Node::Constant(Constant::Undefined))
             || matches!(cx.arena.get(exp), Node::Constant(Constant::Undefined))
@@ -641,6 +662,13 @@ impl Rule for DistributeRule {
         let Node::Mul(factors) = cx.arena.get(e).clone() else {
             return Ok(None);
         };
+        // Matrices are non-commutative and evaluated by `mathrix-linalg`.
+        if factors
+            .iter()
+            .any(|&f| matches!(cx.arena.get(f), Node::Matrix { .. }))
+        {
+            return Ok(None);
+        }
         let Some(sum_idx) = factors
             .iter()
             .position(|&f| matches!(cx.arena.get(f), Node::Add(_)))
@@ -686,6 +714,9 @@ impl Rule for BinomialExpandRule {
         let Node::Pow(base, exp) = cx.arena.get(e).clone() else {
             return Ok(None);
         };
+        if matches!(cx.arena.get(base), Node::Matrix { .. }) {
+            return Ok(None);
+        }
         let Node::Add(terms) = cx.arena.get(base).clone() else {
             return Ok(None);
         };

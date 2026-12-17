@@ -2937,6 +2937,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathrix-linalg"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-ir",
+ "mathrix-num",
+ "mathrix-syntax",
+ "thiserror",
+]
+
+[[package]]
 name = "mathrix-mathlayout"
 version = "0.1.0-alpha.0"
 dependencies = [
@@ -3077,12 +3087,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathrix-units"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-num",
+ "thiserror",
+]
+
+[[package]]
 name = "mathrix-worker"
 version = "0.1.0-alpha.0"
 dependencies = [
  "libc",
  "mathrix-calculus",
  "mathrix-ir",
+ "mathrix-linalg",
  "mathrix-nt",
  "mathrix-num",
  "mathrix-proto",
@@ -3091,6 +3110,7 @@ dependencies = [
  "mathrix-solve",
  "mathrix-steps",
  "mathrix-syntax",
+ "mathrix-units",
  "rustc-hash 2.1.5",
  "smallvec",
  "windows-sys 0.61.2",

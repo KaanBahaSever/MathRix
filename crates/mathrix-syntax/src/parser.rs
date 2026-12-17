@@ -310,7 +310,7 @@ impl<'a> Parser<'a> {
     fn can_implicit_mul(&self, lhs: SId) -> bool {
         let rhs_ok = matches!(
             self.peek().kind,
-            TokenKind::Ident(_) | TokenKind::LParen | TokenKind::Sqrt
+            TokenKind::Ident(_) | TokenKind::LParen | TokenKind::LBracket | TokenKind::Sqrt
         );
         if !rhs_ok {
             return false;
@@ -381,6 +381,11 @@ impl<'a> Parser<'a> {
                     span,
                 )
             }
+            TokenKind::Str(s) => {
+                self.bump();
+                self.push(SNodeKind::StrLit(s), tok.span)
+            }
+            TokenKind::LBracket => self.parse_bracket_literal(),
             TokenKind::LParen => {
                 let open = self.bump();
                 if matches!(self.peek().kind, TokenKind::RParen) {
@@ -419,6 +424,62 @@ impl<'a> Parser<'a> {
                     tok.span,
                 )
             }
+        }
+    }
+
+    fn parse_bracket_literal(&mut self) -> SId {
+        let open = self.bump(); // `[`
+        if matches!(self.peek().kind, TokenKind::RBracket) {
+            let close = self.bump();
+            let span = open.span.merge(close.span);
+            return self.error_node("EmptyMatrix", "empty matrix/vector `[]`", span);
+        }
+        let mut elems = Vec::new();
+        loop {
+            elems.push(self.parse_expr(0));
+            if matches!(self.peek().kind, TokenKind::ArgSep) {
+                self.bump();
+                if matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
+                    let sp = self.peek().span;
+                    elems.push(self.error_node(
+                        "TrailingSeparator",
+                        "expected element after separator",
+                        sp,
+                    ));
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let close_span = if matches!(self.peek().kind, TokenKind::RBracket) {
+            self.bump().span
+        } else if self.depth_exceeded {
+            return self.push(SNodeKind::Error(String::new()), open.span);
+        } else {
+            let end = self.peek().span.end;
+            let span = open.span.merge(Span::new(end, end));
+            return self.error_node("UnclosedBracket", "expected closing `]`", span);
+        };
+        let span = open.span.merge(close_span);
+
+        // If every element is itself a single-row `[...]` literal, form a 2D matrix `[[...], [...]]`.
+        let all_row_vecs = elems.iter().all(|&id| {
+            matches!(
+                &self.nodes[id.0 as usize].kind,
+                SNodeKind::Matrix { rows } if rows.len() == 1
+            )
+        });
+        if all_row_vecs {
+            let mut rows = Vec::with_capacity(elems.len());
+            for id in elems {
+                if let SNodeKind::Matrix { rows: mut r } = self.nodes[id.0 as usize].kind.clone() {
+                    rows.push(r.remove(0));
+                }
+            }
+            self.push(SNodeKind::Matrix { rows }, span)
+        } else {
+            self.push(SNodeKind::Matrix { rows: vec![elems] }, span)
         }
     }
 
@@ -586,5 +647,27 @@ fn is_known_fn_name(name: &str) -> bool {
             | "divisors"
             | "crt"
             | "jacobi"
+            | "det"
+            | "inv"
+            | "transpose"
+            | "trans"
+            | "trace"
+            | "tr"
+            | "rank"
+            | "rref"
+            | "eig"
+            | "eigenvalues"
+            | "nullspace"
+            | "ker"
+            | "kernel"
+            | "lu"
+            | "qr"
+            | "svd"
+            | "dot"
+            | "cross"
+            | "norm"
+            | "matsolve"
+            | "linsolve"
+            | "convert"
     )
 }

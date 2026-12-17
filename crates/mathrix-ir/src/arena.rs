@@ -159,6 +159,38 @@ pub enum BuiltinFn {
     Crt,
     /// Jacobi / Legendre symbol `jacobi(a, n)`.
     Jacobi,
+    /// Matrix determinant `det(A)`.
+    Det,
+    /// Matrix inverse `inv(A)`.
+    Inv,
+    /// Matrix transpose `transpose(A)`.
+    Transpose,
+    /// Matrix trace `trace(A)`.
+    Trace,
+    /// Matrix rank `rank(A)`.
+    Rank,
+    /// Reduced row echelon form `rref(A)`.
+    Rref,
+    /// Matrix eigenvalues `eig(A)`.
+    Eig,
+    /// Matrix nullspace basis `nullspace(A)`.
+    Nullspace,
+    /// Partial-pivoted LU factorization `lu(A)`.
+    Lu,
+    /// Householder QR factorization `qr(A)`.
+    Qr,
+    /// Singular values `svd(A)`.
+    Svd,
+    /// Vector dot product `dot(u, v)`.
+    Dot,
+    /// 3D vector cross product `cross(u, v)`.
+    Cross,
+    /// Euclidean vector / Frobenius matrix norm `norm(v)`.
+    Norm,
+    /// Exact linear system solver `matsolve(A, b)`.
+    MatSolve,
+    /// Physical SI unit conversion `convert(value, "from", "to")`.
+    UnitConvert,
 }
 
 impl BuiltinFn {
@@ -200,6 +232,22 @@ impl BuiltinFn {
             Self::Divisors => "divisors",
             Self::Crt => "crt",
             Self::Jacobi => "jacobi",
+            Self::Det => "det",
+            Self::Inv => "inv",
+            Self::Transpose => "transpose",
+            Self::Trace => "trace",
+            Self::Rank => "rank",
+            Self::Rref => "rref",
+            Self::Eig => "eig",
+            Self::Nullspace => "nullspace",
+            Self::Lu => "lu",
+            Self::Qr => "qr",
+            Self::Svd => "svd",
+            Self::Dot => "dot",
+            Self::Cross => "cross",
+            Self::Norm => "norm",
+            Self::MatSolve => "matsolve",
+            Self::UnitConvert => "convert",
         }
     }
 
@@ -247,6 +295,22 @@ impl BuiltinFn {
             ("divisors", 1) => Some(Self::Divisors),
             ("crt", 4) => Some(Self::Crt),
             ("jacobi", 2) => Some(Self::Jacobi),
+            ("det", 1) => Some(Self::Det),
+            ("inv", 1) => Some(Self::Inv),
+            ("transpose" | "trans", 1) => Some(Self::Transpose),
+            ("trace" | "tr", 1) => Some(Self::Trace),
+            ("rank", 1) => Some(Self::Rank),
+            ("rref", 1) => Some(Self::Rref),
+            ("eig" | "eigenvalues", 1) => Some(Self::Eig),
+            ("nullspace" | "ker" | "kernel", 1) => Some(Self::Nullspace),
+            ("lu", 1) => Some(Self::Lu),
+            ("qr", 1) => Some(Self::Qr),
+            ("svd", 1) => Some(Self::Svd),
+            ("dot", 2) => Some(Self::Dot),
+            ("cross", 2) => Some(Self::Cross),
+            ("norm", 1) => Some(Self::Norm),
+            ("matsolve" | "linsolve", 2) => Some(Self::MatSolve),
+            ("convert", 3) => Some(Self::UnitConvert),
             _ => None,
         }
     }
@@ -323,6 +387,17 @@ pub enum Node {
     Apply(Func, Box<[ExprId]>),
     /// Binary relation `lhs op rhs`.
     Rel(RelOp, ExprId, ExprId),
+    /// Dense row-major `rows × cols` matrix (`entries.len() == usize::from(rows) * usize::from(cols)`).
+    Matrix {
+        /// Number of rows (`>= 1`).
+        rows: u16,
+        /// Number of columns (`>= 1`).
+        cols: u16,
+        /// Row-major entries.
+        entries: Box<[ExprId]>,
+    },
+    /// Immutable UTF-8 string literal (e.g. SI unit specifier `"m/s^2"`).
+    Str(Box<str>),
 }
 
 /// Resource limits for a single per-job [`Arena`].
@@ -530,6 +605,26 @@ impl Arena {
         self.intern(Node::Rel(op, lhs, rhs))
     }
 
+    /// Convenience helper: intern a dense row-major matrix (`entries.len() == rows * cols`).
+    pub fn matrix(
+        &mut self,
+        rows: u16,
+        cols: u16,
+        entries: Vec<ExprId>,
+    ) -> Result<ExprId, Interrupted> {
+        debug_assert_eq!(entries.len(), usize::from(rows) * usize::from(cols));
+        self.intern(Node::Matrix {
+            rows,
+            cols,
+            entries: entries.into_boxed_slice(),
+        })
+    }
+
+    /// Convenience helper: intern a UTF-8 string literal.
+    pub fn str_lit(&mut self, s: impl Into<Box<str>>) -> Result<ExprId, Interrupted> {
+        self.intern(Node::Str(s.into()))
+    }
+
     /// Re-interns an expression rooted at `id` from `other` into `self` (DAG-preserving).
     ///
     /// Assumes both arenas share the same [`SymbolTable`].
@@ -583,6 +678,18 @@ impl Arena {
                 let r = self.import_rec(other, *rhs, memo)?;
                 self.rel(*op, l, r)?
             }
+            Node::Matrix {
+                rows,
+                cols,
+                entries,
+            } => {
+                let mut out = Vec::with_capacity(entries.len());
+                for &entry in entries {
+                    out.push(self.import_rec(other, entry, memo)?);
+                }
+                self.matrix(*rows, *cols, out)?
+            }
+            Node::Str(s) => self.str_lit(s.clone())?,
         };
         memo.insert(id, mapped);
         Ok(mapped)
@@ -633,6 +740,22 @@ impl Arena {
                 .cmp(&ob.rank())
                 .then_with(|| self.cmp(syms, *la, *lb))
                 .then_with(|| self.cmp(syms, *ra_id, *rb_id)),
+            (
+                Node::Matrix {
+                    rows: ra_rows,
+                    cols: ra_cols,
+                    entries: ea,
+                },
+                Node::Matrix {
+                    rows: rb_rows,
+                    cols: rb_cols,
+                    entries: eb,
+                },
+            ) => ra_rows
+                .cmp(rb_rows)
+                .then_with(|| ra_cols.cmp(rb_cols))
+                .then_with(|| cmp_slice_fwd(self, syms, ea, eb)),
+            (Node::Str(sa), Node::Str(sb)) => sa.cmp(sb),
             // Numbers were already handled above; different variants have different kind ranks.
             _ => unreachable!("same kind rank implies matching variant"),
         }
@@ -658,10 +781,15 @@ impl Arena {
             return;
         }
         match self.get(id) {
-            Node::Integer(_) | Node::Rational(_) | Node::Constant(_) => {}
+            Node::Integer(_) | Node::Rational(_) | Node::Constant(_) | Node::Str(_) => {}
             Node::Symbol(s) => out.push(*s),
             Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => {
                 for &child in xs {
+                    self.collect_symbols(child, visited, out);
+                }
+            }
+            Node::Matrix { entries, .. } => {
+                for &child in entries {
                     self.collect_symbols(child, visited, out);
                 }
             }
@@ -696,6 +824,8 @@ const fn node_kind_rank(n: &Node) -> u8 {
         Node::Add(_) => 5,
         Node::Apply(_, _) => 6,
         Node::Rel(_, _, _) => 7,
+        Node::Matrix { .. } => 8,
+        Node::Str(_) => 9,
     }
 }
 

@@ -317,6 +317,47 @@ fn fmt_code(node: &DNode, parent_prec: u8, out: &mut String) {
                 out.push(')');
             }
         }
+        DNode::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let r_cnt = usize::from(*rows);
+            let c_cnt = usize::from(*cols);
+            if r_cnt == 1 {
+                out.push('[');
+                for (c, cell) in entries.iter().enumerate() {
+                    if c > 0 {
+                        out.push_str(", ");
+                    }
+                    fmt_code(cell, 0, out);
+                }
+                out.push(']');
+            } else {
+                out.push('[');
+                for r in 0..r_cnt {
+                    if r > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push('[');
+                    for c in 0..c_cnt {
+                        if c > 0 {
+                            out.push_str(", ");
+                        }
+                        if let Some(cell) = entries.get(r * c_cnt + c) {
+                            fmt_code(cell, 0, out);
+                        }
+                    }
+                    out.push(']');
+                }
+                out.push(']');
+            }
+        }
+        DNode::Str(s) => {
+            out.push('"');
+            out.push_str(s);
+            out.push('"');
+        }
         DNode::Error(raw) => {
             out.push_str("<error:");
             out.push_str(raw);
@@ -532,6 +573,34 @@ fn fmt_latex(node: &DNode, parent_prec: u8, out: &mut String) {
             });
             out.push(' ');
             fmt_latex(rhs, P_REL, out);
+        }
+        DNode::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let r_cnt = usize::from(*rows);
+            let c_cnt = usize::from(*cols);
+            out.push_str("\\begin{bmatrix}");
+            for r in 0..r_cnt {
+                if r > 0 {
+                    out.push_str(" \\\\ ");
+                }
+                for c in 0..c_cnt {
+                    if c > 0 {
+                        out.push_str(" & ");
+                    }
+                    if let Some(cell) = entries.get(r * c_cnt + c) {
+                        fmt_latex(cell, 0, out);
+                    }
+                }
+            }
+            out.push_str("\\end{bmatrix}");
+        }
+        DNode::Str(s) => {
+            out.push_str("\\text{");
+            out.push_str(s);
+            out.push('}');
         }
         DNode::Error(raw) => {
             out.push_str("\\text{");
@@ -782,6 +851,52 @@ fn fmt_unicode(node: &DNode, parent_prec: u8, fmt: &NumberFormat, out: &mut Stri
             });
             out.push(' ');
             fmt_unicode(rhs, P_REL, fmt, out);
+        }
+        DNode::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let r_cnt = usize::from(*rows);
+            let c_cnt = usize::from(*cols);
+            let sep = if fmt.mark == DecimalMark::Comma {
+                "; "
+            } else {
+                ", "
+            };
+            if r_cnt == 1 {
+                out.push('[');
+                for (c, cell) in entries.iter().enumerate() {
+                    if c > 0 {
+                        out.push_str(sep);
+                    }
+                    fmt_unicode(cell, 0, fmt, out);
+                }
+                out.push(']');
+            } else {
+                out.push('[');
+                for r in 0..r_cnt {
+                    if r > 0 {
+                        out.push_str(sep);
+                    }
+                    out.push('[');
+                    for c in 0..c_cnt {
+                        if c > 0 {
+                            out.push_str(sep);
+                        }
+                        if let Some(cell) = entries.get(r * c_cnt + c) {
+                            fmt_unicode(cell, 0, fmt, out);
+                        }
+                    }
+                    out.push(']');
+                }
+                out.push(']');
+            }
+        }
+        DNode::Str(s) => {
+            out.push('"');
+            out.push_str(s);
+            out.push('"');
         }
         DNode::Error(raw) => out.push_str(raw),
     }

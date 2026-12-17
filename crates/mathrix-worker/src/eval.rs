@@ -16,6 +16,7 @@ use mathrix_ir::{
     DomainMode, EvalContext, ExprId, Func, Interrupted, LowerError, Node, SymbolId, SymbolTable,
     lower, to_display,
 };
+use mathrix_linalg::{LinalgError, eval_linalg_calls};
 use mathrix_nt::{eval_nt_calls, is_top_level_factor_call};
 use mathrix_num::{Ball, Precision, Rational};
 use mathrix_proto::{
@@ -36,6 +37,7 @@ use mathrix_steps::{
 use mathrix_syntax::{
     DiagnosticSeverity, NumberFormat, ParseConfig, parse, print_code, print_latex, print_unicode,
 };
+use mathrix_units::{UnitError, convert_rational};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -188,7 +190,17 @@ pub fn run_eval(
             &mut sink,
         );
         let expanded_calc = eval_calculus_directives(&mut rcx, expr).map_err(map_interrupted)?;
-        let pre_nt = simplify(&mut rcx, expanded_calc, goal).map_err(map_interrupted)?;
+        let pre_linalg = simplify(&mut rcx, expanded_calc, goal).map_err(map_interrupted)?;
+        let after_units = eval_unit_convert_calls(rcx.arena, rcx.syms, pre_linalg, cancel)
+            .map_err(map_unit_error)?;
+        let after_linalg =
+            eval_linalg_calls(rcx.arena, rcx.syms, after_units, eval_ctx.domain, cancel)
+                .map_err(map_linalg_error)?;
+        let pre_nt = if after_linalg == pre_linalg {
+            pre_linalg
+        } else {
+            simplify(&mut rcx, after_linalg, goal).map_err(map_interrupted)?
+        };
         let preserve_factored = is_top_level_factor_call(rcx.arena, pre_nt);
         let after_nt = eval_nt_calls(&mut rcx, pre_nt).map_err(map_interrupted)?;
         let out = if preserve_factored || after_nt == pre_nt {
@@ -213,7 +225,17 @@ pub fn run_eval(
             &mut sink,
         );
         let expanded_calc = eval_calculus_directives(&mut rcx, expr).map_err(map_interrupted)?;
-        let pre_nt = simplify(&mut rcx, expanded_calc, goal).map_err(map_interrupted)?;
+        let pre_linalg = simplify(&mut rcx, expanded_calc, goal).map_err(map_interrupted)?;
+        let after_units = eval_unit_convert_calls(rcx.arena, rcx.syms, pre_linalg, cancel)
+            .map_err(map_unit_error)?;
+        let after_linalg =
+            eval_linalg_calls(rcx.arena, rcx.syms, after_units, eval_ctx.domain, cancel)
+                .map_err(map_linalg_error)?;
+        let pre_nt = if after_linalg == pre_linalg {
+            pre_linalg
+        } else {
+            simplify(&mut rcx, after_linalg, goal).map_err(map_interrupted)?
+        };
         let preserve_factored = is_top_level_factor_call(rcx.arena, pre_nt);
         let after_nt = eval_nt_calls(&mut rcx, pre_nt).map_err(map_interrupted)?;
         let out = if preserve_factored || after_nt == pre_nt {
@@ -714,7 +736,12 @@ fn contains_calculus_directive(arena: &Arena, syms: &SymbolTable, root: ExprId) 
             continue;
         }
         match arena.get(id) {
-            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Constant(_)
+            | Node::Str(_) => {}
+            Node::Matrix { entries, .. } => stack.extend_from_slice(entries),
             Node::Add(xs) | Node::Mul(xs) => stack.extend_from_slice(xs),
             Node::Pow(a, b) | Node::Rel(_, a, b) => {
                 stack.push(*a);
@@ -1352,8 +1379,9 @@ fn collect_free_symbols(arena: &Arena, root: ExprId) -> Vec<SymbolId> {
             Node::Symbol(s) => {
                 syms.insert(*s);
             }
-            Node::Integer(_) | Node::Rational(_) | Node::Constant(_) => {}
+            Node::Integer(_) | Node::Rational(_) | Node::Constant(_) | Node::Str(_) => {}
             Node::Add(xs) | Node::Mul(xs) => stack.extend_from_slice(xs),
+            Node::Matrix { entries, .. } => stack.extend_from_slice(entries),
             Node::Pow(a, b) | Node::Rel(_, a, b) => {
                 stack.push(*a);
                 stack.push(*b);
@@ -1378,8 +1406,13 @@ fn contains_undefined(arena: &Arena, root: ExprId) -> bool {
         }
         match arena.get(id) {
             Node::Constant(Constant::Undefined) => return true,
-            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Constant(_)
+            | Node::Str(_) => {}
             Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => stack.extend_from_slice(xs),
+            Node::Matrix { entries, .. } => stack.extend_from_slice(entries),
             Node::Pow(a, b) | Node::Rel(_, a, b) => {
                 stack.push(*a);
                 stack.push(*b);
@@ -1400,8 +1433,13 @@ fn contains_huge_power(arena: &Arena, root: ExprId) -> bool {
             return true;
         }
         match arena.get(id) {
-            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Constant(_)
+            | Node::Str(_) => {}
             Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => stack.extend_from_slice(xs),
+            Node::Matrix { entries, .. } => stack.extend_from_slice(entries),
             Node::Pow(a, b) | Node::Rel(_, a, b) => {
                 stack.push(*a);
                 stack.push(*b);
@@ -1409,6 +1447,212 @@ fn contains_huge_power(arena: &Arena, root: ExprId) -> bool {
         }
     }
     false
+}
+
+fn map_linalg_error(err: LinalgError) -> ErrorDto {
+    match err {
+        LinalgError::Interrupted(i) => map_interrupted(i),
+        other => ErrorDto {
+            kind: ErrorKind::Domain,
+            message: other.to_string(),
+            span: None,
+        },
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn map_unit_error(err: UnitError) -> ErrorDto {
+    ErrorDto {
+        kind: ErrorKind::Domain,
+        message: err.to_string(),
+        span: None,
+    }
+}
+
+fn eval_unit_convert_calls(
+    arena: &mut Arena,
+    syms: &SymbolTable,
+    expr: ExprId,
+    cancel: &CancelToken,
+) -> Result<ExprId, UnitError> {
+    if cancel.is_cancelled() {
+        return Err(UnitError::Parse {
+            expr: "convert".to_owned(),
+            reason: "cancelled",
+        });
+    }
+    match arena.get(expr).clone() {
+        Node::Integer(_)
+        | Node::Rational(_)
+        | Node::Symbol(_)
+        | Node::Constant(_)
+        | Node::Str(_) => Ok(expr),
+        Node::Add(xs) => {
+            let mut changed = false;
+            let mut next = Vec::with_capacity(xs.len());
+            for &c in &xs {
+                let nc = eval_unit_convert_calls(arena, syms, c, cancel)?;
+                if nc != c {
+                    changed = true;
+                }
+                next.push(nc);
+            }
+            if changed {
+                arena.add(next).map_err(|_| UnitError::ExponentOverflow)
+            } else {
+                Ok(expr)
+            }
+        }
+        Node::Mul(xs) => {
+            let mut changed = false;
+            let mut next = Vec::with_capacity(xs.len());
+            for &c in &xs {
+                let nc = eval_unit_convert_calls(arena, syms, c, cancel)?;
+                if nc != c {
+                    changed = true;
+                }
+                next.push(nc);
+            }
+            if changed {
+                arena.mul(next).map_err(|_| UnitError::ExponentOverflow)
+            } else {
+                Ok(expr)
+            }
+        }
+        Node::Pow(b, e) => {
+            let nb = eval_unit_convert_calls(arena, syms, b, cancel)?;
+            let ne = eval_unit_convert_calls(arena, syms, e, cancel)?;
+            if nb != b || ne != e {
+                arena.pow(nb, ne).map_err(|_| UnitError::ExponentOverflow)
+            } else {
+                Ok(expr)
+            }
+        }
+        Node::Rel(op, l, r) => {
+            let nl = eval_unit_convert_calls(arena, syms, l, cancel)?;
+            let nr = eval_unit_convert_calls(arena, syms, r, cancel)?;
+            if nl != l || nr != r {
+                arena
+                    .rel(op, nl, nr)
+                    .map_err(|_| UnitError::ExponentOverflow)
+            } else {
+                Ok(expr)
+            }
+        }
+        Node::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let mut changed = false;
+            let mut next = Vec::with_capacity(entries.len());
+            for &e in &entries {
+                let ne = eval_unit_convert_calls(arena, syms, e, cancel)?;
+                if ne != e {
+                    changed = true;
+                }
+                next.push(ne);
+            }
+            if changed {
+                arena
+                    .matrix(rows, cols, next)
+                    .map_err(|_| UnitError::ExponentOverflow)
+            } else {
+                Ok(expr)
+            }
+        }
+        Node::Apply(Func::Builtin(BuiltinFn::UnitConvert), args) if args.len() == 3 => {
+            let val_id = eval_unit_convert_calls(arena, syms, args[0], cancel)?;
+            let from_u = match arena.get(args[1]) {
+                Node::Str(s) => s.to_string(),
+                _ => format_expr_code(arena, syms, args[1]),
+            };
+            let to_u = match arena.get(args[2]) {
+                Node::Str(s) => s.to_string(),
+                _ => format_expr_code(arena, syms, args[2]),
+            };
+            // Extract exact rational value (handling `k * pi` cleanly for `convert(pi, "rad", "deg")`!).
+            let (rat_val, extra_pi_pow) =
+                extract_unit_numeric(arena, val_id).ok_or_else(|| UnitError::Parse {
+                    expr: "value".to_owned(),
+                    reason: "convert value must be an exact numeric expression",
+                })?;
+            let converted = convert_rational(&rat_val, &from_u, &to_u)?;
+            let total_pi_pow = converted
+                .pi_pow
+                .checked_add(extra_pi_pow)
+                .ok_or(UnitError::ExponentOverflow)?;
+            let coeff_id = arena
+                .rat(converted.coeff)
+                .map_err(|_| UnitError::ExponentOverflow)?;
+            if total_pi_pow == 0 {
+                Ok(coeff_id)
+            } else {
+                let pi = arena
+                    .constant(Constant::Pi)
+                    .map_err(|_| UnitError::ExponentOverflow)?;
+                let pi_factor = if total_pi_pow == 1 {
+                    pi
+                } else {
+                    let p_exp = arena
+                        .int(i64::from(total_pi_pow))
+                        .map_err(|_| UnitError::ExponentOverflow)?;
+                    arena
+                        .pow(pi, p_exp)
+                        .map_err(|_| UnitError::ExponentOverflow)?
+                };
+                arena
+                    .mul(vec![coeff_id, pi_factor])
+                    .map_err(|_| UnitError::ExponentOverflow)
+            }
+        }
+        Node::Apply(f, args) => {
+            let mut changed = false;
+            let mut next = Vec::with_capacity(args.len());
+            for &a in &args {
+                let na = eval_unit_convert_calls(arena, syms, a, cancel)?;
+                if na != a {
+                    changed = true;
+                }
+                next.push(na);
+            }
+            if changed {
+                arena
+                    .intern(Node::Apply(f, next.into_boxed_slice()))
+                    .map_err(|_| UnitError::ExponentOverflow)
+            } else {
+                Ok(expr)
+            }
+        }
+    }
+}
+
+fn extract_unit_numeric(arena: &Arena, id: ExprId) -> Option<(Rational, i8)> {
+    match arena.get(id) {
+        Node::Integer(i) => Some((Rational::from_integer(i.clone()), 0)),
+        Node::Rational(r) => Some((r.clone(), 0)),
+        Node::Constant(Constant::Pi) => Some((Rational::one(), 1)),
+        Node::Mul(xs) => {
+            let mut coeff = Rational::one();
+            let mut pi_pow: i8 = 0;
+            for &c in xs {
+                let (r, p) = extract_unit_numeric(arena, c)?;
+                coeff = coeff * r;
+                pi_pow = pi_pow.checked_add(p)?;
+            }
+            Some((coeff, pi_pow))
+        }
+        Node::Pow(b, e) if matches!(arena.get(*b), Node::Constant(Constant::Pi)) => {
+            if let Node::Integer(k) = arena.get(*e)
+                && let Some(kv) = k.to_i64()
+                && let Ok(p) = i8::try_from(kv)
+            {
+                return Some((Rational::one(), p));
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn to_eval_ctx(opts: &EvalOpts) -> EvalContext {
@@ -1515,7 +1759,12 @@ fn expr_contains_tan(arena: &Arena, root: ExprId) -> bool {
                 stack.push(*a);
                 stack.push(*b);
             }
-            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Constant(_)
+            | Node::Str(_) => {}
+            Node::Matrix { entries, .. } => stack.extend_from_slice(entries),
         }
     }
     false

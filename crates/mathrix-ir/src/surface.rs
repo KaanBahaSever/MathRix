@@ -96,6 +96,13 @@ pub enum SNodeKind {
         /// Right-hand side.
         rhs: SId,
     },
+    /// Quoted string literal (e.g. unit names `"m/s^2"` in `convert(...)`).
+    StrLit(String),
+    /// Matrix or row-vector literal `[[a, b], [c, d]]` or `[a, b, c]`.
+    Matrix {
+        /// Row-major grid of cell expression IDs (`rows.len() >= 1`).
+        rows: Vec<Vec<SId>>,
+    },
     /// Parse error recovery node preserving raw source fragment.
     Error(String),
 }

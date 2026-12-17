@@ -123,7 +123,31 @@ pub fn limit(
 pub fn eval_limit_calls(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId, Interrupted> {
     rcx.tick()?;
     match rcx.arena.get(expr).clone() {
-        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => Ok(expr),
+        Node::Integer(_)
+        | Node::Rational(_)
+        | Node::Symbol(_)
+        | Node::Constant(_)
+        | Node::Str(_) => Ok(expr),
+        Node::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let mut changed = false;
+            let mut next = Vec::with_capacity(entries.len());
+            for &e in &entries {
+                let ne = eval_limit_calls(rcx, e)?;
+                if ne != e {
+                    changed = true;
+                }
+                next.push(ne);
+            }
+            if changed {
+                rcx.arena.matrix(rows, cols, next)
+            } else {
+                Ok(expr)
+            }
+        }
         Node::Add(xs) => {
             let mut changed = false;
             let mut next = Vec::with_capacity(xs.len());
@@ -435,7 +459,9 @@ fn is_smooth_at_point(
                 _ => Ok(false),
             }
         }
-        Node::Apply(Func::User(_), _) | Node::Rel(_, _, _) => Ok(false),
+        Node::Apply(Func::User(_), _) | Node::Rel(_, _, _) | Node::Matrix { .. } | Node::Str(_) => {
+            Ok(false)
+        }
     }
 }
 
@@ -721,7 +747,9 @@ fn eval_structural(
             rec_depth + 1,
             lhop_depth,
         ),
-        Node::Apply(Func::User(_), _) | Node::Rel(_, _, _) => Ok(ExtVal::Indeterminate),
+        Node::Apply(Func::User(_), _) | Node::Rel(_, _, _) | Node::Matrix { .. } | Node::Str(_) => {
+            Ok(ExtVal::Indeterminate)
+        }
     }
 }
 
@@ -2614,7 +2642,31 @@ fn subst_var_rec(
     }
     let out = match arena.get(id).clone() {
         Node::Symbol(s) if s == var => replacement,
-        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => id,
+        Node::Integer(_)
+        | Node::Rational(_)
+        | Node::Symbol(_)
+        | Node::Constant(_)
+        | Node::Str(_) => id,
+        Node::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let mut changed = false;
+            let mut next = Vec::with_capacity(entries.len());
+            for &e in &entries {
+                let ne = subst_var_rec(arena, e, var, replacement, memo)?;
+                if ne != e {
+                    changed = true;
+                }
+                next.push(ne);
+            }
+            if changed {
+                arena.matrix(rows, cols, next)?
+            } else {
+                id
+            }
+        }
         Node::Add(xs) => {
             let mut changed = false;
             let mut next = Vec::with_capacity(xs.len());

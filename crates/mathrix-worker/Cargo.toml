@@ -39,6 +39,7 @@ cast_possible_wrap = "allow"
 [dependencies]
 mathrix-calculus.workspace = true
 mathrix-ir.workspace = true
+mathrix-linalg.workspace = true
 mathrix-nt.workspace = true
 mathrix-num.workspace = true
 mathrix-proto.workspace = true
@@ -47,6 +48,7 @@ mathrix-simplify.workspace = true
 mathrix-solve.workspace = true
 mathrix-steps.workspace = true
 mathrix-syntax.workspace = true
+mathrix-units.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
 

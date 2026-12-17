@@ -555,6 +555,14 @@ impl LayoutCtx<'_> {
                 let op_box = self.glyph(op_sym, style, FontStyle::Roman, ColorRole::Operator);
                 hbox(vec![l, sp.clone(), op_box, sp, r])
             }
+            DNode::Matrix {
+                rows,
+                cols,
+                entries,
+            } => self.layout_matrix(*rows, *cols, entries, style, next),
+            DNode::Str(s) => {
+                self.glyph(format!("\"{s}\""), style, FontStyle::Roman, self.base_role)
+            }
             DNode::Error(raw) => {
                 self.glyph(raw.clone(), style, FontStyle::Roman, ColorRole::Accent)
             }
@@ -1047,6 +1055,97 @@ impl LayoutCtx<'_> {
         }
     }
 
+    /// Renders an aligned 2D matrix or row-vector inside crisp neutral-ink stretchy `[ ... ]` brackets.
+    fn layout_matrix(
+        &self,
+        rows: u16,
+        cols: u16,
+        entries: &[DNode],
+        style: MathStyle,
+        depth: u32,
+    ) -> MathBox {
+        let r_cnt = usize::from(rows);
+        let c_cnt = usize::from(cols);
+        if r_cnt == 0 || c_cnt == 0 || entries.len() != r_cnt * c_cnt {
+            return self.glyph("[]", style, FontStyle::Roman, ColorRole::Operator);
+        }
+
+        let fs = self.style_fs(style);
+        let cell_style = if r_cnt > 1 {
+            style.fraction_child()
+        } else {
+            style
+        };
+
+        let mut cell_boxes: Vec<MathBox> = Vec::with_capacity(entries.len());
+        let mut col_w = vec![0.0f32; c_cnt];
+        let mut row_asc = vec![0.0f32; r_cnt];
+        let mut row_desc = vec![0.0f32; r_cnt];
+
+        for r in 0..r_cnt {
+            for c in 0..c_cnt {
+                let b = self.layout_node(&entries[r * c_cnt + c], cell_style, 0, depth);
+                col_w[c] = col_w[c].max(b.width);
+                row_asc[r] = row_asc[r].max(b.ascent);
+                row_desc[r] = row_desc[r].max(b.descent);
+                cell_boxes.push(b);
+            }
+        }
+
+        let col_gap = fs * 0.72;
+        let row_gap = fs * 0.34;
+        let pad_x = fs * 0.16;
+
+        let mut col_x = vec![0.0f32; c_cnt];
+        let mut cur_x = pad_x;
+        for c in 0..c_cnt {
+            col_x[c] = cur_x;
+            cur_x += col_w[c] + if c + 1 < c_cnt { col_gap } else { pad_x };
+        }
+        let grid_w = cur_x;
+
+        let mut total_h = 0.0f32;
+        let mut row_top = vec![0.0f32; r_cnt];
+        for r in 0..r_cnt {
+            row_top[r] = total_h;
+            total_h += row_asc[r] + row_desc[r];
+            if r + 1 < r_cnt {
+                total_h += row_gap;
+            }
+        }
+
+        let mut items = Vec::new();
+        for r in 0..r_cnt {
+            let baseline_y = row_top[r] + row_asc[r];
+            for c in 0..c_cnt {
+                let b = &cell_boxes[r * c_cnt + c];
+                let dx = col_x[c] + 0.5 * (col_w[c] - b.width);
+                let dy = baseline_y - b.ascent;
+                for it in &b.items {
+                    let mut moved = it.clone();
+                    moved.translate(dx, dy);
+                    items.push(moved);
+                }
+            }
+        }
+
+        let axis = fs * self.metrics.axis_height;
+        let (ascent, descent) = if r_cnt == 1 {
+            (row_asc[0], row_desc[0])
+        } else {
+            let half = 0.5 * total_h;
+            (axis + half, (half - axis).max(0.0))
+        };
+
+        let inner = MathBox {
+            width: grid_w,
+            ascent,
+            descent,
+            items,
+        };
+        self.wrap_delims(inner, DelimKind::LBracket, DelimKind::RBracket, style)
+    }
+
     fn layout_apply(&self, name: &str, args: &[DNode], style: MathStyle, depth: u32) -> MathBox {
         // First-class 2D absolute value `|x|` with auto-stretching vertical bars!
         if name.eq_ignore_ascii_case("abs") && args.len() == 1 {
@@ -1283,6 +1382,27 @@ fn is_roman_operator_name(name: &str) -> bool {
             | "gcd"
             | "lcm"
             | "det"
+            | "inv"
+            | "transpose"
+            | "trans"
+            | "trace"
+            | "tr"
+            | "rank"
+            | "rref"
+            | "eig"
+            | "eigenvalues"
+            | "nullspace"
+            | "ker"
+            | "kernel"
+            | "lu"
+            | "qr"
+            | "svd"
+            | "dot"
+            | "cross"
+            | "norm"
+            | "matsolve"
+            | "linsolve"
+            | "convert"
             | "lim"
             | "limit"
             | "diff"

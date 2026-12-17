@@ -178,7 +178,35 @@ fn bottom_up_rec(
 
     // 1. Rewrite children first (post-order).
     let mut node = match cx.arena.get(current).clone() {
-        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => current,
+        Node::Integer(_)
+        | Node::Rational(_)
+        | Node::Symbol(_)
+        | Node::Constant(_)
+        | Node::Str(_) => current,
+        Node::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let mut changed = false;
+            let mut next = Vec::with_capacity(entries.len());
+            for (idx, &entry) in entries.iter().enumerate() {
+                path.0.push(idx as u16);
+                let new_entry = bottom_up_rec(cx, root, entry, path, rules)?;
+                path.0.pop();
+                if new_entry != entry {
+                    changed = true;
+                }
+                next.push(new_entry);
+            }
+            if changed {
+                let rebuilt = cx.arena.matrix(rows, cols, next)?;
+                *root = replace_at_path(cx.arena, *root, &path.0, rebuilt)?;
+                rebuilt
+            } else {
+                current
+            }
+        }
         Node::Add(xs) => {
             let mut changed = false;
             let mut next = Vec::with_capacity(xs.len());
@@ -393,7 +421,24 @@ fn replace_at_path(
             }
             _ => Ok(root),
         },
-        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => Ok(root),
+        Node::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            if i >= entries.len() {
+                return Ok(root);
+            }
+            let updated = replace_at_path(arena, entries[i], rest, replacement)?;
+            let mut next = entries.to_vec();
+            next[i] = updated;
+            arena.matrix(rows, cols, next)
+        }
+        Node::Integer(_)
+        | Node::Rational(_)
+        | Node::Symbol(_)
+        | Node::Constant(_)
+        | Node::Str(_) => Ok(root),
     }
 }
 

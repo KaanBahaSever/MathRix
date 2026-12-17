@@ -34,6 +34,8 @@ pub enum InputKind {
     Ode,
     /// 2D point constructor `point(x, y)` or `polar(r, theta)`.
     Point2D,
+    /// Dense matrix or vector literal `[[1, 2], [3, 4]]` or `[1, 2, 3]`.
+    Matrix,
     /// Valid expression containing at least one free variable, e.g. `x^3 * sin(x)`.
     FunctionExpr,
     /// Valid constant expression without free variables (and not a bare integer), e.g. `sqrt(8) + 2`.
@@ -83,6 +85,14 @@ pub enum ChipId {
     Totient,
     /// Positive divisors of an integer.
     Divisors,
+    /// Matrix determinant `det(A)`.
+    Det,
+    /// Matrix inverse `A⁻¹` (`inv(A)`).
+    MatInv,
+    /// Reduced row echelon form `rref(A)`.
+    Rref,
+    /// Matrix eigenvalues `eig(A)`.
+    Eig,
     /// Solve an ordinary differential equation.
     SolveOde,
     /// Re-evaluate in complex domain `ℂ`.
@@ -159,6 +169,14 @@ pub enum ChipAction {
     Totient,
     /// Enumerate integer divisors.
     Divisors,
+    /// Matrix determinant `det(A)`.
+    Det,
+    /// Matrix inverse `inv(A)`.
+    MatInv,
+    /// Reduced row echelon form `rref(A)`.
+    Rref,
+    /// Matrix eigenvalues `eig(A)`.
+    Eig,
     /// Solve ODE.
     SolveOde,
     /// Re-run calculation in `DomainMode::Complex`.
@@ -396,6 +414,7 @@ fn detect_kind(ast: &SurfaceAst, root: SId, free_vars: &[String]) -> InputKind {
             }
             InputKind::Equation
         }
+        SNodeKind::Matrix { .. } => InputKind::Matrix,
         SNodeKind::Call { name, args } => {
             let lower = name.to_ascii_lowercase();
             match lower.as_str() {
@@ -539,6 +558,14 @@ fn build_chips(
                 ChipSpec::secondary(ChipId::Evaluate, "chips.evaluate", ChipAction::Evaluate),
             ],
         ),
+        InputKind::Matrix => (
+            Some(ChipSpec::primary(ChipId::Det, "chips.det", ChipAction::Det)),
+            vec![
+                ChipSpec::secondary(ChipId::MatInv, "chips.mat_inv", ChipAction::MatInv),
+                ChipSpec::secondary(ChipId::Rref, "chips.rref", ChipAction::Rref),
+                ChipSpec::secondary(ChipId::Eig, "chips.eig", ChipAction::Eig),
+            ],
+        ),
         InputKind::FunctionExpr => (
             Some(ChipSpec::primary(
                 ChipId::Differentiate,
@@ -670,10 +697,16 @@ fn contains_diff_call(ast: &SurfaceAst, root: SId) -> bool {
                 }
                 stack.push(*radicand);
             }
+            SNodeKind::Matrix { rows } => {
+                for r in rows {
+                    stack.extend(r.iter().copied());
+                }
+            }
             SNodeKind::IntLit(_)
             | SNodeKind::DecimalLit(_)
             | SNodeKind::Ident(_)
             | SNodeKind::Const(_)
+            | SNodeKind::StrLit(_)
             | SNodeKind::Error(_) => {}
         }
     }
@@ -711,9 +744,15 @@ fn collect_free_vars(ast: &SurfaceAst, root: SId, out: &mut BTreeSet<String>) {
             SNodeKind::Call { args, .. } => {
                 stack.extend(args.iter().copied());
             }
+            SNodeKind::Matrix { rows } => {
+                for r in rows {
+                    stack.extend(r.iter().copied());
+                }
+            }
             SNodeKind::IntLit(_)
             | SNodeKind::DecimalLit(_)
             | SNodeKind::Const(_)
+            | SNodeKind::StrLit(_)
             | SNodeKind::Error(_) => {}
         }
     }

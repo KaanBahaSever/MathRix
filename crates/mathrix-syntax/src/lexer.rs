@@ -63,6 +63,10 @@ pub(crate) enum TokenKind {
     LParen,
     /// `)`
     RParen,
+    /// `[`
+    LBracket,
+    /// `]`
+    RBracket,
     /// Argument separator (`,` in `Dot` mode, `;` in `Comma` mode).
     ArgSep,
     /// `=` or `==`
@@ -229,6 +233,8 @@ pub(crate) fn lex(src: &str, cfg: ParseConfig) -> Vec<Token> {
                 '\u{221A}' => TokenKind::Sqrt,
                 '(' => TokenKind::LParen,
                 ')' => TokenKind::RParen,
+                '[' => TokenKind::LBracket,
+                ']' => TokenKind::RBracket,
                 '=' => TokenKind::Eq,
                 '\u{2260}' => TokenKind::Ne,
                 '<' => TokenKind::Lt,

@@ -82,6 +82,17 @@ pub enum DNode {
         /// Right-hand side.
         rhs: Box<DNode>,
     },
+    /// Dense row-major `rows × cols` matrix (1-row matrices represent vectors).
+    Matrix {
+        /// Number of rows (`>= 1`).
+        rows: u16,
+        /// Number of columns (`>= 1`).
+        cols: u16,
+        /// Row-major entries.
+        entries: Vec<DNode>,
+    },
+    /// Quoted UTF-8 string literal (e.g. unit names `"m/s^2"`).
+    Str(String),
     /// Error placeholder.
     Error(String),
 }
@@ -136,6 +147,19 @@ pub fn to_display(arena: &Arena, syms: &SymbolTable, id: ExprId, opts: &DisplayO
             lhs: Box::new(to_display(arena, syms, *lhs, opts)),
             rhs: Box::new(to_display(arena, syms, *rhs, opts)),
         },
+        Node::Matrix {
+            rows,
+            cols,
+            entries,
+        } => DNode::Matrix {
+            rows: *rows,
+            cols: *cols,
+            entries: entries
+                .iter()
+                .map(|&e| to_display(arena, syms, e, opts))
+                .collect(),
+        },
+        Node::Str(s) => DNode::Str(s.to_string()),
     }
 }
 

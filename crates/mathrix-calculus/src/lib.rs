@@ -84,7 +84,31 @@ pub fn diff_nth(
 pub fn eval_diff_calls(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId, Interrupted> {
     rcx.tick()?;
     match rcx.arena.get(expr).clone() {
-        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => Ok(expr),
+        Node::Integer(_)
+        | Node::Rational(_)
+        | Node::Symbol(_)
+        | Node::Constant(_)
+        | Node::Str(_) => Ok(expr),
+        Node::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let mut changed = false;
+            let mut next = Vec::with_capacity(entries.len());
+            for &e in &entries {
+                let ne = eval_diff_calls(rcx, e)?;
+                if ne != e {
+                    changed = true;
+                }
+                next.push(ne);
+            }
+            if changed {
+                rcx.arena.matrix(rows, cols, next)
+            } else {
+                Ok(expr)
+            }
+        }
         Node::Add(xs) => {
             let mut changed = false;
             let mut next = Vec::with_capacity(xs.len());
@@ -262,7 +286,12 @@ fn has_trig_of_var_rec(
         return false;
     }
     match arena.get(id) {
-        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => false,
+        Node::Integer(_)
+        | Node::Rational(_)
+        | Node::Symbol(_)
+        | Node::Constant(_)
+        | Node::Matrix { .. }
+        | Node::Str(_) => false,
         Node::Add(xs) | Node::Mul(xs) => xs
             .iter()
             .any(|&c| has_trig_of_var_rec(arena, c, var, visited, dep_memo)),
@@ -297,7 +326,12 @@ fn has_degree_trig_var_rec(
         return false;
     }
     match arena.get(id) {
-        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => false,
+        Node::Integer(_)
+        | Node::Rational(_)
+        | Node::Symbol(_)
+        | Node::Constant(_)
+        | Node::Matrix { .. }
+        | Node::Str(_) => false,
         Node::Add(xs) | Node::Mul(xs) => xs
             .iter()
             .any(|&c| has_degree_trig_var_rec(arena, c, deg_rat, visited)),
@@ -333,7 +367,10 @@ fn contains_any_symbol_rec(arena: &Arena, id: ExprId, visited: &mut FxHashSet<Ex
     }
     match arena.get(id) {
         Node::Symbol(_) => true,
-        Node::Integer(_) | Node::Rational(_) | Node::Constant(_) => false,
+        Node::Integer(_) | Node::Rational(_) | Node::Constant(_) | Node::Str(_) => false,
+        Node::Matrix { entries, .. } => entries
+            .iter()
+            .any(|&c| contains_any_symbol_rec(arena, c, visited)),
         Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => xs
             .iter()
             .any(|&c| contains_any_symbol_rec(arena, c, visited)),
@@ -361,7 +398,12 @@ fn contains_deg_factor(arena: &Arena, id: ExprId, deg_rat: &Rational) -> bool {
         Node::Pow(a, b) | Node::Rel(_, a, b) => {
             contains_deg_factor(arena, *a, deg_rat) || contains_deg_factor(arena, *b, deg_rat)
         }
-        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => false,
+        Node::Integer(_)
+        | Node::Rational(_)
+        | Node::Symbol(_)
+        | Node::Constant(_)
+        | Node::Matrix { .. }
+        | Node::Str(_) => false,
     }
 }
 
@@ -381,7 +423,10 @@ fn depends_on_memo(
     }
     let res = match arena.get(id) {
         Node::Symbol(s) => *s == var,
-        Node::Integer(_) | Node::Rational(_) | Node::Constant(_) => false,
+        Node::Integer(_) | Node::Rational(_) | Node::Constant(_) | Node::Str(_) => false,
+        Node::Matrix { entries, .. } => entries
+            .iter()
+            .any(|&c| depends_on_memo(arena, c, var, memo)),
         Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => {
             xs.iter().any(|&c| depends_on_memo(arena, c, var, memo))
         }
@@ -511,7 +556,9 @@ fn diff_rec(
         | Node::Symbol(_)
         | Node::Integer(_)
         | Node::Rational(_)
-        | Node::Constant(_) => make_diff_node(rcx.arena, expr, var_expr),
+        | Node::Constant(_)
+        | Node::Matrix { .. }
+        | Node::Str(_) => make_diff_node(rcx.arena, expr, var_expr),
     }
 }
 

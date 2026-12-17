@@ -180,15 +180,23 @@ pub(crate) const COURSES: &[CourseEntry] = &[
         dept: Department::FoundationsAlgebra,
         title_en: "Linear Algebra",
         title_tr: "Lineer Cebir",
-        topics_en: "Matrices, RREF, determinants, eigenvalues, linear systems",
-        topics_tr: "Matrisler, RREF, determinant, özdeğerler, doğrusal sistemler",
-        status: CourseStatus::Planned,
-        examples: &[CourseExample {
-            label_en: "Characteristic roots x^2 - 5x + 6 = 0",
-            label_tr: "Karakteristik kökler x^2 - 5x + 6 = 0",
-            code: "x^2 - 5*x + 6 = 0",
-            action: CourseExampleAction::Worksheet,
-        }],
+        topics_en: "Exact rational matrices, det, inv, RREF, rank, nullspace, LU/QR/SVD, eigenvalues",
+        topics_tr: "Tam rasyonel matrisler, det, ters, RREF, rank, çekirdek, LU/QR/SVD, özdeğerler",
+        status: CourseStatus::Active,
+        examples: &[
+            CourseExample {
+                label_en: "Exact determinant det([[1,2],[3,4]])",
+                label_tr: "Tam determinant det([[1,2],[3,4]])",
+                code: "det([[1, 2], [3, 4]])",
+                action: CourseExampleAction::Worksheet,
+            },
+            CourseExample {
+                label_en: "Eigenvalues eig([[2,1],[1,2]])",
+                label_tr: "Özdeğerler eig([[2,1],[1,2]])",
+                code: "eig([[2, 1], [1, 2]])",
+                action: CourseExampleAction::Worksheet,
+            },
+        ],
     },
     CourseEntry {
         number: 4,
@@ -742,17 +750,25 @@ pub(crate) const COURSES: &[CourseEntry] = &[
         number: 34,
         slug: "scientific-computing-python",
         dept: Department::AppliedMath,
-        title_en: "Scientific Computing with Python",
-        title_tr: "Python ile Bilimsel Hesaplama",
-        topics_en: "Symbolic reference verification, quadrature, exact ball comparison",
-        topics_tr: "Sembolik referans doğrulama, sayısal integral, hassas karşılaştırma",
+        title_en: "Scientific Computing & Physics Units",
+        title_tr: "Bilimsel Hesaplama & Fizik Birimleri",
+        topics_en: "Exact SI dimensional analysis, unit conversion, symbolic quadrature, linear algebra",
+        topics_tr: "Tam SI boyutsal analiz, birim dönüştürme, sembolik integral, lineer cebir",
         status: CourseStatus::Active,
-        examples: &[CourseExample {
-            label_en: "Exact reference ∫_0^1 x^3 dx",
-            label_tr: "Tam referans ∫_0^1 x^3 dx",
-            code: "integrate(x^3, x, 0, 1)",
-            action: CourseExampleAction::Worksheet,
-        }],
+        examples: &[
+            CourseExample {
+                label_en: "SI convert 100 km/h → m/s",
+                label_tr: "SI birim 100 km/h → m/s",
+                code: "convert(100, \"km/h\", \"m/s\")",
+                action: CourseExampleAction::Worksheet,
+            },
+            CourseExample {
+                label_en: "Force 1 kN → kg*m/s^2",
+                label_tr: "Kuvvet 1 kN → kg*m/s^2",
+                code: "convert(1, \"kN\", \"kg*m/s^2\")",
+                action: CourseExampleAction::Worksheet,
+            },
+        ],
     },
 ];
 

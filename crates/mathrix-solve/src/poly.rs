@@ -31,7 +31,12 @@ pub(crate) fn depends_on(arena: &Arena, root: ExprId, var: SymbolId) -> bool {
         }
         match arena.get(id) {
             Node::Symbol(s) if *s == var => return true,
-            Node::Symbol(_) | Node::Integer(_) | Node::Rational(_) | Node::Constant(_) => {}
+            Node::Symbol(_)
+            | Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Constant(_)
+            | Node::Str(_) => {}
+            Node::Matrix { entries, .. } => stack.extend(entries.iter().copied()),
             Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => {
                 stack.extend(xs.iter().copied());
             }
@@ -54,7 +59,12 @@ pub(crate) fn contains_undefined(arena: &Arena, root: ExprId) -> bool {
         }
         match arena.get(id) {
             Node::Constant(Constant::Undefined) => return true,
-            Node::Constant(_) | Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) => {}
+            Node::Constant(_)
+            | Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Str(_) => {}
+            Node::Matrix { entries, .. } => stack.extend(entries.iter().copied()),
             Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => {
                 stack.extend(xs.iter().copied());
             }
@@ -264,7 +274,12 @@ pub(crate) fn collect_var_denominators(
                 stack.push(*a);
                 stack.push(*b);
             }
-            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Constant(_)
+            | Node::Str(_) => {}
+            Node::Matrix { entries, .. } => stack.extend(entries.iter().copied()),
         }
     }
     out
@@ -293,7 +308,12 @@ pub(crate) fn contains_var_sqrt(arena: &Arena, root: ExprId, var: SymbolId) -> b
                 stack.push(*a);
                 stack.push(*b);
             }
-            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Constant(_)
+            | Node::Str(_) => {}
+            Node::Matrix { entries, .. } => stack.extend(entries.iter().copied()),
         }
     }
     false
@@ -377,7 +397,12 @@ pub(crate) fn has_var_domain_restriction(
                 stack.push(*a);
                 stack.push(*b);
             }
-            Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => {}
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Constant(_)
+            | Node::Str(_) => {}
+            Node::Matrix { entries, .. } => stack.extend(entries.iter().copied()),
         }
     }
     false

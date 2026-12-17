@@ -144,7 +144,31 @@ pub fn integrate_definite(
 pub fn eval_integrate_calls(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId, Interrupted> {
     rcx.tick()?;
     match rcx.arena.get(expr).clone() {
-        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => Ok(expr),
+        Node::Integer(_)
+        | Node::Rational(_)
+        | Node::Symbol(_)
+        | Node::Constant(_)
+        | Node::Str(_) => Ok(expr),
+        Node::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let mut changed = false;
+            let mut next = Vec::with_capacity(entries.len());
+            for &e in &entries {
+                let ne = eval_integrate_calls(rcx, e)?;
+                if ne != e {
+                    changed = true;
+                }
+                next.push(ne);
+            }
+            if changed {
+                rcx.arena.matrix(rows, cols, next)
+            } else {
+                Ok(expr)
+            }
+        }
         Node::Add(xs) => {
             let mut changed = false;
             let mut next = Vec::with_capacity(xs.len());
@@ -2004,7 +2028,22 @@ fn subst_var_rec(
     }
     let out = match arena.get(id).clone() {
         Node::Symbol(s) if s == var => replacement,
-        Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) | Node::Constant(_) => id,
+        Node::Integer(_)
+        | Node::Rational(_)
+        | Node::Symbol(_)
+        | Node::Constant(_)
+        | Node::Str(_) => id,
+        Node::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let mut next = Vec::with_capacity(entries.len());
+            for &e in &entries {
+                next.push(subst_var_rec(arena, e, var, replacement, memo)?);
+            }
+            arena.matrix(rows, cols, next)?
+        }
         Node::Add(xs) => {
             let mut next = Vec::with_capacity(xs.len());
             for &c in &xs {

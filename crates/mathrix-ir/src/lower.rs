@@ -248,6 +248,41 @@ fn lower_node(
             let r = lower_node(ast, *rhs, arena, syms, ctx, false, next_depth)?;
             Ok(arena.rel(*op, l, r)?)
         }
+        SNodeKind::StrLit(s) => Ok(arena.str_lit(s.as_str())?),
+        SNodeKind::Matrix { rows } => {
+            if rows.is_empty() || rows[0].is_empty() {
+                return Err(LowerError::InvalidCall {
+                    name: "matrix".to_owned(),
+                    reason: "matrix or vector cannot be empty",
+                });
+            }
+            let ncols = rows[0].len();
+            if rows.iter().any(|r| r.len() != ncols) {
+                return Err(LowerError::InvalidCall {
+                    name: "matrix".to_owned(),
+                    reason: "all matrix rows must have equal length",
+                });
+            }
+            let Ok(r_u16) = u16::try_from(rows.len()) else {
+                return Err(LowerError::InvalidCall {
+                    name: "matrix".to_owned(),
+                    reason: "matrix row count exceeds maximum",
+                });
+            };
+            let Ok(c_u16) = u16::try_from(ncols) else {
+                return Err(LowerError::InvalidCall {
+                    name: "matrix".to_owned(),
+                    reason: "matrix column count exceeds maximum",
+                });
+            };
+            let mut entries = Vec::with_capacity(rows.len() * ncols);
+            for row in rows {
+                for &cell in row {
+                    entries.push(lower_node(ast, cell, arena, syms, ctx, false, next_depth)?);
+                }
+            }
+            Ok(arena.matrix(r_u16, c_u16, entries)?)
+        }
         SNodeKind::Error(raw) => Err(LowerError::SyntaxError(raw.clone())),
     }
 }

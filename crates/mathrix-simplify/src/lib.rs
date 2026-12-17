@@ -314,7 +314,9 @@ pub fn eval_ball_in_domain<S: BuildHasher>(
             }
             _ => None,
         },
-        Node::Apply(Func::User(_), _) | Node::Rel(_, _, _) => None,
+        Node::Apply(Func::User(_), _) | Node::Rel(_, _, _) | Node::Matrix { .. } | Node::Str(_) => {
+            None
+        }
     }
 }
 
@@ -427,7 +429,18 @@ fn subst_rec<S: BuildHasher>(
     }
     let out = match arena.get(id).clone() {
         Node::Symbol(s) => map.get(&s).copied().unwrap_or(id),
-        Node::Integer(_) | Node::Rational(_) | Node::Constant(_) => id,
+        Node::Integer(_) | Node::Rational(_) | Node::Constant(_) | Node::Str(_) => id,
+        Node::Matrix {
+            rows,
+            cols,
+            entries,
+        } => {
+            let mut next = Vec::with_capacity(entries.len());
+            for &e in &entries {
+                next.push(subst_rec(arena, e, map, memo)?);
+            }
+            arena.matrix(rows, cols, next)?
+        }
         Node::Add(xs) => {
             let mut next = Vec::with_capacity(xs.len());
             for &c in &xs {
@@ -1412,7 +1425,9 @@ mod tests {
             | Node::Rational(_)
             | Node::Symbol(_)
             | Node::Apply(Func::User(_), _)
-            | Node::Rel(_, _, _) => false,
+            | Node::Rel(_, _, _)
+            | Node::Matrix { .. }
+            | Node::Str(_) => false,
         }
     }
 

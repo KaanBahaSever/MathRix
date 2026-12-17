@@ -403,7 +403,12 @@ pub(crate) fn contains_imaginary(arena: &mathrix_ir::Arena, root: ExprId) -> boo
         }
         match arena.get(id) {
             Node::Constant(Constant::I) => return true,
-            Node::Constant(_) | Node::Integer(_) | Node::Rational(_) | Node::Symbol(_) => {}
+            Node::Constant(_)
+            | Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Str(_) => {}
+            Node::Matrix { entries, .. } => stack.extend(entries.iter().copied()),
             Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => {
                 stack.extend(xs.iter().copied());
             }

@@ -300,7 +300,11 @@ fn collect_free_syms(arena: &Arena, root: ExprId) -> Vec<SymbolId> {
                 stack.push(*a);
                 stack.push(*b);
             }
-            Node::Integer(_) | Node::Rational(_) | Node::Constant(_) => {}
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Constant(_)
+            | Node::Matrix { .. }
+            | Node::Str(_) => {}
         }
     }
     out
