@@ -345,13 +345,42 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 self.bump();
-                // Function call if immediately followed by `(` (or known function with space).
+                // 1. Explicit parenthesized call `f(...)`
                 if matches!(self.peek().kind, TokenKind::LParen)
                     && (!self.peek().had_whitespace || is_known_fn_name(&name))
                 {
                     self.parse_call(name, tok.span)
+                // 2. Natural prefix integral syntax: `integral cosx`, `integral cos(x)`, `int x^2`, `int cos(x) dx`
+                } else if is_integral_keyword(&name) && self.can_start_prefix_expr() {
+                    self.parse_prefix_integral(tok.span)
+                // 3. Natural spaced unary function call: `cos x`, `sin 2x`, `ln x`, `sqrt x`
+                } else if is_spaced_unary_fn(&name) && self.can_start_unary_arg() {
+                    let arg = self.parse_expr(BP_MUL);
+                    let span = tok.span.merge(self.span_of(arg));
+                    if name.eq_ignore_ascii_case("sqrt") {
+                        self.push(
+                            SNodeKind::Sqrt {
+                                index: None,
+                                radicand: arg,
+                            },
+                            span,
+                        )
+                    } else {
+                        self.push(
+                            SNodeKind::Call {
+                                name: name.to_ascii_lowercase(),
+                                args: vec![arg],
+                            },
+                            span,
+                        )
+                    }
+                // 4. Exact built-in constant (`pi`, `e`, `i`, `inf`, ...)
                 } else if let Some(c) = constant_from_ident(&name) {
                     self.push(SNodeKind::Const(c), tok.span)
+                // 5. Compact mathematical shorthand (`cosx`, `sinx`, `cos2x`, `sin3x`, `lnx`, `expx`, `sinhx`, `coshx`, ...)
+                } else if let Some(shorthand) = self.try_parse_joined_fn_shorthand(&name, tok.span)
+                {
+                    shorthand
                 } else {
                     self.push(SNodeKind::Ident(name), tok.span)
                 }
@@ -570,6 +599,233 @@ impl<'a> Parser<'a> {
         let _ = self.peek_at(0);
         self.push(SNodeKind::Call { name, args }, span)
     }
+
+    fn can_start_prefix_expr(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenKind::Int(_)
+                | TokenKind::Decimal(_)
+                | TokenKind::Ident(_)
+                | TokenKind::LParen
+                | TokenKind::Sqrt
+                | TokenKind::Minus
+                | TokenKind::Plus
+        )
+    }
+
+    fn can_start_unary_arg(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenKind::Int(_)
+                | TokenKind::Decimal(_)
+                | TokenKind::Ident(_)
+                | TokenKind::Sqrt
+                | TokenKind::Minus
+                | TokenKind::Plus
+        )
+    }
+
+    /// Parses natural prefix integral syntax: `integral cosx`, `integral cos(x) dx`, `int x^2`.
+    fn parse_prefix_integral(&mut self, kw_span: Span) -> SId {
+        let integrand = self.parse_expr(BP_REL + 1);
+        let mut end_span = self.span_of(integrand);
+
+        // Optional trailing differential `dx`, `dt`, `du`, `dθ`, etc.
+        let mut explicit_var: Option<String> = None;
+        if let TokenKind::Ident(ref tok_name) = self.peek().kind
+            && let Some(rest) = tok_name.strip_prefix('d')
+            && is_short_math_var(rest)
+        {
+            explicit_var = Some(rest.to_owned());
+            end_span = self.bump().span;
+        }
+
+        let var_name = explicit_var.unwrap_or_else(|| self.infer_primary_var(integrand));
+        let var_node = self.push(SNodeKind::Ident(var_name), end_span);
+        let span = kw_span.merge(end_span);
+        self.push(
+            SNodeKind::Call {
+                name: "integrate".to_owned(),
+                args: vec![integrand, var_node],
+            },
+            span,
+        )
+    }
+
+    fn infer_primary_var(&self, root: SId) -> String {
+        let mut vars = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            match &self.nodes[id.0 as usize].kind {
+                SNodeKind::Ident(name) => {
+                    if !vars.contains(name) {
+                        vars.push(name.clone());
+                    }
+                }
+                SNodeKind::Paren(a)
+                | SNodeKind::Neg(a)
+                | SNodeKind::Pos(a)
+                | SNodeKind::Factorial(a)
+                | SNodeKind::Degree(a) => stack.push(*a),
+                SNodeKind::Add(a, b)
+                | SNodeKind::Sub(a, b)
+                | SNodeKind::Mul(a, b)
+                | SNodeKind::ImplicitMul(a, b)
+                | SNodeKind::Div(a, b)
+                | SNodeKind::Pow(a, b)
+                | SNodeKind::Rel { lhs: a, rhs: b, .. } => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                SNodeKind::Sqrt { index, radicand } => {
+                    if let Some(i) = index {
+                        stack.push(*i);
+                    }
+                    stack.push(*radicand);
+                }
+                SNodeKind::Call { args, .. } => stack.extend(args.iter().copied()),
+                SNodeKind::Matrix { rows } => {
+                    for r in rows {
+                        stack.extend(r.iter().copied());
+                    }
+                }
+                SNodeKind::IntLit(_)
+                | SNodeKind::DecimalLit(_)
+                | SNodeKind::Const(_)
+                | SNodeKind::StrLit(_)
+                | SNodeKind::Error(_) => {}
+            }
+        }
+        for pref in ["x", "t", "u", "theta", "θ", "y", "z"] {
+            if vars.iter().any(|v| v == pref) {
+                return pref.to_owned();
+            }
+        }
+        vars.into_iter().next().unwrap_or_else(|| "x".to_owned())
+    }
+
+    /// Recognizes compact natural math shorthands like `cosx`, `sinx`, `cos2x`, `sin3x`, `lnx`,
+    /// `expx`, `sinhx`, `coshx`, `tanhx`, `asinx`, `acosx`, `atanx` without breaking multi-letter
+    /// builtin names (`sinh`, `cosh`, `tanh`, `log10`, etc.).
+    fn try_parse_joined_fn_shorthand(&mut self, ident: &str, span: Span) -> Option<SId> {
+        const PREFIXES: &[&str] = &[
+            "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh", "asin", "acos", "atan", "sqrt",
+            "cbrt", "sin", "cos", "tan", "cot", "sec", "csc", "exp", "log", "ln",
+        ];
+        let lower = ident.to_ascii_lowercase();
+        // Never split exact known function names (`sinh`, `cosh`, `tanh`, `log10`, `sqrt`, ...).
+        if is_known_fn_name(&lower) {
+            return None;
+        }
+        for &prefix in PREFIXES {
+            let Some(rest) = ident
+                .get(prefix.len()..)
+                .filter(|_| lower.starts_with(prefix))
+            else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            // Split optional leading positive digits: e.g. `cos2x` -> `2`, `x`; `sin3theta` -> `3`, `theta`.
+            let digit_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let (digits, tail) = rest.split_at(digit_end);
+            if tail.is_empty() || !is_shorthand_var_or_const(tail) {
+                continue;
+            }
+            let tail_node = if let Some(c) = constant_from_ident(tail) {
+                self.push(SNodeKind::Const(c), span)
+            } else {
+                self.push(SNodeKind::Ident(tail.to_owned()), span)
+            };
+            let arg_node = if digits.is_empty() {
+                tail_node
+            } else {
+                let num_node = self.push(SNodeKind::IntLit(digits.to_owned()), span);
+                self.push(SNodeKind::ImplicitMul(num_node, tail_node), span)
+            };
+            return Some(if prefix == "sqrt" {
+                self.push(
+                    SNodeKind::Sqrt {
+                        index: None,
+                        radicand: arg_node,
+                    },
+                    span,
+                )
+            } else {
+                self.push(
+                    SNodeKind::Call {
+                        name: prefix.to_owned(),
+                        args: vec![arg_node],
+                    },
+                    span,
+                )
+            });
+        }
+        None
+    }
+}
+
+fn is_integral_keyword(name: &str) -> bool {
+    name.eq_ignore_ascii_case("integral") || name.eq_ignore_ascii_case("int")
+}
+
+fn is_spaced_unary_fn(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sin"
+            | "cos"
+            | "tan"
+            | "cot"
+            | "sec"
+            | "csc"
+            | "asin"
+            | "arcsin"
+            | "acos"
+            | "arccos"
+            | "atan"
+            | "arctan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "exp"
+            | "ln"
+            | "log"
+            | "log10"
+            | "sqrt"
+            | "cbrt"
+            | "abs"
+    )
+}
+
+fn is_short_math_var(s: &str) -> bool {
+    matches!(
+        s,
+        "x" | "y" | "z" | "t" | "u" | "v" | "w" | "r" | "s" | "theta" | "θ" | "phi" | "φ"
+    )
+}
+
+fn is_shorthand_var_or_const(s: &str) -> bool {
+    matches!(
+        s,
+        "x" | "y"
+            | "z"
+            | "t"
+            | "u"
+            | "v"
+            | "w"
+            | "r"
+            | "theta"
+            | "θ"
+            | "phi"
+            | "φ"
+            | "alpha"
+            | "α"
+            | "beta"
+            | "β"
+            | "pi"
+            | "π"
+    )
 }
 
 #[derive(Copy, Clone)]
@@ -608,6 +864,8 @@ fn is_known_fn_name(name: &str) -> bool {
             | "cos"
             | "tan"
             | "cot"
+            | "sec"
+            | "csc"
             | "asin"
             | "arcsin"
             | "acos"

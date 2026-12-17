@@ -251,3 +251,68 @@ fn adv_ball_and_domain_guards_for_new_functions() {
     let empty = FxHashMap::default();
     assert!(eval_ball_in_domain(&arena, id, &empty, prec, DomainMode::Real).is_none());
 }
+
+#[test]
+fn sprint9_natural_shorthands_and_integral_cosx_regressions() {
+    // Indefinite integral of `cos(x)` and all natural shorthands MUST return `sin(x)` in Radian mode!
+    for src in [
+        "integrate(cos(x), x)",
+        "integrate(cosx, x)",
+        "integrate(cos x, x)",
+        "integral cosx",
+        "integral cos(x)",
+        "integral cosx dx",
+        "int cosx",
+        "int cos x dx",
+    ] {
+        assert_eq!(
+            eval_int(src),
+            "sin(x)",
+            "expected exact `sin(x)` for `{src}`"
+        );
+    }
+
+    // Joined & spaced trig/log/exp/sqrt shorthands + prefix integrals
+    assert_eq!(eval_simp("cosx", DomainMode::Real), "cos(x)");
+    assert_eq!(eval_simp("sinx", DomainMode::Real), "sin(x)");
+    assert_eq!(eval_simp("cos2x", DomainMode::Real), "cos(2*x)");
+    assert_eq!(eval_simp("sin3x", DomainMode::Real), "sin(3*x)");
+    assert_eq!(eval_simp("cos x", DomainMode::Real), "cos(x)");
+    assert_eq!(eval_simp("sin 2x", DomainMode::Real), "sin(2*x)");
+    assert_eq!(eval_simp("lnx", DomainMode::Real), "ln(x)");
+    assert_eq!(eval_simp("ln x", DomainMode::Real), "ln(x)");
+    assert_eq!(eval_simp("sqrt x", DomainMode::Real), "sqrt(x)");
+    assert_eq!(eval_simp("expx", DomainMode::Real), "exp(x)");
+    assert_eq!(eval_simp("sinhx", DomainMode::Real), "sinh(x)");
+    assert_eq!(eval_simp("coshx", DomainMode::Real), "cosh(x)");
+    assert_eq!(eval_simp("tanhx", DomainMode::Real), "tanh(x)");
+    assert_eq!(eval_simp("secx", DomainMode::Real), "1/cos(x)");
+    assert_eq!(eval_simp("cscx", DomainMode::Real), "1/sin(x)");
+    assert_eq!(eval_int("integral x^2"), "x^3/3");
+    assert_eq!(eval_int("int sinx"), "-cos(x)");
+    assert_eq!(eval_int("integral cos2x"), "sin(2*x)/2");
+
+    // Degree mode integral of `cosx` uses exact `pi/180` chain-rule scaling (`180/pi * sin(pi*x/180)`)
+    let parsed = parse("integral cosx", &ParseConfig::default());
+    assert!(!parsed.ast.has_errors());
+    let mut syms = SymbolTable::new();
+    let mut arena = Arena::default();
+    let deg_ctx = EvalContext {
+        angle: AngleMode::Degree,
+        ..EvalContext::default()
+    };
+    let id = lower(&parsed.ast, &mut arena, &mut syms, &deg_ctx).unwrap();
+    let budget = Budget::default();
+    let cancel = CancelToken::new();
+    let mut sink = NoopSink;
+    let out = {
+        let mut rcx = RewriteCtx::new(&mut arena, &syms, &deg_ctx, &budget, &cancel, &mut sink);
+        let res = eval_integrate_calls(&mut rcx, id).unwrap();
+        simplify(&mut rcx, res, SimplifyGoal::Auto).unwrap()
+    };
+    let deg_out = print_code(&to_display(&arena, &syms, out, &DisplayOptions::default()));
+    assert!(
+        deg_out.contains("sin(") && deg_out.contains("180"),
+        "expected degree-scaled sin antiderivative, got `{deg_out}`"
+    );
+}

@@ -369,7 +369,14 @@ impl MathrixWorkspace {
                 "Enter a mathematical expression, equation, or set...",
             )
             .to_owned();
-        let input = cx.new(|cx| ExprInput::new(placeholder, input_palette, cx));
+        let init_decimal_mark = decimal_setting.resolved_mark(lang);
+        let init_input_theme = theme.clone();
+        let input = cx.new(|cx| {
+            let mut inp = ExprInput::new(placeholder, input_palette, cx);
+            inp.set_math_2d_mode(true, cx);
+            inp.set_math_context(init_input_theme, init_decimal_mark, cx);
+            inp
+        });
 
         let palette_placeholder = locale
             .get(
@@ -1518,8 +1525,10 @@ impl MathrixWorkspace {
         } else {
             "Add curve: sin(x), x^2 - 2, r = 1 + cos(theta)…"
         };
+        let decimal_mark = self.decimal_setting.resolved_mark(self.lang);
         self.input.update(cx, |inp, cx| {
             inp.set_appearance(pal, placeholder, cx);
+            inp.set_math_context(theme.clone(), decimal_mark, cx);
         });
         self.palette_input.update(cx, |inp, cx| {
             inp.set_appearance(pal, pal_placeholder, cx);
@@ -4182,8 +4191,9 @@ impl MathrixWorkspace {
             .decimal_setting
             .localized_label(&self.locale, self.lang);
         let run_label = self.locale.get("chips.evaluate", "Evaluate").to_owned();
-        let preview_tag = if is_tr { "2D Önizleme" } else { "2D Preview" };
         let keypad_btn_label = if is_tr { "⊞ Klavye" } else { "⊞ Keypad" };
+        let is_2d_mode = self.input.read(cx).is_math_2d_mode();
+        let mode_code_label = if is_tr { "Kod" } else { "Code" };
         let tab_hint = if is_tr {
             "Tab: sonraki □"
         } else {
@@ -4191,19 +4201,6 @@ impl MathrixWorkspace {
         };
         let keypad_open = self.keypad_open;
         let active_tab = self.keypad_tab;
-
-        // Live 2D MathView preview as the user types (cleanly hidden when empty or incomplete)
-        let live_text = self.input.read(cx).text().to_owned();
-        let live_preview_box = if !live_text.trim().is_empty() && live_text.len() <= 240 {
-            let preview_cfg = ParseConfig {
-                decimal: self.decimal_setting.resolved_mark(self.lang),
-            };
-            self.math_cache
-                .borrow_mut()
-                .layout_code(&live_text, &preview_cfg, 20.5, ColorRole::Ink)
-        } else {
-            None
-        };
 
         // Pre-fetch cached 2D MathBoxes for the active keypad tab (zero relayout across themes!)
         let keypad_entries: Vec<_> = if keypad_open {
@@ -4214,7 +4211,7 @@ impl MathrixWorkspace {
                 .iter()
                 .map(|key| {
                     let mbox =
-                        cache.layout_code(key.display_code, &canon_cfg, 17.5, ColorRole::Ink);
+                        cache.layout_code(key.display_code, &canon_cfg, 18.5, ColorRole::Ink);
                     (*key, mbox)
                 })
                 .collect()
@@ -4240,45 +4237,6 @@ impl MathrixWorkspace {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    // Live 2D MathView preview strip above the input dock (zero flicker when empty)
-                    .when_some(live_preview_box, |col, boxed| {
-                        col.child(
-                            div()
-                                .w_full()
-                                .px(px(14.0))
-                                .py(px(8.0))
-                                .rounded(px(12.0))
-                                .bg(to_gpui(c.card))
-                                .border_1()
-                                .border_color(to_gpui(c.border))
-                                .shadow(card_shadow(theme))
-                                .flex()
-                                .items_center()
-                                .gap(px(12.0))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .bg(to_gpui(c.bg))
-                                        .border_1()
-                                        .border_color(to_gpui(c.border))
-                                        .text_size(px(10.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(to_gpui(c.muted))
-                                        .child(preview_tag),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .overflow_hidden()
-                                        .child(render_math_box(boxed, theme)),
-                                ),
-                        )
-                    })
                     // Collapsible categorized 2D MathView Visual Math Keypad
                     .when(keypad_open, |col| {
                         col.child(
@@ -4402,9 +4360,9 @@ impl MathrixWorkspace {
                                                 div()
                                                     .id(("keypad-key", k_idx))
                                                     .cursor_pointer()
-                                                    .min_w(px(82.0))
-                                                    .px(px(12.0))
-                                                    .py(px(8.0))
+                                                    .min_w(px(88.0))
+                                                    .px(px(13.0))
+                                                    .py(px(10.0))
                                                     .rounded(px(10.0))
                                                     .bg(to_gpui(c.bg))
                                                     .border_1()
@@ -4419,7 +4377,7 @@ impl MathrixWorkspace {
                                                     .flex_col()
                                                     .items_center()
                                                     .justify_between()
-                                                    .gap(px(4.0))
+                                                    .gap(px(5.0))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.input.update(cx, |inp, cx| {
@@ -4434,7 +4392,7 @@ impl MathrixWorkspace {
                                                     ))
                                                     .child(
                                                         div()
-                                                            .min_h(px(28.0))
+                                                            .min_h(px(34.0))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
@@ -4444,7 +4402,7 @@ impl MathrixWorkspace {
                                                                 }
                                                                 None => div()
                                                                     .font_family(MATH_FONT_FAMILY)
-                                                                    .text_size(px(15.0))
+                                                                    .text_size(px(17.5))
                                                                     .text_color(to_gpui(c.text))
                                                                     .child(key.display_code),
                                                             }),
@@ -4510,6 +4468,76 @@ impl MathrixWorkspace {
                             )
                             .child(div().flex_1().min_w(px(0.0)).child(self.input.clone()))
                             .child(
+                                // Compact `2D | Kod` (or `2D | Code`) input display mode pill
+                                div()
+                                    .id("btn-input-2d-mode")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .p(px(2.0))
+                                    .rounded(px(9.0))
+                                    .bg(to_gpui(c.bg))
+                                    .border_1()
+                                    .border_color(to_gpui(c.border))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let next = !this.input.read(cx).is_math_2d_mode();
+                                        this.input.update(cx, |inp, cx| {
+                                            inp.set_math_2d_mode(next, cx);
+                                        });
+                                        let handle = this.input.focus_handle(cx);
+                                        window.focus(&handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(5.0))
+                                            .rounded(px(7.0))
+                                            .bg(to_gpui(if is_2d_mode {
+                                                c.card
+                                            } else {
+                                                c.bg.with_alpha(0.0)
+                                            }))
+                                            .text_size(px(11.5))
+                                            .font_weight(if is_2d_mode {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .text_color(to_gpui(if is_2d_mode {
+                                                c.text
+                                            } else {
+                                                c.muted
+                                            }))
+                                            .child("2D"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(5.0))
+                                            .rounded(px(7.0))
+                                            .bg(to_gpui(if is_2d_mode {
+                                                c.bg.with_alpha(0.0)
+                                            } else {
+                                                c.card
+                                            }))
+                                            .text_size(px(11.5))
+                                            .font_weight(if is_2d_mode {
+                                                gpui::FontWeight::MEDIUM
+                                            } else {
+                                                gpui::FontWeight::SEMIBOLD
+                                            })
+                                            .text_color(to_gpui(if is_2d_mode {
+                                                c.muted
+                                            } else {
+                                                c.text
+                                            }))
+                                            .child(mode_code_label),
+                                    ),
+                            )
+                            .child(
                                 div()
                                     .id("btn-decimal-sep")
                                     .cursor_pointer()
@@ -4525,6 +4553,7 @@ impl MathrixWorkspace {
                                     .text_color(to_gpui(c.muted))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.decimal_setting = this.decimal_setting.next();
+                                        this.sync_input_appearances(cx);
                                         cx.notify();
                                     }))
                                     .child(dec_label),
@@ -6090,7 +6119,6 @@ fn choose_default_runnable_action(classification: &Classification) -> ChipAction
             | ChipAction::Simplify
             | ChipAction::Expand
             | ChipAction::Decimal
-            | ChipAction::Differentiate { .. }
             | ChipAction::Solve { .. }
             | ChipAction::PolarSlope { .. }
             | ChipAction::PlotPolar2D { .. } => return primary.action.clone(),

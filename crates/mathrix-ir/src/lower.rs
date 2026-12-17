@@ -318,6 +318,27 @@ fn lower_call(
         let third = arena.rat(Rational::from_i64_pair(1, 3).expect("1/3 is valid"))?;
         return Ok(arena.pow(rad, third)?);
     }
+    if lower_name == "sec" || lower_name == "csc" {
+        if args.len() != 1 {
+            return Err(LowerError::InvalidCall {
+                name: name.to_owned(),
+                reason: "sec/csc expects exactly 1 argument",
+            });
+        }
+        let arg = if ctx.angle == AngleMode::Degree {
+            lower_degree_trig_arg(ast, args[0], arena, syms, ctx, depth)?
+        } else {
+            lower_node(ast, args[0], arena, syms, ctx, false, depth)?
+        };
+        let recip_fn = if lower_name == "sec" {
+            BuiltinFn::Cos
+        } else {
+            BuiltinFn::Sin
+        };
+        let denom = arena.apply_builtin(recip_fn, vec![arg])?;
+        let neg_one = arena.int(-1i64)?;
+        return Ok(arena.pow(denom, neg_one)?);
+    }
     if lower_name == "root" || lower_name == "nthroot" {
         if args.len() != 2 {
             return Err(LowerError::InvalidCall {

@@ -13,6 +13,6 @@
 pub mod math_view;
 
 pub use math_view::{
-    MathView, MathViewCache, paint_math_box, parse_code_to_dnode, render_math_box,
-    resolve_color_role, surface_ast_to_dnode,
+    MathView, MathViewCache, paint_math_box, paint_math_box_interactive, parse_code_to_dnode,
+    render_math_box, resolve_color_role, surface_ast_to_dnode,
 };

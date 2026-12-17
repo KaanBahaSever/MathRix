@@ -419,7 +419,10 @@ fn detect_kind(ast: &SurfaceAst, root: SId, free_vars: &[String]) -> InputKind {
             let lower = name.to_ascii_lowercase();
             match lower.as_str() {
                 "diff" | "derivative" => InputKind::DerivativeCall,
-                "int" | "integrate" if args.len() >= 4 => InputKind::DefiniteIntegral,
+                "int" | "integrate" if args.len() == 2 || args.len() >= 4 => {
+                    InputKind::DefiniteIntegral
+                }
+                "limit" | "lim" if args.len() >= 3 => InputKind::ConstantExpr,
                 "point" | "polar" | "cartesian" if args.len() == 2 => InputKind::Point2D,
                 _ if !free_vars.is_empty() => InputKind::FunctionExpr,
                 _ => InputKind::ConstantExpr,
@@ -916,5 +919,23 @@ mod tests {
         assert_eq!(classify_src("r = x + theta").kind, InputKind::Equation);
         // `long_sum` of 2000 `x` terms must classify cleanly without stack overflow.
         assert_eq!(classify_src(&long_sum).kind, InputKind::FunctionExpr);
+    }
+
+    #[test]
+    fn sprint9_indefinite_integral_and_limit_classify_as_evaluate_never_differentiate() {
+        for src in [
+            "integrate(cos(x), x)",
+            "integrate(cosx, x)",
+            "integral cosx",
+            "int cos(x) dx",
+            "limit(sin(x)/x, x, 0)",
+        ] {
+            let c = classify_src(src);
+            assert_eq!(
+                c.primary.as_ref().map(|p| &p.action),
+                Some(&ChipAction::Evaluate),
+                "expected primary Evaluate chip (never Differentiate) for `{src}`"
+            );
+        }
     }
 }

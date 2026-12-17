@@ -2,6 +2,7 @@
 //! dead-key (Turkish Q `^`), selection, clipboard, `Enter` submit, and `Esc` cancel support.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
@@ -10,6 +11,11 @@ use gpui::{
     Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size,
 };
+use mathrix_editor::{paint_math_box_interactive, parse_code_to_dnode};
+use mathrix_ir::DNode;
+use mathrix_mathlayout::{ColorRole, LayoutItem, MathBox, MathMetrics, layout_dnode_with_role};
+use mathrix_syntax::{DecimalMark, ParseConfig};
+use mathrix_theme::Theme;
 
 actions!(
     mathrix_input,
@@ -85,7 +91,8 @@ pub(crate) struct InputPalette {
     pub(crate) selection: Hsla,
 }
 
-/// Single-line IME-capable mathematical expression input widget.
+/// Single-line IME-capable mathematical expression input widget supporting both in-place live 2D
+/// mathematical typography rendering (`2D` mode) and raw code editing (`Kod`/`Code` mode).
 #[derive(Debug)]
 pub(crate) struct ExprInput {
     focus_handle: FocusHandle,
@@ -98,6 +105,13 @@ pub(crate) struct ExprInput {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     palette: InputPalette,
+    math_2d_mode: bool,
+    theme: Theme,
+    decimal_mark: DecimalMark,
+    cached_2d_key: Option<(String, DecimalMark)>,
+    cached_2d_box: Option<Arc<MathBox>>,
+    cached_visual_slots: Vec<Range<usize>>,
+    last_math_origin: Option<Point<Pixels>>,
 }
 
 impl EventEmitter<InputEvent> for ExprInput {}
@@ -120,7 +134,102 @@ impl ExprInput {
             last_bounds: None,
             is_selecting: false,
             palette,
+            math_2d_mode: false,
+            theme: Theme::default_theme(),
+            decimal_mark: DecimalMark::Dot,
+            cached_2d_key: None,
+            cached_2d_box: None,
+            cached_visual_slots: Vec::new(),
+            last_math_origin: None,
         }
+    }
+
+    /// Toggles live in-place 2D mathematical rendering inside this input box.
+    pub(crate) fn set_math_2d_mode(&mut self, enabled: bool, cx: &mut Context<'_, Self>) {
+        if self.math_2d_mode != enabled {
+            self.math_2d_mode = enabled;
+            if !enabled {
+                self.last_math_origin = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Returns `true` when in-place 2D math rendering is enabled.
+    pub(crate) const fn is_math_2d_mode(&self) -> bool {
+        self.math_2d_mode
+    }
+
+    /// Syncs the active [`Theme`] and [`DecimalMark`] used for in-place 2D math layout.
+    pub(crate) fn set_math_context(
+        &mut self,
+        theme: Theme,
+        decimal_mark: DecimalMark,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let mark_changed = self.decimal_mark != decimal_mark;
+        self.theme = theme;
+        self.decimal_mark = decimal_mark;
+        if mark_changed {
+            self.cached_2d_key = None;
+            self.cached_2d_box = None;
+            self.cached_visual_slots.clear();
+        }
+        cx.notify();
+    }
+
+    /// Recomputes (or fetches from cache) the live 2D [`MathBox`] for `self.content`.
+    /// Returns `None` when 2D mode is disabled, input is empty/overlong, IME composition is
+    /// active, or the expression is temporarily incomplete/malformed (clean fallback to text).
+    fn ensure_2d_cache(&mut self) -> Option<Arc<MathBox>> {
+        if !self.math_2d_mode
+            || self.content.trim().is_empty()
+            || self.content.len() > 240
+            || self.marked_range.is_some()
+        {
+            return None;
+        }
+        if let Some((cached_src, cached_mark)) = &self.cached_2d_key
+            && cached_src == self.content.as_ref()
+            && *cached_mark == self.decimal_mark
+        {
+            return self.cached_2d_box.clone();
+        }
+
+        let cfg = ParseConfig {
+            decimal: self.decimal_mark,
+        };
+        let (mbox, visual_slots) = match parse_code_to_dnode(&self.content, &cfg) {
+            Some(dnode) => {
+                let metrics = MathMetrics::default_tex();
+                let boxed = Arc::new(layout_dnode_with_role(
+                    &dnode,
+                    20.5,
+                    &metrics,
+                    ColorRole::Ink,
+                ));
+                let text_slots: Vec<Range<usize>> = self
+                    .content
+                    .match_indices(SLOT_PLACEHOLDER)
+                    .map(|(idx, _)| idx..idx + SLOT_PLACEHOLDER.len())
+                    .collect();
+                let visual_slots = map_visual_slots(&dnode, &text_slots);
+                (Some(boxed), visual_slots)
+            }
+            None => (None, Vec::new()),
+        };
+
+        self.cached_2d_key = Some((self.content.to_string(), self.decimal_mark));
+        self.cached_2d_box.clone_from(&mbox);
+        self.cached_visual_slots = visual_slots;
+        mbox
+    }
+
+    /// Returns the visual `SlotBox` index (`0..`) currently selected in `self.selected_range`.
+    fn active_visual_slot(&self) -> Option<usize> {
+        self.cached_visual_slots
+            .iter()
+            .position(|range| *range == self.selected_range)
     }
 
     /// Updates theme colors and placeholder text without disturbing user input or cursor state.
@@ -514,8 +623,42 @@ impl ExprInput {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.is_selecting = true;
         window.focus(&self.focus_handle, cx);
+        if self.math_2d_mode
+            && let (Some(mbox), Some(origin)) = (self.cached_2d_box.as_ref(), self.last_math_origin)
+        {
+            let lx = f32::from(event.position.x - origin.x);
+            let ly = f32::from(event.position.y - origin.y);
+            let mut slot_idx = 0usize;
+            for item in &mbox.items {
+                if let LayoutItem::SlotBox {
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
+                } = item
+                {
+                    let hit = lx >= *x - 5.0
+                        && lx <= *x + *width + 5.0
+                        && ly >= *y - 5.0
+                        && ly <= *y + *height + 5.0;
+                    if hit && let Some(range) = self.cached_visual_slots.get(slot_idx).cloned() {
+                        self.selected_range = range;
+                        self.selection_reversed = false;
+                        self.is_selecting = false;
+                        window.notify_text_selection_changed(&self.focus_handle);
+                        cx.notify();
+                        return;
+                    }
+                    slot_idx += 1;
+                }
+            }
+            self.is_selecting = false;
+            self.move_to(self.content.len(), window, cx);
+            return;
+        }
+        self.is_selecting = true;
         let idx = self.index_for_mouse_position(event.position);
         if event.modifiers.shift {
             self.select_to(idx, window, cx);
@@ -711,7 +854,16 @@ struct InputTextElement {
     input: Entity<ExprInput>,
 }
 
+struct Math2dPrepaint {
+    math_box: Arc<MathBox>,
+    theme: Theme,
+    active_slot: Option<usize>,
+    has_non_slot_selection: bool,
+    selection_color: Hsla,
+}
+
 struct InputPrepaint {
+    math_2d: Option<Math2dPrepaint>,
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
@@ -738,7 +890,11 @@ impl Element for InputTextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
-        style.size.height = window.line_height().into();
+        let active_2d = self.input.update(cx, |inp, _| inp.ensure_2d_cache());
+        style.size.height = match active_2d {
+            Some(mbox) => px((mbox.height() + 8.0).clamp(24.0, 92.0)).into(),
+            None => window.line_height().into(),
+        };
         (window.request_layout(style, [], cx), ())
     }
 
@@ -752,6 +908,27 @@ impl Element for InputTextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
+        if input.math_2d_mode
+            && !input.content.trim().is_empty()
+            && input.marked_range.is_none()
+            && let Some(mbox) = input.cached_2d_box.clone()
+        {
+            let active_slot = input.active_visual_slot();
+            let has_non_slot_selection = !input.selected_range.is_empty() && active_slot.is_none();
+            return InputPrepaint {
+                math_2d: Some(Math2dPrepaint {
+                    math_box: mbox,
+                    theme: input.theme.clone(),
+                    active_slot,
+                    has_non_slot_selection,
+                    selection_color: input.palette.selection,
+                }),
+                line: None,
+                cursor: None,
+                selection: None,
+            };
+        }
+
         let content = input.content.clone();
         let selected_range = input.selected_range.clone();
         let cursor_idx = input.cursor_offset();
@@ -837,6 +1014,7 @@ impl Element for InputTextElement {
         };
 
         InputPrepaint {
+            math_2d: None,
             line: Some(line),
             cursor,
             selection,
@@ -859,6 +1037,36 @@ impl Element for InputTextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
+        if let Some(m2d) = prepaint.math_2d.take() {
+            let mbox = m2d.math_box;
+            let origin_y =
+                bounds.origin.y + ((bounds.size.height - px(mbox.height())) * 0.5).max(px(0.0));
+            let origin = point(bounds.origin.x + px(2.0), origin_y);
+            if m2d.has_non_slot_selection {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(origin.x - px(2.0), origin.y - px(2.0)),
+                        size(px(mbox.width + 6.0), px(mbox.height() + 4.0)),
+                    ),
+                    m2d.selection_color,
+                ));
+            }
+            let show_end_caret = focus_handle.is_focused(window) && !m2d.has_non_slot_selection;
+            paint_math_box_interactive(
+                &mbox,
+                Bounds::new(origin, size(px(mbox.width), px(mbox.height()))),
+                &m2d.theme,
+                m2d.active_slot,
+                show_end_caret,
+                window,
+                cx,
+            );
+            self.input.update(cx, |input, _| {
+                input.last_math_origin = Some(origin);
+                input.last_bounds = Some(bounds);
+            });
+            return;
+        }
         if let Some(sel) = prepaint.selection.take() {
             window.paint_quad(sel);
         }
@@ -879,6 +1087,7 @@ impl Element for InputTextElement {
             self.input.update(cx, |input, _| {
                 input.last_layout = Some(line);
                 input.last_bounds = Some(bounds);
+                input.last_math_origin = None;
             });
         }
     }
@@ -924,6 +1133,7 @@ impl Render for ExprInput {
             .border_1()
             .border_color(border)
             .rounded(px(10.0))
+            .overflow_hidden()
             .px(px(14.0))
             .py(px(9.0))
             .font_family(crate::theme_adapter::CODE_FONT_FAMILY)
@@ -940,6 +1150,110 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+/// Maps each visual [`LayoutItem::SlotBox`] index (`0..`) emitted by `mathrix-mathlayout` to
+/// its corresponding UTF-8 byte range in the source text (accounting for visual argument
+/// reordering in definite integrals `∫_a^b f dx` and limits `lim_{x→a} f`).
+fn map_visual_slots(dnode: &DNode, text_slots: &[Range<usize>]) -> Vec<Range<usize>> {
+    if text_slots.is_empty() {
+        return Vec::new();
+    }
+    let mut order = Vec::with_capacity(text_slots.len());
+    collect_visual_slot_indices(dnode, 0, &mut order);
+    order
+        .into_iter()
+        .filter_map(|src_idx| text_slots.get(src_idx).cloned())
+        .collect()
+}
+
+fn count_dnode_slots(node: &DNode) -> usize {
+    match node {
+        DNode::Sym(s) => usize::from(s == SLOT_PLACEHOLDER),
+        DNode::Paren(inner) | DNode::Neg(inner) | DNode::Factorial(inner) => {
+            count_dnode_slots(inner)
+        }
+        DNode::Sum(terms) => terms.iter().map(|(_, n)| count_dnode_slots(n)).sum(),
+        DNode::Product(factors) => factors.iter().map(count_dnode_slots).sum(),
+        DNode::Frac(a, b) | DNode::Pow(a, b) | DNode::Rel { lhs: a, rhs: b, .. } => {
+            count_dnode_slots(a) + count_dnode_slots(b)
+        }
+        DNode::Root { index, radicand } => {
+            index.as_deref().map_or(0, count_dnode_slots) + count_dnode_slots(radicand)
+        }
+        DNode::Apply { args, .. } => args.iter().map(count_dnode_slots).sum(),
+        DNode::Matrix { entries, .. } => entries.iter().map(count_dnode_slots).sum(),
+        _ => 0,
+    }
+}
+
+fn collect_visual_slot_indices(node: &DNode, base: usize, out: &mut Vec<usize>) {
+    match node {
+        DNode::Sym(s) if s == SLOT_PLACEHOLDER => out.push(base),
+        DNode::Paren(inner) | DNode::Neg(inner) | DNode::Factorial(inner) => {
+            collect_visual_slot_indices(inner, base, out);
+        }
+        DNode::Sum(terms) => {
+            let mut cur = base;
+            for (_, n) in terms {
+                collect_visual_slot_indices(n, cur, out);
+                cur += count_dnode_slots(n);
+            }
+        }
+        DNode::Product(factors) => {
+            let mut cur = base;
+            for f in factors {
+                collect_visual_slot_indices(f, cur, out);
+                cur += count_dnode_slots(f);
+            }
+        }
+        DNode::Frac(a, b) | DNode::Pow(a, b) | DNode::Rel { lhs: a, rhs: b, .. } => {
+            collect_visual_slot_indices(a, base, out);
+            collect_visual_slot_indices(b, base + count_dnode_slots(a), out);
+        }
+        DNode::Root { index, radicand } => {
+            let idx_cnt = index.as_deref().map_or(0, count_dnode_slots);
+            if let Some(i) = index {
+                collect_visual_slot_indices(i, base, out);
+            }
+            collect_visual_slot_indices(radicand, base + idx_cnt, out);
+        }
+        DNode::Matrix { entries, .. } => {
+            let mut cur = base;
+            for e in entries {
+                collect_visual_slot_indices(e, cur, out);
+                cur += count_dnode_slots(e);
+            }
+        }
+        DNode::Apply { name, args } => {
+            let mut offs = Vec::with_capacity(args.len());
+            let mut cur = base;
+            for a in args {
+                offs.push(cur);
+                cur += count_dnode_slots(a);
+            }
+            if (name.eq_ignore_ascii_case("integrate") || name.eq_ignore_ascii_case("int"))
+                && args.len() == 4
+            {
+                // Matches `mathrix-mathlayout::layout_integral`: upper, lower, integrand, var.
+                for idx in [3, 2, 0, 1] {
+                    collect_visual_slot_indices(&args[idx], offs[idx], out);
+                }
+            } else if (name.eq_ignore_ascii_case("limit") || name.eq_ignore_ascii_case("lim"))
+                && (args.len() == 3 || args.len() == 4)
+            {
+                // Matches `mathrix-mathlayout::layout_apply` limit: var, point, body.
+                for idx in [1, 2, 0] {
+                    collect_visual_slot_indices(&args[idx], offs[idx], out);
+                }
+            } else {
+                for (a, off) in args.iter().zip(offs) {
+                    collect_visual_slot_indices(a, off, out);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Finds the next `□` placeholder slot at or after `from_byte`, wrapping around to the start.
