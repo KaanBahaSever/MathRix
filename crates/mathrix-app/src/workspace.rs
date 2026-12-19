@@ -29,10 +29,12 @@ use gpui::{
 use mathrix_classify::{
     ChipAction, ChipSpec, Classification, InputKind, classify, detect_polar_curve,
 };
-use mathrix_editor::{MathViewCache, render_math_box};
+use mathrix_editor::{
+    MathViewCache, paint_math_box_interactive, render_math_box, surface_ast_to_dnode,
+};
 use mathrix_export::{ExportFormat, export_expression, export_worksheet};
 use mathrix_ir::{AngleMode, DomainMode};
-use mathrix_mathlayout::ColorRole;
+use mathrix_mathlayout::{ColorRole, LayoutItem, MathMetrics, layout_dnode_with_role};
 use mathrix_mcp::{LiveGateConfig, LiveServer, default_live_endpoint, generate_session_token};
 use mathrix_plot::{PlotLabels, PlotSeriesSpec, PlotView, PlotViewEvent, RootMarker};
 use mathrix_proto::{
@@ -47,10 +49,12 @@ use mathrix_theme::{GridKind, Theme, ThemeId, ThemeMode, ThemeSpec};
 use crate::courses::{CourseExampleAction, CourseStatus, Department, filter_courses};
 use crate::i18n::{UiLocale, fold_turkish_search};
 use crate::icons::{UiIcon, ui_icon};
-use crate::input::{ExprInput, InputEvent, InputPalette, SLOT_PLACEHOLDER};
+use crate::input::{ExprInput, InputEvent, InputPalette, SLOT_PLACEHOLDER, map_visual_slots};
 use crate::persistence::{default_worksheet_path, load_worksheet, save_worksheet_atomic};
 use crate::prefs::{AppPrefs, PrefDecimalMark, PrefPage, load_default_prefs, save_default_prefs};
-use crate::reference::{KeypadTab, MathReferenceEntry, search_math_reference};
+use crate::reference::{
+    KeypadFace, KeypadTab, KeypadWidth, MathReferenceEntry, search_math_reference,
+};
 use crate::theme_adapter::{
     AppTheme, CODE_FONT_FAMILY, MATH_FONT_FAMILY, UI_FONT_FAMILY, card_shadow, to_gpui,
 };
@@ -464,7 +468,9 @@ impl MathrixWorkspace {
         let init_input_theme = theme.clone();
         let input = cx.new(|cx| {
             let mut inp = ExprInput::new(placeholder, input_palette, cx);
-            inp.set_math_2d_mode(true, cx);
+            inp.set_math_2d_mode(false, cx);
+            inp.set_borderless(true, cx);
+            inp.set_text_size(15.0, cx);
             inp.set_math_context(init_input_theme, init_decimal_mark, cx);
             inp
         });
@@ -552,7 +558,7 @@ impl MathrixWorkspace {
             courses_query: String::new(),
             courses_dept: None,
             prefs,
-            keypad_open: false,
+            keypad_open: true,
             keypad_tab: KeypadTab::Basic,
             current_file: None,
             read_only_doc: false,
@@ -613,10 +619,15 @@ impl MathrixWorkspace {
         match view {
             QaView::Welcome => {
                 self.active_page = AppPage::Worksheet;
+                self.keypad_open = true;
+                self.keypad_tab = KeypadTab::Basic;
             }
             QaView::Worksheet => {
                 self.active_page = AppPage::Worksheet;
-                self.submit_expression("[[1, 2], [3, 4]]", window, cx);
+                self.keypad_open = true;
+                self.keypad_tab = KeypadTab::Basic;
+                self.submit_expression("sqrt(8) + 2", window, cx);
+                self.submit_expression("diff(x^3 * sin(x), x)", window, cx);
                 self.submit_expression("integrate(1/(1 + x^2), x, 0, inf)", window, cx);
                 self.submit_expression("sin(x)", window, cx);
                 if let Some(plot_cell_id) = self.cells.last().map(|c| c.id) {
@@ -635,7 +646,6 @@ impl MathrixWorkspace {
                 self.keypad_open = true;
                 self.keypad_tab = KeypadTab::Calculus;
                 self.input.update(cx, |inp, cx| {
-                    inp.set_math_2d_mode(true, cx);
                     inp.set_text("integrate(cos(x), x, 0, pi/2)", window, cx);
                 });
             }
@@ -2877,7 +2887,57 @@ impl MathrixWorkspace {
                                     }))
                                     .child(segment_item(graphing_tab_label, !is_worksheet, &c)),
                             ),
-                    ),
+                    )
+                    .when(is_worksheet, |row| {
+                        let keypad_open = self.keypad_open;
+                        let keypad_lbl = if is_tr { "Klavye" } else { "Keypad" };
+                        row.child(
+                            div()
+                                .id("btn-toggle-keypad")
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(to_gpui(if keypad_open {
+                                    theme.math.exact_badge
+                                } else {
+                                    c.bg
+                                }))
+                                .border_1()
+                                .border_color(to_gpui(if keypad_open {
+                                    c.primary.with_alpha(0.38)
+                                } else {
+                                    c.border
+                                }))
+                                .hover(move |s| s.border_color(to_gpui(c.primary.with_alpha(0.45))))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(to_gpui(if keypad_open {
+                                    theme.math.exact
+                                } else {
+                                    c.text
+                                }))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.keypad_open = !this.keypad_open;
+                                    let h = this.input.focus_handle(cx);
+                                    window.focus(&h, cx);
+                                    cx.notify();
+                                }))
+                                .child(ui_icon(
+                                    UiIcon::Keyboard,
+                                    14.0,
+                                    to_gpui(if keypad_open {
+                                        theme.math.exact
+                                    } else {
+                                        c.muted
+                                    }),
+                                ))
+                                .child(keypad_lbl),
+                        )
+                    }),
             )
             // Center: Spacious, prominent Search / Command bar (Ctrl+K)
             .child(
@@ -3553,17 +3613,30 @@ impl MathrixWorkspace {
                         };
                         match input_box {
                             Some(boxed) => div()
+                                .id(SharedString::from(format!("cell-in-scroll-{cell_id}")))
                                 .w_full()
-                                .overflow_hidden()
+                                .overflow_x_scroll()
                                 .py(px(2.0))
-                                .child(render_math_box(boxed, theme)),
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(render_math_box(boxed, theme)),
+                                ),
                             None => div()
+                                .id(SharedString::from(format!("cell-in-text-{cell_id}")))
                                 .w_full()
-                                .font_family(CODE_FONT_FAMILY)
-                                .text_size(px(19.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(to_gpui(c.text))
-                                .child(cell.input_raw.clone()),
+                                .max_h(px(160.0))
+                                .overflow_y_scroll()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .font_family(CODE_FONT_FAMILY)
+                                        .text_size(px(15.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(to_gpui(c.text))
+                                        .child(wrap_long_unbroken_tokens(&cell.input_raw, 72)),
+                                ),
                         }
                     })
                     // Contextual smart chips: 1 primary + <=3 secondary + More (single hairline border)
@@ -4027,49 +4100,118 @@ impl MathrixWorkspace {
                                                     match exact_box {
                                                         Some(boxed) => card.child(
                                                             div()
+                                                                .id(SharedString::from(format!(
+                                                                    "sol-exact-scroll-{cell_id}-{sol_idx}"
+                                                                )))
                                                                 .pt(px(2.0))
+                                                                .pb(px(4.0))
                                                                 .w_full()
-                                                                .overflow_hidden()
-                                                                .child(render_math_box(
-                                                                    boxed, theme,
-                                                                )),
+                                                                .overflow_x_scroll()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .child(render_math_box(
+                                                                            boxed, theme,
+                                                                        )),
+                                                                ),
                                                         ),
+                                                        None if shown_exact.len() > 120
+                                                            || shown_exact.contains('\n') =>
+                                                        {
+                                                            card.child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "sol-text-scroll-{cell_id}-{sol_idx}"
+                                                                    )))
+                                                                    .mt(px(2.0))
+                                                                    .w_full()
+                                                                    .max_h(px(320.0))
+                                                                    .overflow_y_scroll()
+                                                                    .rounded(px(8.0))
+                                                                    .bg(to_gpui(c.step_bg))
+                                                                    .border_1()
+                                                                    .border_color(to_gpui(c.border))
+                                                                    .child(
+                                                                        div()
+                                                                            .w_full()
+                                                                            .flex_shrink_0()
+                                                                            .p(px(10.0))
+                                                                            .font_family(
+                                                                                CODE_FONT_FAMILY,
+                                                                            )
+                                                                            .text_size(px(13.5))
+                                                                            .text_color(to_gpui(
+                                                                                c.text,
+                                                                            ))
+                                                                            .child(
+                                                                                wrap_long_unbroken_tokens(
+                                                                                    &shown_exact,
+                                                                                    72,
+                                                                                ),
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                        }
                                                         None => card.child(
                                                             div()
+                                                                .id(SharedString::from(format!(
+                                                                    "sol-short-scroll-{cell_id}-{sol_idx}"
+                                                                )))
                                                                 .pt(px(2.0))
-                                                                .font_family(MATH_FONT_FAMILY)
-                                                                .text_size(px(25.0))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                )
-                                                                .text_color(to_gpui(c.text))
-                                                                .child(shown_exact),
+                                                                .pb(px(4.0))
+                                                                .w_full()
+                                                                .overflow_x_scroll()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .font_family(
+                                                                            MATH_FONT_FAMILY,
+                                                                        )
+                                                                        .text_size(px(24.0))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(to_gpui(c.text))
+                                                                        .child(shown_exact),
+                                                                ),
                                                         ),
                                                     }
                                                 } else {
                                                     card.child(
                                                         div()
+                                                            .id(SharedString::from(format!(
+                                                                "sol-roots-scroll-{cell_id}-{sol_idx}"
+                                                            )))
                                                             .pt(px(2.0))
+                                                            .pb(px(4.0))
                                                             .w_full()
-                                                            .flex()
-                                                            .flex_wrap()
-                                                            .items_center()
-                                                            .gap(px(22.0))
-                                                            .children(
-                                                                solve_root_boxes.into_iter().map(
-                                                                    |boxed| {
-                                                                        div()
-                                                                            .overflow_hidden()
-                                                                            .child(render_math_box(
-                                                                                boxed, theme,
-                                                                            ))
-                                                                    },
-                                                                ),
+                                                            .overflow_x_scroll()
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .flex()
+                                                                    .flex_wrap()
+                                                                    .items_center()
+                                                                    .gap(px(22.0))
+                                                                    .children(
+                                                                        solve_root_boxes
+                                                                            .into_iter()
+                                                                            .map(|boxed| {
+                                                                                div()
+                                                                                    .flex_shrink_0()
+                                                                                    .child(
+                                                                                        render_math_box(
+                                                                                            boxed,
+                                                                                            theme,
+                                                                                        ),
+                                                                                    )
+                                                                            }),
+                                                                    ),
                                                             ),
                                                     )
                                                 }
                                             })
-                                            // Guaranteed Decimal Approximation (never double-prefix `≈`)
+                                            // Guaranteed Decimal Approximation (never double-prefix `≈`, horizontally scrollable)
                                             .when_some(
                                                 if show_dec_line { dec_val } else { None },
                                                 |card, dec| {
@@ -4080,10 +4222,20 @@ impl MathrixWorkspace {
                                                     };
                                                     card.child(
                                                         div()
-                                                            .font_family(MATH_FONT_FAMILY)
-                                                            .text_size(px(14.5))
-                                                            .text_color(to_gpui(c.muted))
-                                                            .child(display_dec),
+                                                            .id(SharedString::from(format!(
+                                                                "sol-dec-scroll-{cell_id}-{sol_idx}"
+                                                            )))
+                                                            .w_full()
+                                                            .overflow_x_scroll()
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .whitespace_nowrap()
+                                                                    .font_family(MATH_FONT_FAMILY)
+                                                                    .text_size(px(14.5))
+                                                                    .text_color(to_gpui(c.muted))
+                                                                    .child(display_dec),
+                                                            ),
                                                     )
                                                 },
                                             )
@@ -4305,109 +4457,135 @@ impl MathrixWorkspace {
                                                 |card| {
                                                     card.child(
                                                         div()
+                                                            .id(SharedString::from(format!(
+                                                                "sol-steps-scroll-{cell_id}-{sol_idx}"
+                                                            )))
                                                             .mt(px(4.0))
                                                             .w_full()
-                                                            .p(px(14.0))
+                                                            .max_h(px(360.0))
+                                                            .overflow_y_scroll()
                                                             .rounded(px(10.0))
                                                             .bg(to_gpui(c.step_bg))
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap(px(10.0))
-                                                            .children(
-                                                                steps_clone
-                                                                    .into_iter()
-                                                                    .enumerate()
-                                                                    .map(|(i, st)| {
-                                                                        let canon_cfg =
-                                                                            ParseConfig::default();
-                                                                        let (before_box, after_box) = {
-                                                                            let mut cache = self
-                                                                                .math_cache
-                                                                                .borrow_mut();
-                                                                            let b = if st.before.len()
-                                                                                <= 180
-                                                                            {
-                                                                                cache.layout_code(
-                                                                                    &st.before,
-                                                                                    &canon_cfg,
-                                                                                    16.5,
-                                                                                    ColorRole::Ink,
-                                                                                )
-                                                                            } else {
-                                                                                None
-                                                                            };
-                                                                            let a = if st.after.len()
-                                                                                <= 180
-                                                                            {
-                                                                                cache.layout_code(
-                                                                                    &st.after,
-                                                                                    &canon_cfg,
-                                                                                    16.5,
-                                                                                    ColorRole::Ink,
-                                                                                )
-                                                                            } else {
-                                                                                None
-                                                                            };
-                                                                            (b, a)
-                                                                        };
-                                                                        div()
-                                                                            .flex()
-                                                                            .flex_col()
-                                                                            .gap(px(4.0))
-                                                                            .child(
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .flex_shrink_0()
+                                                                    .p(px(14.0))
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap(px(10.0))
+                                                                    .children(
+                                                                        steps_clone
+                                                                            .into_iter()
+                                                                            .enumerate()
+                                                                            .map(|(i, st)| {
+                                                                                let canon_cfg =
+                                                                                    ParseConfig::default();
+                                                                                let (before_box, after_box) = {
+                                                                                    let mut cache = self
+                                                                                        .math_cache
+                                                                                        .borrow_mut();
+                                                                                    let b = if st.before.len()
+                                                                                        <= 180
+                                                                                    {
+                                                                                        cache.layout_code(
+                                                                                            &st.before,
+                                                                                            &canon_cfg,
+                                                                                            16.5,
+                                                                                            ColorRole::Ink,
+                                                                                        )
+                                                                                    } else {
+                                                                                        None
+                                                                                    };
+                                                                                    let a = if st.after.len()
+                                                                                        <= 180
+                                                                                    {
+                                                                                        cache.layout_code(
+                                                                                            &st.after,
+                                                                                            &canon_cfg,
+                                                                                            16.5,
+                                                                                            ColorRole::Ink,
+                                                                                        )
+                                                                                    } else {
+                                                                                        None
+                                                                                    };
+                                                                                    (b, a)
+                                                                                };
                                                                                 div()
+                                                                                    .flex_shrink_0()
+                                                                                    .w_full()
                                                                                     .flex()
-                                                                                    .flex_wrap()
-                                                                                    .items_center()
-                                                                                    .gap(px(8.0))
+                                                                                    .flex_col()
+                                                                                    .gap(px(4.0))
                                                                                     .child(
                                                                                         div()
-                                                                                            .flex_shrink_0()
-                                                                                            .text_size(px(12.0))
-                                                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                                            .text_color(to_gpui(c.muted))
-                                                                                            .child(format!("{}.", i + 1)),
+                                                                                            .id(SharedString::from(format!(
+                                                                                                "step-row-{cell_id}-{sol_idx}-{i}"
+                                                                                            )))
+                                                                                            .w_full()
+                                                                                            .overflow_x_scroll()
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .flex_shrink_0()
+                                                                                                    .flex()
+                                                                                                    .items_center()
+                                                                                                    .gap(px(8.0))
+                                                                                                    .child(
+                                                                                                        div()
+                                                                                                            .flex_shrink_0()
+                                                                                                            .text_size(px(12.0))
+                                                                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                                                            .text_color(to_gpui(c.muted))
+                                                                                                            .child(format!("{}.", i + 1)),
+                                                                                                    )
+                                                                                                    .child(match before_box {
+                                                                                                        Some(boxed) => div()
+                                                                                                            .flex_shrink_0()
+                                                                                                            .child(render_math_box(boxed, theme)),
+                                                                                                        None => div()
+                                                                                                            .flex_shrink_0()
+                                                                                                            .font_family(MATH_FONT_FAMILY)
+                                                                                                            .text_size(px(13.0))
+                                                                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                                                                            .text_color(to_gpui(c.text))
+                                                                                                            .child(st.before),
+                                                                                                    })
+                                                                                                    .child(
+                                                                                                        div()
+                                                                                                            .flex_shrink_0()
+                                                                                                            .text_size(px(13.0))
+                                                                                                            .text_color(to_gpui(c.muted))
+                                                                                                            .child("→"),
+                                                                                                    )
+                                                                                                    .child(match after_box {
+                                                                                                        Some(boxed) => div()
+                                                                                                            .flex_shrink_0()
+                                                                                                            .child(render_math_box(boxed, theme)),
+                                                                                                        None => div()
+                                                                                                            .flex_shrink_0()
+                                                                                                            .font_family(MATH_FONT_FAMILY)
+                                                                                                            .text_size(px(13.0))
+                                                                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                                                                            .text_color(to_gpui(c.text))
+                                                                                                            .child(st.after),
+                                                                                                    }),
+                                                                                            ),
                                                                                     )
-                                                                                    .child(match before_box {
-                                                                                        Some(boxed) => render_math_box(boxed, theme),
-                                                                                        None => div()
-                                                                                            .font_family(MATH_FONT_FAMILY)
-                                                                                            .text_size(px(13.0))
-                                                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                                                            .text_color(to_gpui(c.text))
-                                                                                            .child(st.before),
-                                                                                    })
                                                                                     .child(
                                                                                         div()
-                                                                                            .flex_shrink_0()
-                                                                                            .text_size(px(13.0))
-                                                                                            .text_color(to_gpui(c.muted))
-                                                                                            .child("→"),
+                                                                                            .pl(px(18.0))
+                                                                                            .text_size(px(
+                                                                                                11.5,
+                                                                                            ))
+                                                                                            .text_color(
+                                                                                                to_gpui(
+                                                                                                    c.muted,
+                                                                                                ),
+                                                                                            )
+                                                                                            .child(st.why),
                                                                                     )
-                                                                                    .child(match after_box {
-                                                                                        Some(boxed) => render_math_box(boxed, theme),
-                                                                                        None => div()
-                                                                                            .font_family(MATH_FONT_FAMILY)
-                                                                                            .text_size(px(13.0))
-                                                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                                                            .text_color(to_gpui(c.text))
-                                                                                            .child(st.after),
-                                                                                    }),
-                                                                            )
-                                                                            .child(
-                                                                                div()
-                                                                                    .pl(px(18.0))
-                                                                                    .text_size(px(
-                                                                                        11.5,
-                                                                                    ))
-                                                                                    .text_color(
-                                                                                        to_gpui(
-                                                                                            c.muted,
-                                                                                        ),
-                                                                                    )
-                                                                                    .child(st.why),
-                                                                            )
-                                                                    }),
+                                                                            }),
+                                                                    ),
                                                             ),
                                                     )
                                                 },
@@ -4645,39 +4823,350 @@ impl MathrixWorkspace {
             })
     }
 
-    fn render_bottom_bar(&self, theme: &Theme, cx: &mut Context<'_, Self>) -> gpui::Div {
+    /// Microsoft Mathematics 4.0-style left collapsible 6-tab 2D visual keypad (`284 px` wide).
+    fn render_left_keypad(&self, theme: &Theme, cx: &mut Context<'_, Self>) -> gpui::Div {
         let c = theme.colors;
         let is_tr = self.lang == LangDto::Tr;
-        let dec_label = self
-            .decimal_setting
-            .localized_label(&self.locale, self.lang);
-        let run_label = self.locale.get("chips.evaluate", "Evaluate").to_owned();
-        let keypad_btn_label = if is_tr { "Klavye" } else { "Keypad" };
-        let is_2d_mode = self.input.read(cx).is_math_2d_mode();
-        let mode_code_label = if is_tr { "Kod" } else { "Code" };
-        let tab_hint = if is_tr {
-            "Tab: sonraki □"
+        let title = if is_tr {
+            "Matematik Klavyesi"
         } else {
-            "Tab: next □"
+            "Math Keypad"
         };
-        let keypad_open = self.keypad_open;
+        let tab_hint = "Tab → □";
         let active_tab = self.keypad_tab;
 
-        // Pre-fetch cached 2D MathBoxes for the active keypad tab (zero relayout across themes!)
-        let keypad_entries: Vec<_> = if keypad_open {
+        let keypad_entries: Vec<_> = {
             let canon_cfg = ParseConfig::default();
             let mut cache = self.math_cache.borrow_mut();
             active_tab
                 .keys()
                 .iter()
                 .map(|key| {
-                    let mbox =
-                        cache.layout_code(key.display_code, &canon_cfg, 18.5, ColorRole::Ink);
+                    let max_w = match key.width {
+                        KeypadWidth::Compact => 48.0,
+                        KeypadWidth::Standard => 70.0,
+                        KeypadWidth::Wide => 112.0,
+                    };
+                    let mbox = match key.face {
+                        KeypadFace::Math2D(code) => cache.layout_code_fitted(
+                            code,
+                            &canon_cfg,
+                            16.5,
+                            11.5,
+                            max_w,
+                            ColorRole::Ink,
+                        ),
+                        KeypadFace::Symbol(_) => None,
+                    };
                     (*key, mbox)
                 })
                 .collect()
+        };
+
+        div()
+            .w(px(284.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(to_gpui(c.sidebar))
+            .border_r_1()
+            .border_color(to_gpui(c.border))
+            .flex()
+            .flex_col()
+            // Top header: title + Tab→□ badge + collapse button
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .pt(px(11.0))
+                    .pb(px(9.0))
+                    .border_b_1()
+                    .border_color(to_gpui(c.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(ui_icon(UiIcon::Keyboard, 14.0, to_gpui(c.muted)))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(to_gpui(c.text))
+                                            .child(title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .bg(to_gpui(c.card))
+                                            .border_1()
+                                            .border_color(to_gpui(c.border))
+                                            .text_size(px(10.0))
+                                            .text_color(to_gpui(c.muted))
+                                            .child(tab_hint),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("keypad-close")
+                                            .cursor_pointer()
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(6.0))
+                                            .bg(to_gpui(c.card))
+                                            .border_1()
+                                            .border_color(to_gpui(c.border))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.keypad_open = false;
+                                                let h = this.input.focus_handle(cx);
+                                                window.focus(&h, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(ui_icon(UiIcon::Close, 11.5, to_gpui(c.muted))),
+                                    ),
+                            ),
+                    )
+                    // 6 structured category tabs (neat 2 rows × 3 cols)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .children(KeypadTab::ALL.into_iter().enumerate().map(|(t_idx, tab)| {
+                                let selected = tab == active_tab;
+                                div()
+                                    .id(("keypad-tab", t_idx))
+                                    .cursor_pointer()
+                                    .w(px(83.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(to_gpui(if selected {
+                                        c.chip_primary_bg
+                                    } else {
+                                        c.card
+                                    }))
+                                    .border_1()
+                                    .border_color(to_gpui(if selected {
+                                        c.chip_primary_bg
+                                    } else {
+                                        c.border
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(if selected {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::MEDIUM
+                                    })
+                                    .text_color(to_gpui(if selected {
+                                        c.chip_primary_text
+                                    } else {
+                                        c.text
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.keypad_tab = tab;
+                                        cx.notify();
+                                    }))
+                                    .child(tab.label(self.lang))
+                            })),
+                    ),
+            )
+            // Scrollable 2D STIX keycap grid (inner flex_shrink_0 guarantees clean Taffy scroll)
+            .child(
+                div()
+                    .id("keypad-grid-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .p(px(10.0))
+                            .flex()
+                            .flex_wrap()
+                            .items_stretch()
+                            .gap(px(6.0))
+                            .children(keypad_entries.into_iter().enumerate().map(
+                                |(k_idx, (key, mbox))| {
+                                    let template = key.template;
+                                    let caption = key.caption(self.lang);
+                                    let is_compact = key.width == KeypadWidth::Compact;
+                                    let tile_w = match key.width {
+                                        KeypadWidth::Compact => px(59.0),
+                                        KeypadWidth::Standard => px(81.0),
+                                        KeypadWidth::Wide => px(124.0),
+                                    };
+                                    let face_fallback = match key.face {
+                                        KeypadFace::Math2D(s) | KeypadFace::Symbol(s) => s,
+                                    };
+                                    let face_el = match mbox {
+                                        Some(boxed) => div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(render_math_box(boxed, theme)),
+                                        None => div()
+                                            .font_family(MATH_FONT_FAMILY)
+                                            .text_size(px(if is_compact { 18.0 } else { 16.5 }))
+                                            .font_weight(if is_compact {
+                                                gpui::FontWeight::MEDIUM
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(to_gpui(c.text))
+                                            .child(face_fallback),
+                                    };
+
+                                    div()
+                                        .id(("keypad-key", k_idx))
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .w(tile_w)
+                                        .min_h(px(if is_compact { 38.0 } else { 54.0 }))
+                                        .px(px(5.0))
+                                        .py(px(if is_compact { 6.0 } else { 7.0 }))
+                                        .rounded(px(9.0))
+                                        .bg(to_gpui(c.card))
+                                        .border_1()
+                                        .border_color(to_gpui(c.border))
+                                        .hover(move |s| {
+                                            s.bg(to_gpui(theme.math.exact_badge))
+                                                .border_color(to_gpui(c.primary.with_alpha(0.45)))
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(3.0))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.input.update(cx, |inp, cx| {
+                                                inp.insert_template(template, window, cx);
+                                            });
+                                            let handle = this.input.focus_handle(cx);
+                                            window.focus(&handle, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .min_h(px(if is_compact { 22.0 } else { 28.0 }))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(face_el),
+                                        )
+                                        .when(!caption.is_empty(), |tile| {
+                                            tile.child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(to_gpui(c.muted))
+                                                    .child(caption),
+                                            )
+                                        })
+                                },
+                            )),
+                    ),
+            )
+    }
+
+    /// Unified tall 2-tier worksheet composer (zero `2D | Code` split!):
+    /// - Top tier: live, large `STIX Two Math` 2D math preview with horizontal scroll + clickable `□` slots.
+    /// - Bottom tier: seamless direct typing row (`←`/`→`/`Home`/`End`/`Shift+Arrow`/`Ctrl+A/C/V`/`Tab`).
+    fn render_bottom_bar(
+        &self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui::Div {
+        let c = theme.colors;
+        let is_tr = self.lang == LangDto::Tr;
+        let dec_label = self
+            .decimal_setting
+            .localized_label(&self.locale, self.lang);
+        let run_label = self.locale.get("chips.evaluate", "Evaluate").to_owned();
+        let preview_empty_hint = if is_tr {
+            "Canlı 2D önizleme — aşağıya yazın veya soldaki klavyeden sembol seçin"
         } else {
-            Vec::new()
+            "Live 2D preview — type below or click symbols from the left keypad"
+        };
+
+        let input_focused = self.input.focus_handle(cx).is_focused(window);
+        let raw_text = self.input.read(cx).text().to_owned();
+        let sel_range = self.input.read(cx).selected_range();
+        let mark = self.decimal_setting.resolved_mark(self.lang);
+
+        // Compute live interactive 2D MathBox + clickable `□` slot hit targets for the top tier.
+        let preview_state = if !raw_text.trim().is_empty() && raw_text.len() <= 320 {
+            let cfg = ParseConfig { decimal: mark };
+            let parsed = parse(&raw_text, &cfg);
+            if parsed.ast.has_errors() {
+                None
+            } else {
+                let dnode = surface_ast_to_dnode(&parsed.ast);
+                let metrics = MathMetrics::stix_two_math();
+                let mbox = Arc::new(layout_dnode_with_role(
+                    &dnode,
+                    22.0,
+                    &metrics,
+                    ColorRole::Ink,
+                ));
+                let text_slots: Vec<std::ops::Range<usize>> = raw_text
+                    .match_indices(SLOT_PLACEHOLDER)
+                    .map(|(idx, _)| idx..idx + SLOT_PLACEHOLDER.len())
+                    .collect();
+                let visual_slots = map_visual_slots(&dnode, &text_slots);
+                let active_slot = visual_slots.iter().position(|r| *r == sel_range);
+
+                let mut slot_hits = Vec::new();
+                let mut slot_idx = 0usize;
+                for item in &mbox.items {
+                    if let LayoutItem::SlotBox {
+                        x,
+                        y,
+                        width,
+                        height,
+                        ..
+                    } = item
+                    {
+                        if let Some(range) = visual_slots.get(slot_idx) {
+                            slot_hits.push((*x, *y, *width, *height, range.clone()));
+                        }
+                        slot_idx += 1;
+                    }
+                }
+                Some((mbox, active_slot, slot_hits))
+            }
+        } else {
+            None
+        };
+
+        let card_border = if input_focused {
+            c.primary.with_alpha(0.65)
+        } else {
+            c.border
         };
 
         div()
@@ -4694,358 +5183,127 @@ impl MathrixWorkspace {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(760.0))
+                    .max_w(px(780.0))
+                    .min_h(px(98.0))
+                    .rounded(px(14.0))
+                    .bg(to_gpui(c.card))
+                    .border_1()
+                    .border_color(to_gpui(card_border))
+                    .shadow(card_shadow(theme))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    // Collapsible categorized 2D MathView Visual Math Keypad
-                    .when(keypad_open, |col| {
-                        col.child(
-                            div()
-                                .w_full()
-                                .p(px(12.0))
-                                .rounded(px(14.0))
-                                .bg(to_gpui(c.card))
-                                .border_1()
-                                .border_color(to_gpui(c.border))
-                                .shadow(card_shadow(theme))
-                                .flex()
-                                .flex_col()
-                                .gap(px(10.0))
-                                // Keypad header: 4 category tabs + Tab→□ hint + close button
-                                .child(
+                    // Top Tier: Live STIX Two Math 2D Preview (horizontally scrollable + clickable □ slots)
+                    .child(
+                        div()
+                            .id("input-2d-preview-scroll")
+                            .w_full()
+                            .min_h(px(48.0))
+                            .max_h(px(116.0))
+                            .overflow_x_scroll()
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .bg(to_gpui(c.step_bg.with_alpha(0.55)))
+                            .flex()
+                            .items_center()
+                            .child(match preview_state {
+                                Some((mbox, active_slot, slot_hits)) => {
+                                    let box_w = mbox.width + 8.0;
+                                    let box_h = mbox.height() + 8.0;
+                                    let mbox_paint = Arc::clone(&mbox);
+                                    let preview_theme = theme.clone();
                                     div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
+                                        .relative()
+                                        .flex_shrink_0()
+                                        .w(px(box_w))
+                                        .h(px(box_h))
                                         .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .children(KeypadTab::ALL.into_iter().enumerate().map(
-                                                    |(t_idx, tab)| {
-                                                        let selected = tab == active_tab;
-                                                        div()
-                                                            .id(("keypad-tab", t_idx))
-                                                            .cursor_pointer()
-                                                            .px(px(10.0))
-                                                            .py(px(4.0))
-                                                            .rounded(px(8.0))
-                                                            .bg(to_gpui(if selected {
-                                                                theme.math.exact_badge
-                                                            } else {
-                                                                c.bg
-                                                            }))
-                                                            .border_1()
-                                                            .border_color(to_gpui(if selected {
-                                                                c.primary.with_alpha(0.35)
-                                                            } else {
-                                                                c.border
-                                                            }))
-                                                            .text_size(px(11.5))
-                                                            .font_weight(if selected {
-                                                                gpui::FontWeight::SEMIBOLD
-                                                            } else {
-                                                                gpui::FontWeight::MEDIUM
-                                                            })
-                                                            .text_color(to_gpui(if selected {
-                                                                theme.math.exact
-                                                            } else {
-                                                                c.muted
-                                                            }))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.keypad_tab = tab;
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(tab.label(self.lang))
-                                                    },
-                                                )),
+                                            canvas(
+                                                |bounds, _, _| bounds,
+                                                move |bounds, _, window, cx| {
+                                                    paint_math_box_interactive(
+                                                        &mbox_paint,
+                                                        Bounds::new(
+                                                            point(
+                                                                bounds.origin.x + px(4.0),
+                                                                bounds.origin.y + px(4.0),
+                                                            ),
+                                                            size(
+                                                                px(mbox_paint.width),
+                                                                px(mbox_paint.height()),
+                                                            ),
+                                                        ),
+                                                        &preview_theme,
+                                                        active_slot,
+                                                        None,
+                                                        None,
+                                                        false,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            )
+                                            .size_full(),
                                         )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    div()
-                                                        .px(px(7.0))
-                                                        .py(px(2.0))
-                                                        .rounded(px(6.0))
-                                                        .bg(to_gpui(c.bg))
-                                                        .text_size(px(10.5))
-                                                        .text_color(to_gpui(c.muted))
-                                                        .child(tab_hint),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("keypad-close")
-                                                        .cursor_pointer()
-                                                        .w(px(22.0))
-                                                        .h(px(22.0))
-                                                        .rounded(px(6.0))
-                                                        .bg(to_gpui(c.bg))
-                                                        .border_1()
-                                                        .border_color(to_gpui(c.border))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_size(px(11.0))
-                                                        .text_color(to_gpui(c.muted))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.keypad_open = false;
-                                                            cx.notify();
-                                                        }))
-                                                        .child(ui_icon(
-                                                            UiIcon::Close,
-                                                            12.0,
-                                                            to_gpui(c.muted),
-                                                        )),
-                                                ),
-                                        ),
-                                )
-                                // Real 2D MathView keycaps grid (scroll-capped for compact viewports)
-                                .child(
-                                    div()
-                                        .id("keypad-grid-scroll")
-                                        .w_full()
-                                        .max_h(px(230.0))
-                                        .overflow_y_scroll()
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_stretch()
-                                                .gap(px(8.0))
-                                                .children(keypad_entries.into_iter().enumerate().map(
-                                                    |(k_idx, (key, mbox))| {
-                                                        let template = key.template;
-                                                        let caption = key.caption(self.lang);
-                                                        div()
-                                                            .id(("keypad-key", k_idx))
-                                                            .cursor_pointer()
-                                                            .min_w(px(88.0))
-                                                            .px(px(13.0))
-                                                            .py(px(10.0))
-                                                            .rounded(px(10.0))
-                                                            .bg(to_gpui(c.bg))
-                                                            .border_1()
-                                                            .border_color(to_gpui(c.border))
-                                                            .hover(move |s| {
-                                                                s.bg(to_gpui(
-                                                                    theme.math.exact_badge,
-                                                                ))
-                                                                .border_color(to_gpui(
-                                                                    c.primary.with_alpha(0.45),
-                                                                ))
-                                                            })
-                                                            .flex()
-                                                            .flex_col()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .gap(px(5.0))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.input.update(
-                                                                        cx,
-                                                                        |inp, cx| {
-                                                                            inp.insert_template(
-                                                                                template, window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                    let handle =
-                                                                        this.input.focus_handle(cx);
-                                                                    window.focus(&handle, cx);
-                                                                },
-                                                            ))
-                                                            .child(
-                                                                div()
-                                                                    .min_h(px(34.0))
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .justify_center()
-                                                                    .child(match mbox {
-                                                                        Some(boxed) => {
-                                                                            render_math_box(
-                                                                                boxed, theme,
-                                                                            )
-                                                                        }
-                                                                        None => div()
-                                                                            .font_family(
-                                                                                MATH_FONT_FAMILY,
-                                                                            )
-                                                                            .text_size(px(17.5))
-                                                                            .text_color(to_gpui(
-                                                                                c.text,
-                                                                            ))
-                                                                            .child(
-                                                                                key.display_code,
-                                                                            ),
-                                                                    }),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(10.0))
-                                                                    .font_weight(
-                                                                        gpui::FontWeight::MEDIUM,
-                                                                    )
-                                                                    .text_color(to_gpui(c.muted))
-                                                                    .child(caption),
-                                                            )
-                                                    },
-                                                )),
-                                        ),
-                                ),
-                        )
-                    })
-                    // Floating elevated input dock with 1-click collapsible 2D Keypad toggle
+                                        .children(slot_hits.into_iter().enumerate().map(
+                                            |(idx, (sx, sy, sw, sh, range))| {
+                                                div()
+                                                    .id(("preview-slot-hit", idx))
+                                                    .cursor_pointer()
+                                                    .absolute()
+                                                    .left(px(sx + 2.0))
+                                                    .top(px(sy + 2.0))
+                                                    .w(px(sw + 4.0))
+                                                    .h(px(sh + 4.0))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.input.update(cx, |inp, cx| {
+                                                                inp.select_range(
+                                                                    range.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                            let h = this.input.focus_handle(cx);
+                                                            window.focus(&h, cx);
+                                                        },
+                                                    ))
+                                            },
+                                        ))
+                                }
+                                None if raw_text.trim().is_empty() => div()
+                                    .flex_shrink_0()
+                                    .text_size(px(12.5))
+                                    .text_color(to_gpui(c.muted))
+                                    .child(preview_empty_hint),
+                                None => div()
+                                    .flex_shrink_0()
+                                    .font_family(MATH_FONT_FAMILY)
+                                    .text_size(px(19.0))
+                                    .text_color(to_gpui(c.muted))
+                                    .child(raw_text),
+                            }),
+                    )
+                    // Clean internal hairline between 2D live preview and direct editing row
+                    .child(div().w_full().h(px(1.0)).bg(to_gpui(c.border)))
+                    // Bottom Tier: Seamless direct text editor + decimal toggle + primary Evaluate CTA
                     .child(
                         div()
                             .w_full()
-                            .p(px(6.0))
-                            .rounded(px(14.0))
-                            .bg(to_gpui(c.card))
-                            .border_1()
-                            .border_color(to_gpui(c.border))
-                            .shadow(card_shadow(theme))
+                            .px(px(8.0))
+                            .py(px(6.0))
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("btn-toggle-keypad")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .px(px(11.0))
-                                    .py(px(8.0))
-                                    .rounded(px(9.0))
-                                    .bg(to_gpui(if keypad_open {
-                                        theme.math.exact_badge
-                                    } else {
-                                        c.bg
-                                    }))
-                                    .border_1()
-                                    .border_color(to_gpui(if keypad_open {
-                                        c.primary.with_alpha(0.38)
-                                    } else {
-                                        c.border
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(to_gpui(if keypad_open {
-                                        theme.math.exact
-                                    } else {
-                                        c.text
-                                    }))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.keypad_open = !this.keypad_open;
-                                        let handle = this.input.focus_handle(cx);
-                                        window.focus(&handle, cx);
-                                        cx.notify();
-                                    }))
-                                    .child(ui_icon(
-                                        UiIcon::Keyboard,
-                                        14.0,
-                                        to_gpui(if keypad_open {
-                                            theme.math.exact
-                                        } else {
-                                            c.muted
-                                        }),
-                                    ))
-                                    .child(keypad_btn_label),
-                            )
                             .child(div().flex_1().min_w(px(0.0)).child(self.input.clone()))
-                            .child(
-                                // Compact `2D | Kod` (or `2D | Code`) input display mode pill
-                                div()
-                                    .id("btn-input-2d-mode")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .p(px(2.0))
-                                    .rounded(px(9.0))
-                                    .bg(to_gpui(c.bg))
-                                    .border_1()
-                                    .border_color(to_gpui(c.border))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let next = !this.input.read(cx).is_math_2d_mode();
-                                        this.input.update(cx, |inp, cx| {
-                                            inp.set_math_2d_mode(next, cx);
-                                        });
-                                        let handle = this.input.focus_handle(cx);
-                                        window.focus(&handle, cx);
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .px(px(7.0))
-                                            .py(px(5.0))
-                                            .rounded(px(7.0))
-                                            .bg(to_gpui(if is_2d_mode {
-                                                c.card
-                                            } else {
-                                                c.bg.with_alpha(0.0)
-                                            }))
-                                            .text_size(px(11.5))
-                                            .font_weight(if is_2d_mode {
-                                                gpui::FontWeight::SEMIBOLD
-                                            } else {
-                                                gpui::FontWeight::MEDIUM
-                                            })
-                                            .text_color(to_gpui(if is_2d_mode {
-                                                c.text
-                                            } else {
-                                                c.muted
-                                            }))
-                                            .child("2D"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(7.0))
-                                            .py(px(5.0))
-                                            .rounded(px(7.0))
-                                            .bg(to_gpui(if is_2d_mode {
-                                                c.bg.with_alpha(0.0)
-                                            } else {
-                                                c.card
-                                            }))
-                                            .text_size(px(11.5))
-                                            .font_weight(if is_2d_mode {
-                                                gpui::FontWeight::MEDIUM
-                                            } else {
-                                                gpui::FontWeight::SEMIBOLD
-                                            })
-                                            .text_color(to_gpui(if is_2d_mode {
-                                                c.muted
-                                            } else {
-                                                c.text
-                                            }))
-                                            .child(mode_code_label),
-                                    ),
-                            )
                             .child(
                                 div()
                                     .id("btn-decimal-sep")
                                     .cursor_pointer()
                                     .flex_shrink_0()
                                     .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(px(9.0))
+                                    .py(px(7.0))
+                                    .rounded(px(8.0))
                                     .bg(to_gpui(c.bg))
                                     .border_1()
                                     .border_color(to_gpui(c.border))
@@ -5066,8 +5324,8 @@ impl MathrixWorkspace {
                                     .cursor_pointer()
                                     .flex_shrink_0()
                                     .px(px(16.0))
-                                    .py(px(8.0))
-                                    .rounded(px(9.0))
+                                    .py(px(7.0))
+                                    .rounded(px(8.0))
                                     .bg(to_gpui(c.chip_primary_bg))
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -6636,7 +6894,7 @@ impl MathrixWorkspace {
 }
 
 impl Render for MathrixWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = cx.global::<AppTheme>().theme.clone();
         let c = theme.colors;
         let is_empty = self.cells.is_empty();
@@ -6701,40 +6959,63 @@ impl Render for MathrixWorkspace {
                         ),
                 )
             })
-            // Main Body: Either spacious Worksheet Notebook (no side plot panel!) OR GeoGebra-style Graphing Studio
+            // Main Body: Microsoft Math 4.0-style left collapsible 6-tab Keypad + spacious Worksheet
+            // OR dedicated GeoGebra-style Graphing Studio
             .when(is_worksheet, |root| {
                 root.child(
                     div()
                         .flex_1()
                         .w_full()
                         .min_h(px(0.0))
-                        .relative()
-                        .child(render_canvas_grid(&theme))
+                        .flex()
+                        .flex_row()
+                        .when(self.keypad_open, |row| {
+                            row.child(self.render_left_keypad(&theme, cx))
+                        })
                         .child(
                             div()
-                                .id("worksheet-scroll")
-                                .size_full()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.scroll_handle)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h_full()
+                                .min_h(px(0.0))
+                                .flex()
+                                .flex_col()
                                 .child(
                                     div()
+                                        .flex_1()
                                         .w_full()
-                                        .flex_shrink_0()
-                                        .px(px(28.0))
-                                        .py(px(24.0))
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap(px(16.0))
-                                        .when(is_empty, |area| {
-                                            area.child(self.render_welcome(&theme, cx))
-                                        })
-                                        .children(cell_views)
-                                        .child(div().h(px(12.0)).flex_shrink_0()),
-                                ),
+                                        .min_h(px(0.0))
+                                        .relative()
+                                        .child(render_canvas_grid(&theme))
+                                        .child(
+                                            div()
+                                                .id("worksheet-scroll")
+                                                .size_full()
+                                                .overflow_y_scroll()
+                                                .track_scroll(&self.scroll_handle)
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .flex_shrink_0()
+                                                        .px(px(28.0))
+                                                        .py(px(24.0))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .items_center()
+                                                        .gap(px(16.0))
+                                                        .when(is_empty, |area| {
+                                                            area.child(
+                                                                self.render_welcome(&theme, cx),
+                                                            )
+                                                        })
+                                                        .children(cell_views)
+                                                        .child(div().h(px(12.0)).flex_shrink_0()),
+                                                ),
+                                        ),
+                                )
+                                .child(self.render_bottom_bar(&theme, window, cx)),
                         ),
                 )
-                .child(self.render_bottom_bar(&theme, cx))
             })
             .when(!is_worksheet, |root| {
                 root.child(self.render_graphing_page(&theme, cx))
@@ -6929,6 +7210,34 @@ fn math_segment_item(
         .line_height(px(16.0))
         .text_color(to_gpui(if active { c.chip_primary_text } else { c.text }))
         .child(label)
+}
+
+/// Breaks ultra-long whitespace-free tokens (e.g. 200-digit exact factorials or giant expansions)
+/// onto soft display lines of at most `max_chunk` characters so vertical scrollable wells never
+/// clip digits horizontally (clipboard & canonical exports remain untouched).
+fn wrap_long_unbroken_tokens(text: &str, max_chunk: usize) -> String {
+    if max_chunk == 0 || text.len() <= max_chunk {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + text.len() / max_chunk + 4);
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '\n' {
+            out.push('\n');
+            run = 0;
+        } else if ch.is_whitespace() {
+            out.push(ch);
+            run = 0;
+        } else {
+            if run >= max_chunk {
+                out.push('\n');
+                run = 0;
+            }
+            out.push(ch);
+            run += 1;
+        }
+    }
+    out
 }
 
 /// Renders a single-line UI label while switching strictly into embedded `STIX Two Math` for any
@@ -7345,5 +7654,13 @@ mod tests {
             GraphMode::Complex.input_placeholder(false),
             "(z^2 - 1)/(z^2 + 1)"
         );
+
+        let big_int = "9".repeat(160);
+        let wrapped = wrap_long_unbroken_tokens(&big_int, 72);
+        let lines: Vec<&str> = wrapped.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].len(), 72);
+        assert_eq!(lines[1].len(), 72);
+        assert_eq!(lines[2].len(), 16);
     }
 }

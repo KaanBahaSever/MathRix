@@ -94,6 +94,13 @@ pub(crate) struct InputPalette {
     pub(crate) selection: Hsla,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum InputChrome {
+    #[default]
+    Bordered,
+    Borderless,
+}
+
 /// Single-line IME-capable mathematical expression input widget supporting both in-place live 2D
 /// mathematical typography rendering (`2D` mode) and raw code editing (`Kod`/`Code` mode).
 #[derive(Debug)]
@@ -117,6 +124,7 @@ pub(crate) struct ExprInput {
     last_math_origin: Option<Point<Pixels>>,
     scroll_x: f32,
     text_size_px: f32,
+    chrome: InputChrome,
 }
 
 impl EventEmitter<InputEvent> for ExprInput {}
@@ -148,7 +156,45 @@ impl ExprInput {
             last_math_origin: None,
             scroll_x: 0.0,
             text_size_px: 14.0,
+            chrome: InputChrome::Bordered,
         }
+    }
+
+    /// Sets whether the input renders without its own outer border/background (used when embedded
+    /// as the lower editing tier inside the unified tall 2-tier worksheet composer card).
+    pub(crate) fn set_borderless(&mut self, borderless: bool, cx: &mut Context<'_, Self>) {
+        let next = if borderless {
+            InputChrome::Borderless
+        } else {
+            InputChrome::Bordered
+        };
+        if self.chrome != next {
+            self.chrome = next;
+            cx.notify();
+        }
+    }
+
+    /// Returns the active UTF-8 selection byte range (used to highlight active `□` slots in the
+    /// live 2D top preview tier).
+    pub(crate) fn selected_range(&self) -> Range<usize> {
+        self.selected_range.clone()
+    }
+
+    /// Selects a specific UTF-8 byte range (e.g., when clicking a `□` slot inside the top live 2D
+    /// preview tier of the unified composer).
+    pub(crate) fn select_range(
+        &mut self,
+        range: Range<usize>,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let start = clamp_char_boundary(&self.content, range.start);
+        let end = clamp_char_boundary(&self.content, range.end).max(start);
+        self.selected_range = start..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
     }
 
     /// Sets the single-line text/placeholder font size in pixels (e.g. `12.5` for compact sidebars).
@@ -171,6 +217,7 @@ impl ExprInput {
     }
 
     /// Returns `true` when in-place 2D math rendering is enabled.
+    #[allow(dead_code)]
     pub(crate) const fn is_math_2d_mode(&self) -> bool {
         self.math_2d_mode
     }
@@ -1166,7 +1213,7 @@ impl Render for ExprInput {
             self.palette.border
         };
 
-        div()
+        let base = div()
             .flex()
             .items_center()
             .w_full()
@@ -1193,22 +1240,27 @@ impl Render for ExprInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .bg(self.palette.bg)
-            .border_1()
-            .border_color(border)
-            .rounded(px(10.0))
             .overflow_hidden()
-            .px(px(if self.text_size_px <= 13.0 {
-                10.0
-            } else {
-                14.0
-            }))
-            .py(px(if self.text_size_px <= 13.0 { 7.5 } else { 9.0 }))
             .font_family(crate::theme_adapter::CODE_FONT_FAMILY)
             .text_size(px(self.text_size_px))
             .line_height(px((self.text_size_px * 1.45).round()))
             .text_color(self.palette.text)
-            .child(InputTextElement { input: cx.entity() })
+            .child(InputTextElement { input: cx.entity() });
+
+        if self.chrome == InputChrome::Borderless {
+            base.px(px(10.0)).py(px(7.0))
+        } else {
+            base.bg(self.palette.bg)
+                .border_1()
+                .border_color(border)
+                .rounded(px(10.0))
+                .px(px(if self.text_size_px <= 13.0 {
+                    10.0
+                } else {
+                    14.0
+                }))
+                .py(px(if self.text_size_px <= 13.0 { 7.5 } else { 9.0 }))
+        }
     }
 }
 
@@ -1293,7 +1345,7 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
 /// Maps each visual [`LayoutItem::SlotBox`] index (`0..`) emitted by `mathrix-mathlayout` to
 /// its corresponding UTF-8 byte range in the source text (accounting for visual argument
 /// reordering in definite integrals `∫_a^b f dx` and limits `lim_{x→a} f`).
-fn map_visual_slots(dnode: &DNode, text_slots: &[Range<usize>]) -> Vec<Range<usize>> {
+pub(crate) fn map_visual_slots(dnode: &DNode, text_slots: &[Range<usize>]) -> Vec<Range<usize>> {
     if text_slots.is_empty() {
         return Vec::new();
     }

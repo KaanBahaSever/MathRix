@@ -761,22 +761,56 @@ impl LayoutCtx<'_> {
         let rad_box = self.layout_node(radicand, style, 0, depth);
 
         let rule_h = (fs * self.metrics.radical_rule_thickness).max(0.8);
-        let v_gap = (fs * self.metrics.radical_vertical_gap).max(1.8);
+        let v_gap = (fs * self.metrics.radical_vertical_gap).max(1.6);
         let extra_asc = (fs * self.metrics.radical_extra_ascender).max(1.2);
-        let rad_pad_l = fs * 0.10;
-        let rad_pad_r = fs * 0.16;
+        let rad_pad_l = fs * 0.04;
+        let rad_pad_r = fs * 0.10;
 
-        let overbar_y_above_base = rad_box.ascent + v_gap + rule_h;
-        let desired_rad_h = (overbar_y_above_base + rad_box.descent + fs * 0.06).max(fs * 1.05);
         let stix = crate::stix_font::StixMathFont::global();
-        let (hook_w, actual_rad_h) = stix
-            .build_vertical_glyph('\u{221A}', desired_rad_h, fs)
-            .map_or(((fs * 0.66).max(9.0), desired_rad_h), |vc| {
-                let w =
-                    ((vc.x_max_du - vc.x_min_du).max(vc.width_du) / stix.upm() * fs).max(fs * 0.54);
-                let h = (vc.height_du() / stix.upm() * fs).max(desired_rad_h);
-                (w, h)
-            });
+        let base_vc = stix.base_glyph_construction('\u{221A}');
+        let (base_rad_w, base_rad_h, base_y_max_px) =
+            base_vc
+                .as_ref()
+                .map_or(((fs * 0.66).max(9.0), fs * 0.98, fs * 0.92), |vc| {
+                    let w = ((vc.x_max_du - vc.x_min_du).max(vc.width_du) / stix.upm() * fs)
+                        .max(fs * 0.54);
+                    let h = (vc.height_du() / stix.upm() * fs).max(fs * 0.90);
+                    let y_max = (vc.y_max_du / stix.upm() * fs).max(fs * 0.80);
+                    (w, h, y_max)
+                });
+
+        // Single-line normal radicands (`√8`, `√x`, `√(x+1)`) MUST keep the optical base `√` glyph
+        // aligned cleanly to the baseline (tip never droops > 1–2 px below baseline!). Only truly
+        // tall radicands (stacked fractions, matrices, nested radicals, tall powers) step up to
+        // OpenType `MATH` GlyphVariants / GlyphAssembly.
+        let compact_top = rad_box.ascent + v_gap * 0.45 + rule_h;
+        let is_single_line =
+            compact_top <= base_y_max_px + fs * 0.08 && rad_box.descent <= fs * 0.36;
+
+        let (mut overbar_y_above_base, hook_w, actual_rad_h) = if is_single_line {
+            let overbar = compact_top.max(base_y_max_px);
+            (overbar, base_rad_w, base_rad_h)
+        } else {
+            let overbar = rad_box.ascent + v_gap + rule_h;
+            let desired_rad_h = (overbar + rad_box.descent + fs * 0.04).max(base_rad_h);
+            let (w, h) = stix
+                .build_vertical_glyph('\u{221A}', desired_rad_h, fs)
+                .map_or(((fs * 0.66).max(9.0), desired_rad_h), |vc| {
+                    let w = ((vc.x_max_du - vc.x_min_du).max(vc.width_du) / stix.upm() * fs)
+                        .max(fs * 0.54);
+                    let h = (vc.height_du() / stix.upm() * fs).max(desired_rad_h);
+                    (w, h)
+                });
+            let excess = (h - desired_rad_h).max(0.0);
+            (overbar + excess * 0.45, w, h)
+        };
+        if is_single_line {
+            // Keep the base radical's bottom tip cleanly anchored near the baseline (never > ~2 px droop).
+            let max_overbar = base_rad_h + fs * 0.04;
+            if overbar_y_above_base > max_overbar {
+                overbar_y_above_base = max_overbar;
+            }
+        }
 
         let idx_box = index.map(|idx| self.layout_node(idx, MathStyle::ScriptScript, 0, depth));
         let idx_kern_x = idx_box
@@ -784,8 +818,12 @@ impl LayoutCtx<'_> {
             .map_or(0.0, |ib| (ib.width - hook_w * 0.22).max(0.0) + fs * 0.14);
 
         let base_ascent = overbar_y_above_base + extra_asc;
-        let base_descent =
-            (rad_box.descent + fs * 0.05).max(actual_rad_h - overbar_y_above_base + fs * 0.04);
+        let tip_below_base = (actual_rad_h - overbar_y_above_base).max(0.0);
+        let base_descent = if is_single_line {
+            rad_box.descent.max(tip_below_base + fs * 0.03)
+        } else {
+            (rad_box.descent + fs * 0.04).max(tip_below_base + fs * 0.04)
+        };
 
         // If the optional root index rises taller than the overbar, raise total ascent cleanly.
         let idx_raise_from_bottom = (base_ascent + base_descent) * 0.62;
@@ -1259,12 +1297,13 @@ impl LayoutCtx<'_> {
         }
         // Handle `log(b, x)` as `log_b(x)` with true 2D subscript base!
         if name.eq_ignore_ascii_case("log") && args.len() == 2 {
+            let fs = self.style_fs(style);
             let log_box = self.glyph("log", style, FontStyle::Roman, self.base_role);
             let base_box = self.layout_node(&args[0], style.script_child(), 0, depth);
             let head = self.attach_subscript(log_box, base_box, style);
             let arg_box = self.layout_node(&args[1], style, 0, depth);
             let wrapped = self.wrap_delims(arg_box, DelimKind::LParen, DelimKind::RParen, style);
-            return hbox(vec![head, wrapped]);
+            return hbox(vec![head, kern(fs * 0.06), wrapped]);
         }
 
         // Standard upright Roman mathematical operator names (`sin`, `cos`, `ln`, `diff`, `solve`, ...)
@@ -1286,11 +1325,14 @@ impl LayoutCtx<'_> {
         }
         let inner = hbox(arg_parts);
         let wrapped = self.wrap_delims(inner, DelimKind::LParen, DelimKind::RParen, style);
-        hbox(vec![fn_box, wrapped])
+        hbox(vec![fn_box, kern(fs * 0.06), wrapped])
     }
 
-    /// Wraps `inner` with matching left and right delimiters that automatically stretch to at
-    /// least `inner.height()` (and stay symmetric about the math axis for tall fractions/radicals).
+    /// Wraps `inner` with matching left and right delimiters:
+    /// - Single-line expressions (`sin(x)`, `diff(x³ sin(x), x)`, `x² + 1`) stay strictly on the
+    ///   formula baseline with crisp base-size glyphs (matching TeX/LaTeX).
+    /// - Genuinely tall multi-line constructs (stacked fractions, matrices, integrals, limits)
+    ///   stretch symmetrically about the mathematical axis via OpenType `MATH` variants/assembly.
     fn wrap_delims(
         &self,
         inner: MathBox,
@@ -1299,6 +1341,18 @@ impl LayoutCtx<'_> {
         style: MathStyle,
     ) -> MathBox {
         let fs = self.style_fs(style);
+        let is_single_line = inner.ascent + inner.descent <= fs * 1.75
+            && inner.descent <= fs * 0.55
+            && inner.ascent <= fs * 1.35;
+        if is_single_line {
+            let l_str = crate::stix_font::StixMathFont::delim_char(left).to_string();
+            let r_str = crate::stix_font::StixMathFont::delim_char(right).to_string();
+            let l_box = self.glyph(l_str, style, FontStyle::Roman, ColorRole::Operator);
+            let r_box = self.glyph(r_str, style, FontStyle::Roman, ColorRole::Operator);
+            let pad = kern(fs * 0.025);
+            return hbox(vec![l_box, pad.clone(), inner, pad, r_box]);
+        }
+
         let axis = fs * self.metrics.axis_height;
         let min_asc = self.metrics.run_ascent(fs);
         let min_desc = self.metrics.run_descent(fs);
@@ -1489,6 +1543,22 @@ fn is_roman_operator_name(name: &str) -> bool {
             | "comb"
             | "perm"
             | "polar_slope"
+            | "arcsin"
+            | "arccos"
+            | "arctan"
+            | "dsolve"
+            | "rk45"
+            | "residue"
+            | "mean"
+            | "stddev"
+            | "linreg"
+            | "normal_cdf"
+            | "markov"
+            | "tautology"
+            | "sat"
+            | "measure"
+            | "cantor"
+            | "fat_cantor"
             | "sqrt"
             | "cbrt"
             | "nthroot"
@@ -1644,6 +1714,13 @@ fn is_synthetic_punctuation(text: &str, style: FontStyle, role: ColorRole) -> bo
             | "°"
             | "…"
             | "[]"
+            | "("
+            | ")"
+            | "["
+            | "]"
+            | "{"
+            | "}"
+            | "|"
     )
 }
 

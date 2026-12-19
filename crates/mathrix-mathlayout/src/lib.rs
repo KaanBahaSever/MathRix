@@ -406,4 +406,85 @@ mod tests {
             prop_assert!(!svg.contains("NaN") && !svg.contains("inf"));
         }
     }
+
+    #[test]
+    fn single_line_radical_and_diff_parens_stay_baseline_balanced() {
+        let metrics = MathMetrics::stix_two_math();
+        let fs = 24.0_f32;
+
+        // 1. `sqrt(8) + 2`: base radical glyph stays tight on baseline (no droop > ~2px below line descent).
+        let sqrt8 = layout_dnode(&parse_to_dnode("sqrt(8) + 2"), fs, &metrics);
+        assert!(sqrt8.is_geometrically_valid());
+        assert!(
+            sqrt8.descent <= fs * 0.35,
+            "sqrt(8)+2 descent {:.2} droops too far below baseline (fs={fs})",
+            sqrt8.descent
+        );
+        assert!(
+            sqrt8.height() <= fs * 1.55,
+            "sqrt(8)+2 height {:.2} unexpectedly inflated (fs={fs})",
+            sqrt8.height()
+        );
+
+        // 2. `diff(x^3 * sin(x), x)`: single-line parens stay base-sized on baseline + breathing room after `diff`.
+        let diff_box = layout_dnode(&parse_to_dnode("diff(x^3 * sin(x), x)"), fs, &metrics);
+        assert!(diff_box.is_geometrically_valid());
+        let stretchy_count = diff_box
+            .items
+            .iter()
+            .filter(|it| matches!(it, LayoutItem::StretchyDelim { .. }))
+            .count();
+        assert_eq!(
+            stretchy_count, 0,
+            "diff(x^3 * sin(x), x) must use base-size parens, not stretchy tall variants"
+        );
+        assert!(
+            diff_box.descent <= fs * 0.35,
+            "diff(x^3 * sin(x), x) descent {:.2} droops below baseline (fs={fs})",
+            diff_box.descent
+        );
+
+        // Verify clean gap between `diff` and opening `(` (>= 0.04 em).
+        let diff_end = diff_box.items.iter().find_map(|it| match it {
+            LayoutItem::GlyphRun { x, width, text, .. } if text == "diff" => Some(*x + *width),
+            _ => None,
+        });
+        let lparen_x = diff_box.items.iter().find_map(|it| match it {
+            LayoutItem::GlyphRun { x, text, .. } if text == "(" => Some(*x),
+            _ => None,
+        });
+        let (Some(de), Some(lx)) = (diff_end, lparen_x) else {
+            panic!("expected upright `diff` and base `(` glyph runs");
+        };
+        assert!(
+            lx - de >= fs * 0.04,
+            "expected breathing gap between `diff` (end={de:.2}) and `(` (x={lx:.2})"
+        );
+
+        // 3. Tall radicand `sqrt((x^2 + 1)/(x - 1))` MUST still stretch!
+        let tall_rad = layout_dnode(&parse_to_dnode("sqrt((x^2 + 1)/(x - 1))"), fs, &metrics);
+        assert!(tall_rad.is_geometrically_valid());
+        assert!(
+            tall_rad.height() > fs * 1.9,
+            "tall fraction radical should still stretch cleanly, got {:.2}",
+            tall_rad.height()
+        );
+
+        // Render high-DPI PNG previews into `target/debug/` when present for live visual QA.
+        let out_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("debug");
+        if out_dir.is_dir() {
+            let pal = RasterPalette::publication_black();
+            let bg = Some([255, 255, 255, 255]);
+            if let Some(r) = render_math_box_pixmap(&sqrt8, &pal, 3.0, bg) {
+                let _ = r.pixmap.save_png(out_dir.join("stix_fix_sqrt8.png"));
+            }
+            if let Some(r) = render_math_box_pixmap(&diff_box, &pal, 3.0, bg) {
+                let _ = r.pixmap.save_png(out_dir.join("stix_fix_diff.png"));
+            }
+        }
+    }
 }

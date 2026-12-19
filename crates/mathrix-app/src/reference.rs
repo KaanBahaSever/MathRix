@@ -734,51 +734,86 @@ pub(crate) fn search_math_reference(query: &str) -> Vec<&'static MathReferenceEn
         .collect()
 }
 
-/// Category tab inside the collapsible 2D `MathView` visual math keypad.
+/// Category tab inside the Microsoft Mathematics 4.0-style left collapsible 2D visual keypad.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum KeypadTab {
     #[default]
     Basic,
-    Algebra,
+    Trig,
     Calculus,
-    TrigPolar,
+    Matrix,
+    NtStat,
+    LogicSet,
 }
 
 impl KeypadTab {
-    pub(crate) const ALL: [Self; 4] = [Self::Basic, Self::Algebra, Self::Calculus, Self::TrigPolar];
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Basic,
+        Self::Trig,
+        Self::Calculus,
+        Self::Matrix,
+        Self::NtStat,
+        Self::LogicSet,
+    ];
 
     pub(crate) const fn label(self, lang: LangDto) -> &'static str {
         match (self, lang) {
             (Self::Basic, LangDto::En) => "Basic",
             (Self::Basic, LangDto::Tr) => "Temel",
-            (Self::Algebra, LangDto::En) => "Algebra & Comb",
-            (Self::Algebra, LangDto::Tr) => "Cebir & Komb",
-            (Self::Calculus, LangDto::En) => "Calculus",
-            (Self::Calculus, LangDto::Tr) => "Analiz",
-            (Self::TrigPolar, LangDto::En) => "Trig & Polar",
-            (Self::TrigPolar, LangDto::Tr) => "Trigo & Kutupsal",
+            (Self::Trig, LangDto::En) => "Trig",
+            (Self::Trig, LangDto::Tr) => "Trigo",
+            (Self::Calculus, LangDto::En) => "Calc",
+            (Self::Calculus, LangDto::Tr) => "Kalkülüs",
+            (Self::Matrix, LangDto::En) => "Matrix",
+            (Self::Matrix, LangDto::Tr) => "Matris",
+            (Self::NtStat, LangDto::En) => "NT / Stat",
+            (Self::NtStat, LangDto::Tr) => "Sayı / İst",
+            (Self::LogicSet, LangDto::En) => "Logic / Set",
+            (Self::LogicSet, LangDto::Tr) => "Mantık",
         }
     }
 
     pub(crate) const fn keys(self) -> &'static [KeypadKey] {
         match self {
             Self::Basic => BASIC_KEYS,
-            Self::Algebra => ALGEBRA_KEYS,
+            Self::Trig => TRIG_KEYS,
             Self::Calculus => CALCULUS_KEYS,
-            Self::TrigPolar => TRIG_POLAR_KEYS,
+            Self::Matrix => MATRIX_KEYS,
+            Self::NtStat => NT_STAT_KEYS,
+            Self::LogicSet => LOGIC_SET_KEYS,
         }
     }
 }
 
-/// A single 2D `MathView`-rendered button in the collapsible visual keypad.
+/// Visual rendering mode on a keypad keycap face.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KeypadFace {
+    /// Parsed and laid out as a full `STIX Two Math` 2D [`mathrix_mathlayout::MathBox`].
+    Math2D(&'static str),
+    /// Direct embedded `STIX Two Math` glyph(s) for bare digits, binary operators, and connectives.
+    Symbol(&'static str),
+}
+
+/// Grid column width inside the 284 px left keypad sidebar (`4-col`, `3-col`, or `2-col`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KeypadWidth {
+    /// 4-column compact calculator tile (`59 px`) for digits & core binary operators.
+    Compact,
+    /// 3-column standard mathematical keycap (`81 px`).
+    Standard,
+    /// 2-column wide formula keycap (`124 px`) for multi-slot templates like `∫_□^□` or `dsolve`.
+    Wide,
+}
+
+/// A single 2D `STIX Two Math`-rendered button in the left collapsible visual keypad.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeypadKey {
-    /// Expression parsed and rendered as a real 2D `MathView` on the keycap face.
-    pub(crate) display_code: &'static str,
+    pub(crate) face: KeypadFace,
     /// Template inserted into `ExprInput` (auto-selecting the first `□` slot!).
     pub(crate) template: &'static str,
     pub(crate) caption_en: &'static str,
     pub(crate) caption_tr: &'static str,
+    pub(crate) width: KeypadWidth,
 }
 
 impl KeypadKey {
@@ -790,262 +825,270 @@ impl KeypadKey {
     }
 }
 
+const fn k_num(sym: &'static str, template: &'static str) -> KeypadKey {
+    KeypadKey {
+        face: KeypadFace::Symbol(sym),
+        template,
+        caption_en: "",
+        caption_tr: "",
+        width: KeypadWidth::Compact,
+    }
+}
+
+const fn k_sym(
+    sym: &'static str,
+    template: &'static str,
+    caption_en: &'static str,
+    caption_tr: &'static str,
+) -> KeypadKey {
+    KeypadKey {
+        face: KeypadFace::Symbol(sym),
+        template,
+        caption_en,
+        caption_tr,
+        width: KeypadWidth::Standard,
+    }
+}
+
+const fn k_math(
+    display_code: &'static str,
+    template: &'static str,
+    caption_en: &'static str,
+    caption_tr: &'static str,
+) -> KeypadKey {
+    KeypadKey {
+        face: KeypadFace::Math2D(display_code),
+        template,
+        caption_en,
+        caption_tr,
+        width: KeypadWidth::Standard,
+    }
+}
+
+const fn k_wide(
+    display_code: &'static str,
+    template: &'static str,
+    caption_en: &'static str,
+    caption_tr: &'static str,
+) -> KeypadKey {
+    KeypadKey {
+        face: KeypadFace::Math2D(display_code),
+        template,
+        caption_en,
+        caption_tr,
+        width: KeypadWidth::Wide,
+    }
+}
+
 const BASIC_KEYS: &[KeypadKey] = &[
-    KeypadKey {
-        display_code: "(□)/(□)",
-        template: "(□)/(□)",
-        caption_en: "Fraction",
-        caption_tr: "Kesir",
-    },
-    KeypadKey {
-        display_code: "sqrt(□)",
-        template: "sqrt(□)",
-        caption_en: "Square root",
-        caption_tr: "Karekök",
-    },
-    KeypadKey {
-        display_code: "cbrt(□)",
-        template: "cbrt(□)",
-        caption_en: "Cube root",
-        caption_tr: "Küpkök",
-    },
-    KeypadKey {
-        display_code: "x^□",
-        template: "□^□",
-        caption_en: "Power",
-        caption_tr: "Üs",
-    },
-    KeypadKey {
-        display_code: "abs(□)",
-        template: "abs(□)",
-        caption_en: "Absolute",
-        caption_tr: "Mutlak",
-    },
-    KeypadKey {
-        display_code: "pi",
-        template: "pi",
-        caption_en: "Pi",
-        caption_tr: "Pi",
-    },
-    KeypadKey {
-        display_code: "e",
-        template: "e",
-        caption_en: "Euler e",
-        caption_tr: "Euler e",
-    },
-    KeypadKey {
-        display_code: "(□)",
-        template: "(□)",
-        caption_en: "Group",
-        caption_tr: "Parantez",
-    },
+    // Classic 4×4 calculator numpad + arithmetic operators
+    k_num("7", "7"),
+    k_num("8", "8"),
+    k_num("9", "9"),
+    k_num("÷", "/"),
+    k_num("4", "4"),
+    k_num("5", "5"),
+    k_num("6", "6"),
+    k_num("×", "*"),
+    k_num("1", "1"),
+    k_num("2", "2"),
+    k_num("3", "3"),
+    k_num("−", "-"),
+    k_num("0", "0"),
+    k_num(".", "."),
+    k_num("=", " = "),
+    k_num("+", "+"),
+    // Core 2D math templates, powers, roots, constants & relations (3-col)
+    k_math("(□)", "(□)", "Parens", "Parantez"),
+    k_math("(□)/(□)", "(□)/(□)", "Fraction", "Kesir"),
+    k_math("x^2", "^2", "Square", "Kare"),
+    k_math("x^□", "□^□", "Power", "Üs"),
+    k_math("sqrt(□)", "sqrt(□)", "Sqrt", "Karekök"),
+    k_math("cbrt(□)", "cbrt(□)", "Cube root", "Küpkök"),
+    k_math("nthroot(□, □)", "nthroot(□, □)", "n-th root", "n. Kök"),
+    k_math("abs(□)", "abs(□)", "Abs", "Mutlak"),
+    k_math("pi", "pi", "Pi", "Pi"),
+    k_math("e", "e", "Euler e", "Euler e"),
+    k_math("i", "i", "Imag i", "Sanal i"),
+    k_math("inf", "inf", "Infinity", "Sonsuz"),
+    k_math("□°", "°", "Degree", "Derece"),
+    k_math("□!", "□!", "Factorial", "Faktöriyel"),
+    k_sym("≤", " <= ", "Less/Eq", "Küçük/Eş"),
+    k_sym("≥", " >= ", "Greater/Eq", "Büyük/Eş"),
+    k_sym("≠", " != ", "Not Eq", "Eşit Değil"),
 ];
 
-const ALGEBRA_KEYS: &[KeypadKey] = &[
-    KeypadKey {
-        display_code: "□ = 0",
-        template: "□ = 0",
-        caption_en: "Equation",
-        caption_tr: "Denklem",
-    },
-    KeypadKey {
-        display_code: "expand(□)",
-        template: "expand(□)",
-        caption_en: "Expand",
-        caption_tr: "Açılım",
-    },
-    KeypadKey {
-        display_code: "□!",
-        template: "□!",
-        caption_en: "Factorial",
-        caption_tr: "Faktöriyel",
-    },
-    KeypadKey {
-        display_code: "C(n, k)",
-        template: "comb(□, □)",
-        caption_en: "Comb",
-        caption_tr: "Kombinasyon",
-    },
-    KeypadKey {
-        display_code: "P(n, k)",
-        template: "perm(□, □)",
-        caption_en: "Perm",
-        caption_tr: "Permütasyon",
-    },
-    KeypadKey {
-        display_code: "log(□)",
-        template: "log(□)",
-        caption_en: "Log₁₀",
-        caption_tr: "Log₁₀",
-    },
-    KeypadKey {
-        display_code: "ln(□)",
-        template: "ln(□)",
-        caption_en: "Nat Log",
-        caption_tr: "Doğal Log",
-    },
-    KeypadKey {
-        display_code: "log_b(□)",
-        template: "log(□, □)",
-        caption_en: "Log base",
-        caption_tr: "Tabanlı Log",
-    },
-    KeypadKey {
-        display_code: "factor(□)",
-        template: "factor(□)",
-        caption_en: "Factor",
-        caption_tr: "Çarpanlar",
-    },
-    KeypadKey {
-        display_code: "isprime(□)",
-        template: "isprime(□)",
-        caption_en: "Prime?",
-        caption_tr: "Asal mı?",
-    },
-    KeypadKey {
-        display_code: "gcd(□, □)",
-        template: "gcd(□, □)",
-        caption_en: "GCD",
-        caption_tr: "EBOB",
-    },
-    KeypadKey {
-        display_code: "modpow(□, □, □)",
-        template: "modpow(□, □, □)",
-        caption_en: "Mod Pow",
-        caption_tr: "Mod Üs",
-    },
-    KeypadKey {
-        display_code: "[[□, □], [□, □]]",
-        template: "[[□, □], [□, □]]",
-        caption_en: "Matrix 2×2",
-        caption_tr: "Matris 2×2",
-    },
-    KeypadKey {
-        display_code: "det(□)",
-        template: "det(□)",
-        caption_en: "Det",
-        caption_tr: "Det",
-    },
-    KeypadKey {
-        display_code: "rref(□)",
-        template: "rref(□)",
-        caption_en: "RREF",
-        caption_tr: "RREF",
-    },
-    KeypadKey {
-        display_code: "convert(□, \"m\", \"ft\")",
-        template: "convert(□, \"m\", \"ft\")",
-        caption_en: "Units",
-        caption_tr: "Birimler",
-    },
+const TRIG_KEYS: &[KeypadKey] = &[
+    k_math("sin(□)", "sin(□)", "Sine", "Sinüs"),
+    k_math("cos(□)", "cos(□)", "Cosine", "Kosinüs"),
+    k_math("tan(□)", "tan(□)", "Tangent", "Tanjant"),
+    k_math("cot(□)", "cot(□)", "Cotangent", "Kotanjant"),
+    k_math("sec(□)", "sec(□)", "Secant", "Sekant"),
+    k_math("csc(□)", "csc(□)", "Cosecant", "Kosekant"),
+    k_math("arcsin(□)", "arcsin(□)", "Arcsin", "Arksin"),
+    k_math("arccos(□)", "arccos(□)", "Arccos", "Arkkos"),
+    k_math("arctan(□)", "arctan(□)", "Arctan", "Arktan"),
+    k_math("sinh(□)", "sinh(□)", "Sinh", "Sinh"),
+    k_math("cosh(□)", "cosh(□)", "Cosh", "Cosh"),
+    k_math("tanh(□)", "tanh(□)", "Tanh", "Tanh"),
+    k_math("theta", "theta", "Theta", "Teta"),
+    k_math("pi/2", "pi/2", "90° rad", "90° rad"),
+    k_math("□°", "°", "Degrees", "Derece"),
 ];
 
 const CALCULUS_KEYS: &[KeypadKey] = &[
-    KeypadKey {
-        display_code: "integrate(□, x)",
-        template: "integrate(□, x)",
-        caption_en: "Integral",
-        caption_tr: "İntegral",
-    },
-    KeypadKey {
-        display_code: "integrate(□, x, □, □)",
-        template: "integrate(□, x, □, □)",
-        caption_en: "Def. Integral",
-        caption_tr: "Belirli İnt.",
-    },
-    KeypadKey {
-        display_code: "limit(□, x, □)",
-        template: "limit(□, x, □)",
-        caption_en: "Limit",
-        caption_tr: "Limit",
-    },
-    KeypadKey {
-        display_code: "(d)/(dx)",
-        template: "diff(□, x)",
-        caption_en: "Derivative",
-        caption_tr: "Türev",
-    },
-    KeypadKey {
-        display_code: "(d^2)/(dx^2)",
-        template: "diff(□, x, 2)",
-        caption_en: "2nd Deriv",
-        caption_tr: "2. Türev",
-    },
-    KeypadKey {
-        display_code: "(dy)/(dx)",
-        template: "polar_slope(□, theta)",
-        caption_en: "Polar slope",
-        caption_tr: "Kutupsal eğim",
-    },
-    KeypadKey {
-        display_code: "nthroot(□, □)",
-        template: "nthroot(□, □)",
-        caption_en: "n-th root",
-        caption_tr: "n. Kök",
-    },
-    KeypadKey {
-        display_code: "x^2",
-        template: "^2",
-        caption_en: "Square",
-        caption_tr: "Kare",
-    },
-    KeypadKey {
-        display_code: "e^□",
-        template: "exp(□)",
-        caption_en: "Exp",
-        caption_tr: "Üstel",
-    },
+    k_math("(d)/(dx)", "diff(□, x)", "d/dx", "1. Türev"),
+    k_math("(d^2)/(dx^2)", "diff(□, x, 2)", "d²/dx²", "2. Türev"),
+    k_math("integrate(□, x)", "integrate(□, x)", "Integral", "İntegral"),
+    k_wide(
+        "integrate(□, x, □, □)",
+        "integrate(□, x, □, □)",
+        "Definite Integral",
+        "Belirli İntegral",
+    ),
+    k_wide("limit(□, x, □)", "limit(□, x, □)", "Limit", "Limit"),
+    k_wide(
+        "limit(□, x, □, plus)",
+        "limit(□, x, □, plus)",
+        "Right Limit (+)",
+        "Sağdan Limit",
+    ),
+    k_wide(
+        "limit(□, x, □, minus)",
+        "limit(□, x, □, minus)",
+        "Left Limit (−)",
+        "Soldan Limit",
+    ),
+    k_sym("y′", "y'", "1st ODE y'", "1. Türev y'"),
+    k_sym("y″", "y''", "2nd ODE y''", "2. Türev y''"),
+    k_math("dsolve(□)", "dsolve(□, y, x)", "ODE Solve", "ODE Çöz"),
+    k_wide(
+        "rk45(f, x, y)",
+        "rk45(□, x, y, 0, □, □)",
+        "RK45 Numeric ODE",
+        "RK45 Sayısal ODE",
+    ),
+    k_wide(
+        "residue(f, z)",
+        "residue(□, z, □)",
+        "Complex Residue",
+        "Kompleks Kalıntı",
+    ),
 ];
 
-const TRIG_POLAR_KEYS: &[KeypadKey] = &[
-    KeypadKey {
-        display_code: "sin(□)",
-        template: "sin(□)",
-        caption_en: "Sine",
-        caption_tr: "Sinüs",
-    },
-    KeypadKey {
-        display_code: "cos(□)",
-        template: "cos(□)",
-        caption_en: "Cosine",
-        caption_tr: "Kosinüs",
-    },
-    KeypadKey {
-        display_code: "tan(□)",
-        template: "tan(□)",
-        caption_en: "Tangent",
-        caption_tr: "Tanjant",
-    },
-    KeypadKey {
-        display_code: "□°",
-        template: "°",
-        caption_en: "Degrees",
-        caption_tr: "Derece",
-    },
-    KeypadKey {
-        display_code: "theta",
-        template: "theta",
-        caption_en: "Theta",
-        caption_tr: "Teta",
-    },
-    KeypadKey {
-        display_code: "r = f(theta)",
-        template: "r = □",
-        caption_en: "Polar curve",
-        caption_tr: "Kutupsal eğri",
-    },
-    KeypadKey {
-        display_code: "pi/6",
-        template: "pi/6",
-        caption_en: "30° rad",
-        caption_tr: "30° rad",
-    },
-    KeypadKey {
-        display_code: "pi/4",
-        template: "pi/4",
-        caption_en: "45° rad",
-        caption_tr: "45° rad",
-    },
+const MATRIX_KEYS: &[KeypadKey] = &[
+    // Ready matrix & vector dimension templates
+    k_math(
+        "[[□, □], [□, □]]",
+        "[[□, □], [□, □]]",
+        "2×2 Matrix",
+        "2×2 Matris",
+    ),
+    k_sym(
+        "[3×3]",
+        "[[□, □, □], [□, □, □], [□, □, □]]",
+        "3×3 Matrix",
+        "3×3 Matris",
+    ),
+    k_sym(
+        "[4×4]",
+        "[[□, □, □, □], [□, □, □, □], [□, □, □, □], [□, □, □, □]]",
+        "4×4 Matrix",
+        "4×4 Matris",
+    ),
+    k_sym(
+        "[2×3]",
+        "[[□, □, □], [□, □, □]]",
+        "2×3 Matrix",
+        "2×3 Matris",
+    ),
+    k_sym(
+        "[3×2]",
+        "[[□, □], [□, □], [□, □]]",
+        "3×2 Matrix",
+        "3×2 Matris",
+    ),
+    k_math("[□, □, □]", "[□, □, □]", "1×3 Vector", "1×3 Vektör"),
+    // Matrix & linear algebra operations
+    k_math("det(A)", "det(□)", "Determinant", "Determinant"),
+    k_math("A^(-1)", "inv(□)", "Inverse", "Ters Matris"),
+    k_math("A^T", "transpose(□)", "Transpose", "Transpoz"),
+    k_math("rref(A)", "rref(□)", "RREF", "RREF"),
+    k_math("rank(A)", "rank(□)", "Rank", "Rank"),
+    k_math("tr(A)", "trace(□)", "Trace", "İz (Trace)"),
+    k_math("eig(A)", "eig(□)", "Eigenvalues", "Özdeğerler"),
+    k_math("lu(A)", "lu(□)", "LU Decomp", "LU Ayrışım"),
+    k_math("qr(A)", "qr(□)", "QR Decomp", "QR Ayrışım"),
+    k_math("svd(A)", "svd(□)", "SVD", "SVD"),
+    k_math("dot(u, v)", "dot(□, □)", "Dot Prod", "İç Çarpım"),
+    k_math("cross(u, v)", "cross(□, □)", "Cross Prod", "Vektör Çarp."),
+    k_sym("‖v‖", "norm(□)", "Vector Norm", "Vektör Normu"),
+];
+
+const NT_STAT_KEYS: &[KeypadKey] = &[
+    k_math("C(n, k)", "comb(□, □)", "Comb", "Kombinasyon"),
+    k_math("P(n, k)", "perm(□, □)", "Perm", "Permütasyon"),
+    k_math("isprime(n)", "isprime(□)", "Prime?", "Asal mı?"),
+    k_math("factor(n)", "factor(□)", "Factor", "Çarpanlar"),
+    k_math("gcd(a, b)", "gcd(□, □)", "GCD", "EBOB"),
+    k_math("lcm(a, b)", "lcm(□, □)", "LCM", "EKOK"),
+    k_math("modpow(a, e)", "modpow(□, □, □)", "Mod Pow", "Mod Üs"),
+    k_math("modinv(a, m)", "modinv(□, □)", "Mod Inv", "Mod Ters"),
+    k_math("phi(n)", "totient(□)", "Euler φ(n)", "Euler φ(n)"),
+    k_math("crt(r, m)", "crt(□, □, □, □)", "CRT", "Çin Kalan"),
+    k_math("mean(x)", "mean([□, □])", "Mean", "Ortalama"),
+    k_math("stddev(x)", "stddev([□, □])", "Std Dev", "Std Sapma"),
+    k_wide(
+        "linreg(x, y)",
+        "linreg([□, □], [□, □])",
+        "Linear Regression",
+        "Doğrusal Regresyon",
+    ),
+    k_wide("normal_cdf(z)", "normal_cdf(□)", "Normal CDF", "Normal CDF"),
+    k_wide(
+        "markov(P)",
+        "markov_stationary([[□, □], [□, □]])",
+        "Markov Stationary",
+        "Markov Durağan",
+    ),
+];
+
+const LOGIC_SET_KEYS: &[KeypadKey] = &[
+    k_sym("∧", " & ", "AND (&)", "VE (&)"),
+    k_sym("∨", " | ", "OR (|)", "VEYA (|)"),
+    k_sym("¬", "!", "NOT (!)", "DEĞİL (!)"),
+    k_sym("→", " -> ", "Implies", "İse (->)"),
+    k_sym("↔", " <-> ", "Iff", "Ancak (<->)"),
+    k_math("tautology(p)", "tautology(\"□\")", "Tautology", "Totoloji"),
+    k_math("sat(p)", "sat(\"□\")", "SAT Solver", "SAT Çözücü"),
+    k_wide(
+        "measure(S)",
+        "lebesgue_measure(\"□\")",
+        "Lebesgue Measure",
+        "Lebesgue Ölçüsü",
+    ),
+    k_math(
+        "cantor",
+        "lebesgue_measure(\"cantor\")",
+        "Cantor Set",
+        "Cantor Kümesi",
+    ),
+    k_wide(
+        "fat_cantor",
+        "lebesgue_measure(\"fat_cantor(1/3)\")",
+        "Fat Cantor (1/3)",
+        "Kalın Cantor",
+    ),
+    k_math("alpha", "alpha", "Alpha", "Alfa"),
+    k_math("beta", "beta", "Beta", "Beta"),
+    k_math("gamma", "gamma", "Gamma", "Gama"),
+    k_math("lambda", "lambda", "Lambda", "Lambda"),
+    k_math("mu", "mu", "Mu", "Mü"),
+    k_math("sigma", "sigma", "Sigma", "Sigma"),
+    k_math("omega", "omega", "Omega", "Omega"),
+    k_math("Delta", "Delta", "Delta Δ", "Delta Δ"),
+    k_math("epsilon", "epsilon", "Epsilon", "Epsilon"),
+    k_math("delta", "delta", "Delta δ", "Delta δ"),
 ];
 
 #[cfg(test)]
@@ -1130,21 +1173,26 @@ mod tests {
             );
         }
 
+        assert_eq!(KeypadTab::ALL.len(), 6);
         for tab in KeypadTab::ALL {
+            assert!(!tab.keys().is_empty());
             for key in tab.keys() {
-                let kbox = cache
-                    .layout_code(key.display_code, &cfg, 17.0, ColorRole::Ink)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "keypad key `{}` (display `{}`) failed 2D layout",
-                            key.caption_en, key.display_code
-                        )
-                    });
-                assert!(
-                    kbox.is_geometrically_valid(),
-                    "invalid keycap MathBox for `{}`",
-                    key.caption_en
-                );
+                assert!(!key.template.is_empty());
+                if let KeypadFace::Math2D(display_code) = key.face {
+                    let kbox = cache
+                        .layout_code(display_code, &cfg, 17.0, ColorRole::Ink)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "keypad key `{}` (display `{display_code}`) failed 2D layout",
+                                key.caption_en
+                            )
+                        });
+                    assert!(
+                        kbox.is_geometrically_valid(),
+                        "invalid keycap MathBox for `{}`",
+                        key.caption_en
+                    );
+                }
             }
         }
     }

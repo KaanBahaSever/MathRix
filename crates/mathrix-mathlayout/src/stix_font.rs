@@ -208,6 +208,12 @@ impl StixMathFont {
         }
     }
 
+    /// Returns the single base glyph construction for `base_ch` (with exact font ink bounds).
+    pub fn base_glyph_construction(&self, base_ch: char) -> Option<VerticalConstruction> {
+        let base_gid = self.face.glyph_index(base_ch)?;
+        Some(self.single_glyph_construction(base_gid))
+    }
+
     /// Builds an exact OpenType `MATH` vertical glyph (`GlyphVariants` first, then full
     /// `GlyphAssembly` when taller than the largest pre-designed optical size variant!) for any
     /// extensible operator or delimiter (`(`, `)`, `[`, `]`, `{`, `}`, `|`, `∫`, `√`).
@@ -221,10 +227,15 @@ impl StixMathFont {
         let scale_inv = self.upm / font_size.max(6.0);
         let target_du = (target_height_px * scale_inv).max(100.0);
 
+        let base_vc = self.single_glyph_construction(base_gid);
+        if base_vc.height_du() >= target_du * 0.96 {
+            return Some(base_vc);
+        }
+
         let math = self.face.tables().math?;
         let variants_tbl = math.variants?;
         let Some(construction) = variants_tbl.vertical_constructions.get(base_gid) else {
-            return Some(self.single_glyph_construction(base_gid));
+            return Some(base_vc);
         };
 
         // 1. Check optical size variants first (hand-hinted by STIX type designers!).
