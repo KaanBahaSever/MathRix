@@ -152,5 +152,11 @@
 
 ---
 
+## Sprint 15 — Single Unified Tall In-Place 2D `STIX Two Math` Input Box (Zero Separate Preview Strip)
+- [x] **Single Unified 2D Composer (`workspace.rs`, `input.rs`):** Removed the separate `"Live 2D preview"` tier and divider completely so typing or clicking any keypad template renders directly inside ONE spacious, auto-growing (`min_h 70 px`, up to `160 px`) `23 px` `STIX Two Math` input box beside the decimal separator toggle and `Evaluate` CTA
+- [x] **Tolerant Mid-Typing 2D Editing, Auto-Pair `()` & Smart Empty-Slot `Backspace` (`input.rs`):** Added non-mutating `parse_tolerant_for_2d` (balancing unclosed `(`/ `[` and inserting byte-mapped ghost `□` slots for empty `()`, empty args, and dangling binary operators so incomplete integrals/matrices never flash back to raw code), auto-close `(` -> `(|)` with `)` skip-over and empty-pair `Backspace`, smart `Backspace` protection that turns emptied integral/fraction/matrix slots into selected `□`, and full `Tab`/`Shift+Tab` traversal across 3×3 matrices and definite integrals under both EN `.` and TR `,` modes
+
+---
+
 ## Roadmap Completion Status
-- [x] **`v0.1-alpha` through `v0.6+` Core Architecture + Sprint 14A/14B Complete (34 crates, 15/15 MIT walls, 9/9 MCP tools, 34/34 active courses, 4-tab studio).** Optional external native binaries (local `libflint` via `tools/fetch_flint.ps1`, local `lean --server` via `elan`, optional PARI/GAP) plug in dynamically without modifying the pure-Rust build.
+- [x] **`v0.1-alpha` through `v0.6+` Core Architecture + Sprint 14A/14B/15 Complete (34 crates, 15/15 MIT walls, 9/9 MCP tools, 34/34 active courses, 4-tab studio, single unified 2D composer).** Optional external native binaries (local `libflint` via `tools/fetch_flint.ps1`, local `lean --server` via `elan`, optional PARI/GAP) plug in dynamically without modifying the pure-Rust build.

@@ -29,14 +29,10 @@ use gpui::{
 use mathrix_classify::{
     ChipAction, ChipSpec, Classification, InputKind, classify, detect_polar_curve,
 };
-use mathrix_editor::{
-    MathViewCache, paint_math_box_interactive, render_math_box, surface_ast_to_dnode,
-};
+use mathrix_editor::{MathViewCache, render_math_box};
 use mathrix_export::{ExportFormat, export_expression, export_worksheet};
 use mathrix_ir::{AngleMode, DomainMode};
-use mathrix_mathlayout::{
-    ColorRole, LayoutItem, MathMetrics, attach_source_spans, layout_dnode_with_role,
-};
+use mathrix_mathlayout::ColorRole;
 use mathrix_mcp::{LiveGateConfig, LiveServer, default_live_endpoint, generate_session_token};
 use mathrix_plot::{PlotLabels, PlotSeriesSpec, PlotView, PlotViewEvent, RootMarker};
 use mathrix_proto::{
@@ -51,7 +47,7 @@ use mathrix_theme::{GridKind, Theme, ThemeId, ThemeMode, ThemeSpec};
 use crate::courses::{CourseExampleAction, CourseStatus, Department, filter_courses};
 use crate::i18n::{UiLocale, fold_turkish_search};
 use crate::icons::{UiIcon, ui_icon};
-use crate::input::{ExprInput, InputEvent, InputPalette, SLOT_PLACEHOLDER, map_visual_slots};
+use crate::input::{ExprInput, InputEvent, InputPalette, SLOT_PLACEHOLDER};
 use crate::persistence::{default_worksheet_path, load_worksheet, save_worksheet_atomic};
 use crate::prefs::{AppPrefs, PrefDecimalMark, PrefPage, load_default_prefs, save_default_prefs};
 use crate::proofs_ui::{ProofsState, ProofsTab};
@@ -488,9 +484,9 @@ impl MathrixWorkspace {
         let init_input_theme = theme.clone();
         let input = cx.new(|cx| {
             let mut inp = ExprInput::new(placeholder, input_palette, cx);
-            inp.set_math_2d_mode(false, cx);
+            inp.set_math_2d_mode(true, cx);
             inp.set_borderless(true, cx);
-            inp.set_text_size(15.0, cx);
+            inp.set_text_size(15.5, cx);
             inp.set_math_context(init_input_theme, init_decimal_mark, cx);
             inp
         });
@@ -5219,9 +5215,9 @@ impl MathrixWorkspace {
             )
     }
 
-    /// Unified tall 2-tier worksheet composer (zero `2D | Code` split!):
-    /// - Top tier: live, large `STIX Two Math` 2D math preview with horizontal scroll + clickable `□` slots.
-    /// - Bottom tier: seamless direct typing row (`←`/`→`/`Home`/`End`/`Shift+Arrow`/`Ctrl+A/C/V`/`Tab`).
+    /// Single unified tall in-place 2D `STIX Two Math` worksheet input box (zero separate preview
+    /// strip): typing or clicking any keypad symbol renders directly at `23 px` inside this box
+    /// (`min_h 70 px`, auto-expanding up to `160 px` for tall integrals, fractions, and matrices).
     fn render_bottom_bar(
         &self,
         theme: &Theme,
@@ -5229,68 +5225,11 @@ impl MathrixWorkspace {
         cx: &mut Context<'_, Self>,
     ) -> gpui::Div {
         let c = theme.colors;
-        let is_tr = self.lang == LangDto::Tr;
         let dec_label = self
             .decimal_setting
             .localized_label(&self.locale, self.lang);
         let run_label = self.locale.get("chips.evaluate", "Evaluate").to_owned();
-        let preview_empty_hint = if is_tr {
-            "Canlı 2D önizleme — aşağıya yazın veya soldaki klavyeden sembol seçin"
-        } else {
-            "Live 2D preview — type below or click symbols from the left keypad"
-        };
-
         let input_focused = self.input.focus_handle(cx).is_focused(window);
-        let raw_text = self.input.read(cx).text().to_owned();
-        let sel_range = self.input.read(cx).selected_range();
-        let mark = self.decimal_setting.resolved_mark(self.lang);
-
-        // Compute live interactive 2D MathBox + clickable `□` slot hit targets for the top tier.
-        // Normalize comma-decimal input to canonical dot-decimal (1-byte-for-1-byte, preserving
-        // exact UTF-8 byte offsets for `□` slots & cursor!) so keypad templates like
-        // `integrate(□, x)`, `limit(□, x, □)`, `[[□, □], [□, □]]` render full 2D math in Turkish
-        // `Auto (,)` mode as well as English `.` mode!
-        let preview_state = if !raw_text.trim().is_empty() && raw_text.len() <= 320 {
-            let normalized = normalize_input_to_dot(&raw_text, mark);
-            let parsed = parse(&normalized, &ParseConfig::default());
-            if parsed.ast.has_errors() {
-                None
-            } else {
-                let dnode = surface_ast_to_dnode(&parsed.ast);
-                let metrics = MathMetrics::stix_two_math();
-                let mut raw_box = layout_dnode_with_role(&dnode, 22.0, &metrics, ColorRole::Ink);
-                attach_source_spans(&parsed.ast, &mut raw_box);
-                let mbox = Arc::new(raw_box);
-                let text_slots: Vec<std::ops::Range<usize>> = raw_text
-                    .match_indices(SLOT_PLACEHOLDER)
-                    .map(|(idx, _)| idx..idx + SLOT_PLACEHOLDER.len())
-                    .collect();
-                let visual_slots = map_visual_slots(&dnode, &text_slots);
-                let active_slot = visual_slots.iter().position(|r| *r == sel_range);
-
-                let mut slot_hits = Vec::new();
-                let mut slot_idx = 0usize;
-                for item in &mbox.items {
-                    if let LayoutItem::SlotBox {
-                        x,
-                        y,
-                        width,
-                        height,
-                        ..
-                    } = item
-                    {
-                        if let Some(range) = visual_slots.get(slot_idx) {
-                            slot_hits.push((*x, *y, *width, *height, range.clone()));
-                        }
-                        slot_idx += 1;
-                    }
-                }
-                Some((mbox, active_slot, slot_hits))
-            }
-        } else {
-            None
-        };
-
         let card_border = if input_focused {
             c.primary.with_alpha(0.65)
         } else {
@@ -5312,7 +5251,9 @@ impl MathrixWorkspace {
                 div()
                     .w_full()
                     .max_w(px(780.0))
-                    .min_h(px(98.0))
+                    .min_h(px(70.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
                     .rounded(px(14.0))
                     .bg(to_gpui(c.card))
                     .border_1()
@@ -5320,160 +5261,48 @@ impl MathrixWorkspace {
                     .shadow(card_shadow(theme))
                     .overflow_hidden()
                     .flex()
-                    .flex_col()
-                    // Top Tier: Live STIX Two Math 2D Preview (horizontally scrollable + clickable □ slots)
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(div().flex_1().min_w(px(0.0)).child(self.input.clone()))
                     .child(
                         div()
-                            .id("input-2d-preview-scroll")
-                            .w_full()
-                            .min_h(px(52.0))
-                            .max_h(px(164.0))
-                            .overflow_scroll()
-                            .px(px(16.0))
+                            .id("btn-decimal-sep")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px(px(10.0))
                             .py(px(8.0))
-                            .bg(to_gpui(c.step_bg.with_alpha(0.55)))
-                            .flex()
-                            .items_center()
-                            .child(match preview_state {
-                                Some((mbox, active_slot, slot_hits)) => {
-                                    let box_w = mbox.width + 8.0;
-                                    let box_h = mbox.height() + 8.0;
-                                    let mbox_paint = Arc::clone(&mbox);
-                                    let preview_theme = theme.clone();
-                                    div()
-                                        .relative()
-                                        .flex_shrink_0()
-                                        .w(px(box_w))
-                                        .h(px(box_h))
-                                        .child(
-                                            canvas(
-                                                |bounds, _, _| bounds,
-                                                move |bounds, _, window, cx| {
-                                                    paint_math_box_interactive(
-                                                        &mbox_paint,
-                                                        Bounds::new(
-                                                            point(
-                                                                bounds.origin.x + px(4.0),
-                                                                bounds.origin.y + px(4.0),
-                                                            ),
-                                                            size(
-                                                                px(mbox_paint.width),
-                                                                px(mbox_paint.height()),
-                                                            ),
-                                                        ),
-                                                        &preview_theme,
-                                                        active_slot,
-                                                        if active_slot.is_none() && input_focused {
-                                                            Some(sel_range.end)
-                                                        } else {
-                                                            None
-                                                        },
-                                                        if active_slot.is_none()
-                                                            && !sel_range.is_empty()
-                                                        {
-                                                            Some((sel_range.start, sel_range.end))
-                                                        } else {
-                                                            None
-                                                        },
-                                                        input_focused && active_slot.is_none(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                },
-                                            )
-                                            .size_full(),
-                                        )
-                                        .children(slot_hits.into_iter().enumerate().map(
-                                            |(idx, (sx, sy, sw, sh, range))| {
-                                                div()
-                                                    .id(("preview-slot-hit", idx))
-                                                    .cursor_pointer()
-                                                    .absolute()
-                                                    .left(px(sx + 2.0))
-                                                    .top(px(sy + 2.0))
-                                                    .w(px(sw + 4.0))
-                                                    .h(px(sh + 4.0))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.input.update(cx, |inp, cx| {
-                                                                inp.select_range(
-                                                                    range.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                            let h = this.input.focus_handle(cx);
-                                                            window.focus(&h, cx);
-                                                        },
-                                                    ))
-                                            },
-                                        ))
-                                }
-                                None if raw_text.trim().is_empty() => div()
-                                    .flex_shrink_0()
-                                    .text_size(px(12.5))
-                                    .text_color(to_gpui(c.muted))
-                                    .child(preview_empty_hint),
-                                None => div()
-                                    .flex_shrink_0()
-                                    .font_family(MATH_FONT_FAMILY)
-                                    .text_size(px(19.0))
-                                    .text_color(to_gpui(c.muted))
-                                    .child(raw_text),
-                            }),
+                            .rounded(px(8.0))
+                            .bg(to_gpui(c.bg))
+                            .border_1()
+                            .border_color(to_gpui(c.border))
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(to_gpui(c.muted))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.decimal_setting = this.decimal_setting.next();
+                                this.sync_input_appearances(cx);
+                                this.persist_prefs(cx);
+                                cx.notify();
+                            }))
+                            .child(dec_label),
                     )
-                    // Clean internal hairline between 2D live preview and direct editing row
-                    .child(div().w_full().h(px(1.0)).bg(to_gpui(c.border)))
-                    // Bottom Tier: Seamless direct text editor + decimal toggle + primary Evaluate CTA
                     .child(
                         div()
-                            .w_full()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(div().flex_1().min_w(px(0.0)).child(self.input.clone()))
-                            .child(
-                                div()
-                                    .id("btn-decimal-sep")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .px(px(10.0))
-                                    .py(px(7.0))
-                                    .rounded(px(8.0))
-                                    .bg(to_gpui(c.bg))
-                                    .border_1()
-                                    .border_color(to_gpui(c.border))
-                                    .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(to_gpui(c.muted))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.decimal_setting = this.decimal_setting.next();
-                                        this.sync_input_appearances(cx);
-                                        this.persist_prefs(cx);
-                                        cx.notify();
-                                    }))
-                                    .child(dec_label),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-run-expr")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .px(px(16.0))
-                                    .py(px(7.0))
-                                    .rounded(px(8.0))
-                                    .bg(to_gpui(c.chip_primary_bg))
-                                    .text_size(px(13.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(to_gpui(c.chip_primary_text))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let text = this.input.read(cx).text().to_owned();
-                                        this.submit_expression(&text, window, cx);
-                                    }))
-                                    .child(run_label),
-                            ),
+                            .id("btn-run-expr")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .px(px(18.0))
+                            .py(px(8.0))
+                            .rounded(px(9.0))
+                            .bg(to_gpui(c.chip_primary_bg))
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(to_gpui(c.chip_primary_text))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let text = this.input.read(cx).text().to_owned();
+                                this.submit_expression(&text, window, cx);
+                            }))
+                            .child(run_label),
                     ),
             )
     }
@@ -7966,9 +7795,13 @@ mod tests {
                 !parsed.ast.has_errors(),
                 "Turkish Comma-mode preview failed to parse keypad template `{tpl}` (norm: `{norm}`)"
             );
-            let dnode = surface_ast_to_dnode(&parsed.ast);
-            let mbox =
-                layout_dnode_with_role(&dnode, 22.0, &MathMetrics::stix_two_math(), ColorRole::Ink);
+            let dnode = mathrix_editor::surface_ast_to_dnode(&parsed.ast);
+            let mbox = mathrix_mathlayout::layout_dnode_with_role(
+                &dnode,
+                22.0,
+                &mathrix_mathlayout::MathMetrics::stix_two_math(),
+                ColorRole::Ink,
+            );
             assert!(
                 mbox.width > 0.0 && mbox.height() > 0.0,
                 "empty 2D box for {tpl}"
