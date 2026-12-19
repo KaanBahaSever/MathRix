@@ -112,9 +112,14 @@
 
 ---
 
+## Sprint 11 — Embedded `STIX Two Math` OpenType `MATH` + `tiny-skia` Render Overhaul, Full Exporters & `mathrix-registry` (`v0.1` Complete)
+- [x] **KaTeX/LaTeX-Grade 2D Math Renderer (`mathrix-mathlayout`, `mathrix-editor`, `mathrix-app`):** Embedded official SIL OFL-1.1 `STIXTwoMath-Regular.otf`, `Inter-Variable.ttf`, and `JetBrainsMono-Regular.ttf`; replaced all Unicode `⎛⎜⎝`/`⌠⎮⌡` stacks and GPUI `PathBuilder` radical patches with real OpenType `MATH` `constants` + `GlyphVariants` + `GlyphAssembly` (`vertical_constructions`) rasterized via HiDPI `>= 2.0x` anti-aliased `tiny-skia` `Pixmap` cached as premultiplied-BGRA GPUI `Arc<RenderImage>` (`window.paint_image(...)`) with 0-gap/0-overhang radical overbar alignment, preserved interactive selection/slot/caret overlays, and true `STIX Two Math` Blackboard Bold `ℝ | ℂ` toggle
+- [x] **Binary, Vector PDF 1.4, 3D Mesh & Archive Exporters (`mathrix-export`, MIT/Apache-2.0 Wall Preserved):** Added HiDPI `STIX Two Math` PNG (`export_expr_png`, `export_worksheet_png`), pure-Rust infinite-zoom Vector PDF 1.4 (`export_expr_pdf`, `export_worksheet_pdf`), 3D surface Wavefront OBJ & ASCII/binary STL (`export_surface_obj`, `export_surface_stl`, `export_surface_stl_binary`), gzip `*.mathrixz` worksheet archives (`export_mathrixz`, `import_mathrixz`), `mathrix export` CLI flags, and `Ctrl+K` PNG/PDF worksheet exports
+- [x] **Declarative Operation & Property Catalog (`crates/mathrix-registry`, `GPL-3.0-or-later`, `#![forbid(unsafe_code)]`):** Added `OpSpec`, `PropSpec`, `OpCategory`, `OpStatus`, and live `mathrix-worker` golden-example integration tests verifying every `Implemented` operation
+
+---
+
 ## Upcoming Milestones (Tracked in `docs/ROADMAP.md`)
-- [ ] **Math Rendering Overhaul (Next Priority):** Bundle a dedicated open-source OpenType Math font (`STIX Two Math` / `Latin Modern Math`, OFL) directly inside `mathrix-app`, render math symbols/radicals/delimiters/integrals via true font glyph outlines / high-DPI supersampled SVG (`tiny-skia`/`resvg`) or OpenType `MATH` `GlyphAssembly` (replacing GPUI piecewise line/Unicode assembly hacks), and render the top-bar `ℝ | ℂ` toggle with genuine mathematician Blackboard Bold glyphs from the bundled math font
-- [ ] **`v0.1` Completion:** Full `OpSpec` registry, PDF (`krilla`) / PNG (`tiny-skia`) exporters
 - [ ] **`v0.2` Remainder:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits
 - [ ] **`v0.3` Remainder & `v0.3.x`:** `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
 - [ ] **`v0.4` & `v0.4.x`:** `mathrix-structures` + `mathrix-proof` Layer 1 (`Proven`/`Refuted`/`Unknown`), Lebesgue measure, Borel/Baire, finite topologies/σ-algebras/groups, Markov, PDE grids, GPU `df64` GEMM + Freivalds

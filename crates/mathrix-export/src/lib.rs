@@ -10,10 +10,23 @@
 //! - **Markdown** (`$$...$$` display math blocks),
 //! - **HTML + Presentation MathML** (standalone UTF-8 HTML5 with `<math>`),
 //! - **2D Math SVG** (via [`mathrix_mathlayout::layout_to_svg`]),
+//! - **High-DPI `STIX Two Math` PNG** ([`export_expr_png`], [`export_worksheet_png`]),
+//! - **Infinite-zoom Vector PDF 1.4** ([`export_expr_pdf`], [`export_worksheet_pdf`]),
+//! - **3D Surface Mesh Wavefront OBJ & STL** ([`export_surface_obj`], [`export_surface_stl`],
+//!   [`export_surface_stl_binary`]),
+//! - **Compressed `*.mathrixz` Archive** ([`export_mathrixz`], [`import_mathrixz`]),
 //! - **CSV** (numeric curve samples via `mathrix-eval-vm` or tabular worksheet summary),
 //! - **JSON** (structured canonical export payload).
 
+pub mod binary;
+
 use std::fmt::Write as _;
+
+pub use binary::{
+    SurfaceGridConfig, export_expr_pdf, export_expr_png, export_mathrixz, export_surface_obj,
+    export_surface_stl, export_surface_stl_binary, export_worksheet_pdf, export_worksheet_png,
+    import_mathrixz,
+};
 
 use mathrix_eval_vm::Program;
 use mathrix_ir::{
@@ -43,6 +56,16 @@ pub enum ExportFormat {
     Csv,
     /// Structured UTF-8 JSON payload.
     Json,
+    /// High-DPI anti-aliased `STIX Two Math` PNG raster image.
+    Png,
+    /// Pure-Rust infinite-zoom vector PDF 1.4 document with embedded `STIX Two Math` glyph paths.
+    Pdf,
+    /// 3D Wavefront OBJ surface mesh (`z = f(x, y)`).
+    Obj,
+    /// 3D ASCII STL surface mesh (`z = f(x, y)`).
+    Stl,
+    /// Gzip-compressed `.mathrixz` worksheet archive.
+    Mathrixz,
 }
 
 impl ExportFormat {
@@ -56,6 +79,11 @@ impl ExportFormat {
             Self::Svg => "svg",
             Self::Csv => "csv",
             Self::Json => "json",
+            Self::Png => "png",
+            Self::Pdf => "pdf",
+            Self::Obj => "obj",
+            Self::Stl => "stl",
+            Self::Mathrixz => "mathrixz",
         }
     }
 }
@@ -552,7 +580,7 @@ fn mathml_node(node: &DNode, parent_prec: u8) -> String {
 
 /// Renders a [`DNode`] to standalone 2D vector SVG via [`mathrix_mathlayout::layout_to_svg`].
 pub fn to_svg(node: &DNode, font_size: f32, fg_hex: &str, op_hex: &str) -> String {
-    let metrics = MathMetrics::default_tex();
+    let metrics = MathMetrics::stix_two_math();
     let mbox = layout_dnode(node, font_size, &metrics);
     layout_to_svg(&mbox, fg_hex, op_hex)
 }
@@ -593,6 +621,43 @@ pub fn export_expression(code: &str, format: ExportFormat) -> Result<String, Exp
             serde_json::to_string_pretty(&payload)
                 .map_err(|e| ExportError::Serialize(e.to_string()))
         }
+        ExportFormat::Obj => export_surface_obj(code, &SurfaceGridConfig::default()),
+        ExportFormat::Stl => export_surface_stl(code, &SurfaceGridConfig::default()),
+        ExportFormat::Png | ExportFormat::Pdf | ExportFormat::Mathrixz => {
+            Err(ExportError::Serialize(format!(
+                "format `.{}` is binary; use `export_expression_bytes`",
+                format.extension()
+            )))
+        }
+    }
+}
+
+/// Exports a single MathRix expression string into raw bytes for **any** supported [`ExportFormat`]
+/// (including binary PNG, Vector PDF 1.4, and 3D OBJ/STL meshes).
+pub fn export_expression_bytes(code: &str, format: ExportFormat) -> Result<Vec<u8>, ExportError> {
+    match format {
+        ExportFormat::Png => export_expr_png(code, 28.0, 2.5),
+        ExportFormat::Pdf => export_expr_pdf(code, 26.0),
+        ExportFormat::Obj => {
+            export_surface_obj(code, &SurfaceGridConfig::default()).map(String::into_bytes)
+        }
+        ExportFormat::Stl => {
+            export_surface_stl(code, &SurfaceGridConfig::default()).map(String::into_bytes)
+        }
+        ExportFormat::Mathrixz => {
+            let mut doc = WorksheetDoc {
+                title: "MathRix Export".to_owned(),
+                ..WorksheetDoc::default()
+            };
+            doc.cells.push(mathrix_proto::WorksheetCellDto {
+                id: "c1".to_owned(),
+                kind: CellKindDto::Math,
+                input_code: code.trim().to_owned(),
+                ..mathrix_proto::WorksheetCellDto::default()
+            });
+            export_mathrixz(&doc)
+        }
+        _ => export_expression(code, format).map(String::into_bytes),
     }
 }
 
@@ -782,6 +847,54 @@ pub fn export_worksheet(doc: &WorksheetDoc, format: ExportFormat) -> Result<Stri
             }
             Ok(out)
         }
+        ExportFormat::Obj => {
+            if let Some(first_code) = doc
+                .cells
+                .iter()
+                .find(|c| c.kind == CellKindDto::Math && !c.input_code.trim().is_empty())
+                .map(|c| c.input_code.as_str())
+            {
+                export_surface_obj(first_code, &SurfaceGridConfig::default())
+            } else {
+                Err(ExportError::Sample(
+                    "worksheet contains no math cell for 3D OBJ export".to_owned(),
+                ))
+            }
+        }
+        ExportFormat::Stl => {
+            if let Some(first_code) = doc
+                .cells
+                .iter()
+                .find(|c| c.kind == CellKindDto::Math && !c.input_code.trim().is_empty())
+                .map(|c| c.input_code.as_str())
+            {
+                export_surface_stl(first_code, &SurfaceGridConfig::default())
+            } else {
+                Err(ExportError::Sample(
+                    "worksheet contains no math cell for 3D STL export".to_owned(),
+                ))
+            }
+        }
+        ExportFormat::Png | ExportFormat::Pdf | ExportFormat::Mathrixz => {
+            Err(ExportError::Serialize(format!(
+                "format `.{}` is binary; use `export_worksheet_bytes`",
+                format.extension()
+            )))
+        }
+    }
+}
+
+/// Exports a full `.mathrix` [`WorksheetDoc`] into raw bytes for **any** supported
+/// [`ExportFormat`] (including binary PNG, Vector PDF 1.4, and compressed `*.mathrixz`).
+pub fn export_worksheet_bytes(
+    doc: &WorksheetDoc,
+    format: ExportFormat,
+) -> Result<Vec<u8>, ExportError> {
+    match format {
+        ExportFormat::Png => export_worksheet_png(doc),
+        ExportFormat::Pdf => export_worksheet_pdf(doc),
+        ExportFormat::Mathrixz => export_mathrixz(doc),
+        _ => export_worksheet(doc, format).map(String::into_bytes),
     }
 }
 
@@ -955,5 +1068,96 @@ mod tests {
 
         let json = export_worksheet(&doc, ExportFormat::Json).unwrap();
         assert!(json.contains("Sprint 5B Test"));
+    }
+
+    #[test]
+    fn sprint11_png_pdf_obj_stl_and_mathrixz_exporters_work_cleanly() {
+        let expr = "integrate(1/(1+x^2), x, 0, inf) = pi/2";
+        let png = export_expr_png(expr, 28.0, 2.5).expect("PNG export");
+        assert!(
+            png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "PNG magic signature must be valid"
+        );
+        assert!(
+            png.len() > 512,
+            "rendered PNG must contain non-trivial pixels"
+        );
+
+        let pdf = export_expr_pdf(expr, 26.0).expect("PDF export");
+        assert!(pdf.starts_with(b"%PDF-1.4\n"), "PDF 1.4 header required");
+        assert!(
+            pdf.windows(b"%%EOF".len()).any(|w| w == b"%%EOF"),
+            "PDF trailer %%EOF required"
+        );
+
+        let obj = export_surface_obj("sin(x)*cos(y)", &SurfaceGridConfig::default())
+            .expect("3D OBJ export");
+        assert!(obj.contains("\nv ") && obj.contains("\nf "));
+
+        let stl_ascii = export_surface_stl("sin(x)*cos(y)", &SurfaceGridConfig::default())
+            .expect("3D ASCII STL export");
+        assert!(
+            stl_ascii.starts_with("solid mathrix_surface\n")
+                && stl_ascii.contains("facet normal ")
+                && stl_ascii.contains("endsolid mathrix_surface\n")
+        );
+
+        let stl_bin = export_surface_stl_binary("x^2 + y^2", &SurfaceGridConfig::default())
+            .expect("3D binary STL export");
+        assert!(stl_bin.len() > 84);
+        let tri_count = u32::from_le_bytes([stl_bin[80], stl_bin[81], stl_bin[82], stl_bin[83]]);
+        assert_eq!(stl_bin.len(), 84 + (tri_count as usize) * 50);
+
+        let mut doc = WorksheetDoc {
+            title: "Sprint 11 Archive Test".to_owned(),
+            ..WorksheetDoc::default()
+        };
+        doc.cells.push(WorksheetCellDto {
+            id: "c1".to_owned(),
+            kind: CellKindDto::Math,
+            input_code: "sqrt((x^2+1)/(x-1))".to_owned(),
+            cache: Some(CellCacheDto {
+                exact_code: Some("sqrt((x^2+1)/(x-1))".to_owned()),
+                ..CellCacheDto::default()
+            }),
+            ..WorksheetCellDto::default()
+        });
+        let ws_png = export_worksheet_bytes(&doc, ExportFormat::Png).expect("worksheet PNG");
+        assert!(ws_png.starts_with(&[0x89, b'P', b'N', b'G']));
+        let ws_pdf = export_worksheet_bytes(&doc, ExportFormat::Pdf).expect("worksheet PDF");
+        assert!(ws_pdf.starts_with(b"%PDF-1.4\n"));
+
+        let archive = export_mathrixz(&doc).expect("export mathrixz");
+        assert!(archive.starts_with(&[0x1F, 0x8B]), "gzip header required");
+        let restored = import_mathrixz(&archive).expect("import mathrixz");
+        assert_eq!(restored.title, doc.title);
+        assert_eq!(restored.cells.len(), 1);
+        assert_eq!(restored.cells[0].input_code, "sqrt((x^2+1)/(x-1))");
+    }
+
+    #[test]
+    fn generates_stix_two_math_visual_preview_pngs() {
+        let previews = [
+            (
+                "stix_preview_1_integral.png",
+                "integrate(1/(1+x^2), x, 0, inf) = pi/2",
+            ),
+            ("stix_preview_2_radical.png", "sqrt((x^2+1)/(x-1))"),
+            ("stix_preview_3_matrix.png", "[[1, 2], [3, 4]]"),
+            ("stix_preview_4_limit.png", "limit((1+1/x)^x, x, inf) = e"),
+        ];
+        let out_dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug");
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        for (file_name, expr) in previews {
+            let png = export_expr_png(expr, 32.0, 3.0)
+                .unwrap_or_else(|e| panic!("failed to render `{expr}`: {e}"));
+            assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+            assert!(png.len() > 600, "preview `{file_name}` unexpectedly small");
+            let dest = out_dir.join(file_name);
+            std::fs::write(&dest, &png)
+                .unwrap_or_else(|e| panic!("failed writing {}: {e}", dest.display()));
+        }
     }
 }

@@ -757,22 +757,32 @@ impl LayoutCtx<'_> {
         let fs = self.style_fs(style);
         let rad_box = self.layout_node(radicand, style, 0, depth);
 
-        let rule_h = (fs * self.metrics.radical_rule_thickness).max(1.3);
+        let rule_h = (fs * self.metrics.radical_rule_thickness).max(0.8);
         let v_gap = (fs * self.metrics.radical_vertical_gap).max(1.8);
         let extra_asc = (fs * self.metrics.radical_extra_ascender).max(1.2);
-        let rad_pad_l = fs * 0.12;
+        let rad_pad_l = fs * 0.10;
         let rad_pad_r = fs * 0.16;
 
-        let hook_w = (fs * 0.66).max(9.0);
         let overbar_y_above_base = rad_box.ascent + v_gap + rule_h;
+        let desired_rad_h = (overbar_y_above_base + rad_box.descent + fs * 0.06).max(fs * 1.05);
+        let stix = crate::stix_font::StixMathFont::global();
+        let (hook_w, actual_rad_h) = stix
+            .build_vertical_glyph('\u{221A}', desired_rad_h, fs)
+            .map_or(((fs * 0.66).max(9.0), desired_rad_h), |vc| {
+                let w =
+                    ((vc.x_max_du - vc.x_min_du).max(vc.width_du) / stix.upm() * fs).max(fs * 0.54);
+                let h = (vc.height_du() / stix.upm() * fs).max(desired_rad_h);
+                (w, h)
+            });
 
         let idx_box = index.map(|idx| self.layout_node(idx, MathStyle::ScriptScript, 0, depth));
         let idx_kern_x = idx_box
             .as_ref()
-            .map_or(0.0, |ib| (ib.width - hook_w * 0.35).max(0.0) + fs * 0.04);
+            .map_or(0.0, |ib| (ib.width - hook_w * 0.36).max(0.0) + fs * 0.04);
 
         let base_ascent = overbar_y_above_base + extra_asc;
-        let base_descent = rad_box.descent + fs * 0.05;
+        let base_descent =
+            (rad_box.descent + fs * 0.05).max(actual_rad_h - overbar_y_above_base + fs * 0.04);
 
         // If the optional root index rises taller than the overbar, raise total ascent cleanly.
         let idx_raise_from_bottom = (base_ascent + base_descent) * 0.56;
@@ -790,8 +800,8 @@ impl LayoutCtx<'_> {
         let overbar_end_x = rad_x + rad_box.width + rad_pad_r;
         let total_w = overbar_end_x + fs * 0.06;
 
-        // Seamless continuous vector radical path (serif tick -> V dip -> trough -> diagonal -> overbar):
-        let box_bot = ascent + descent - rule_h * 0.5;
+        // Exact radical geometry anchor points (`points[3]` joins `RuleRect` at `(hook_right, overbar_y)`):
+        let box_bot = overbar_y + actual_rad_h;
         let mid_y = overbar_y + (box_bot - overbar_y) * 0.55;
         let peak_y = overbar_y + rule_h * 0.5;
         let points = vec![
@@ -925,16 +935,32 @@ impl LayoutCtx<'_> {
         let var_box = self.layout_node(&args[1], style, 0, depth);
         let d_box = self.glyph("d", style, FontStyle::Roman, self.base_role);
 
-        // Tall balanced integral sign centered around the mathematical axis.
+        // Tall balanced integral sign centered around the mathematical axis using STIX Two Math's
+        // real OpenType `MATH` display-style variant / vertical assembly dimensions.
         let axis = fs * self.metrics.axis_height;
-        let min_h = fs * 1.95;
-        let target_h = (body.height() + fs * 0.45).max(min_h);
-        let half_h = target_h * 0.5;
+        let min_h = fs * 2.05;
+        let target_h = (body.height() + fs * 0.40).max(min_h);
+        let stix = crate::stix_font::StixMathFont::global();
+        let (stix_w, stix_h, stix_ic) = stix.build_vertical_glyph('\u{222B}', target_h, fs).map_or(
+            ((fs * 0.68).max(12.0), target_h, fs * 0.16),
+            |vc| {
+                let w =
+                    ((vc.x_max_du - vc.x_min_du).max(vc.width_du) / stix.upm() * fs).max(fs * 0.58);
+                let h = (vc.height_du() / stix.upm() * fs).max(target_h);
+                let ic = vc
+                    .pieces
+                    .first()
+                    .and_then(|p| stix.italic_correction_du(p.glyph_id))
+                    .map_or(fs * 0.16, |v| (v / stix.upm()) * fs);
+                (w, h, ic)
+            },
+        );
+        let half_h = stix_h * 0.5;
         let int_ascent = (axis + half_h).max(body.ascent + fs * 0.2);
         let int_descent = (half_h - axis).max(body.descent + fs * 0.2);
         let int_h = int_ascent + int_descent;
-        let int_w = (fs * 0.56).max(10.0);
-        let stroke_w = (fs * 0.085).clamp(1.4, 2.6);
+        let int_w = stix_w;
+        let stroke_w = (fs * 0.088).max(0.8);
 
         // Smooth 24-segment vector S-curve for `∫`: top hook curls right, diagonal stem, bottom hook curls left.
         let x0 = int_w * 0.08;
@@ -993,8 +1019,8 @@ impl LayoutCtx<'_> {
             let lower_box = self.layout_node(&args[2], lim_style, 0, depth);
             let upper_box = self.layout_node(&args[3], lim_style, 0, depth);
 
-            let lim_x_top = int_w + fs * 0.14;
-            let lim_x_bot = int_w + fs * 0.04;
+            let lim_x_top = int_w + fs * 0.06;
+            let lim_x_bot = (int_w - stix_ic * 0.65).max(int_w * 0.55);
             let upper_top_y = -upper_box.ascent * 0.12;
             let lift = (-upper_top_y).max(0.0);
             let new_ascent = sign_box.ascent + lift;
@@ -1287,17 +1313,27 @@ impl LayoutCtx<'_> {
         };
 
         let delim_h = (ascent + descent).max(inner.height()).max(fs);
-        let stroke_w = (fs * self.metrics.fraction_rule_thickness).max(1.1);
+        let stroke_w = (fs * self.metrics.fraction_rule_thickness).max(0.5);
+        let stix = crate::stix_font::StixMathFont::global();
+        let stix_delim_w = stix
+            .build_vertical_glyph(
+                crate::stix_font::StixMathFont::delim_char(left),
+                delim_h,
+                fs,
+            )
+            .map(|vc| (vc.x_max_du - vc.x_min_du).max(vc.width_du) / stix.upm() * fs);
         let delim_w = match left {
-            DelimKind::Pipe => (fs * 0.24).max(4.0),
+            DelimKind::Pipe => stix_delim_w.unwrap_or(fs * 0.28).max(fs * 0.24),
             DelimKind::LParen
             | DelimKind::RParen
             | DelimKind::LBracket
             | DelimKind::RBracket
             | DelimKind::LBrace
-            | DelimKind::RBrace => {
-                (fs * 0.34 + (delim_h - fs).max(0.0) * 0.06).clamp(fs * 0.32, fs * 0.58)
-            }
+            | DelimKind::RBrace => stix_delim_w
+                .unwrap_or_else(|| {
+                    (fs * 0.34 + (delim_h - fs).max(0.0) * 0.06).clamp(fs * 0.32, fs * 0.58)
+                })
+                .clamp(fs * 0.28, fs * 0.85),
         };
         let inner_pad = fs * 0.06;
 

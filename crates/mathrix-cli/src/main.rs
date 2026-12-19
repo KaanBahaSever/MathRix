@@ -16,7 +16,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use mathrix_export::{ExportFormat, export_expression, export_worksheet};
+use mathrix_export::{
+    ExportFormat, export_expression_bytes, export_worksheet_bytes, import_mathrixz,
+};
 use mathrix_mcp::{LiveClientConfig, McpConfig, serve_stdio};
 use mathrix_proto::{
     AngleDto, DomainDto, EXIT_RUNTIME_LIMIT, EXIT_SYNTAX_OR_DOMAIN, ErrorDto, ErrorKind, EvalOpts,
@@ -83,12 +85,12 @@ enum Commands {
         #[command(flatten)]
         common: CommonArgs,
     },
-    /// Export an expression or `.mathrix` worksheet to LaTeX, Typst, Markdown, HTML+MathML, SVG, CSV, or JSON.
+    /// Export an expression or `.mathrix` / `.mathrixz` worksheet to LaTeX, Typst, Markdown, HTML+MathML, SVG, PNG, PDF, OBJ, STL, CSV, JSON, or Mathrixz.
     Export {
-        /// Mathematical expression or path to a `.mathrix` worksheet file.
+        /// Mathematical expression or path to a `.mathrix` / `.mathrixz` worksheet file.
         #[arg(allow_hyphen_values = true, value_parser = parse_cli_expr)]
         input: String,
-        /// Output format (`latex`, `typst`, `markdown`, `html`, `svg`, `csv`, `json`).
+        /// Output format (`latex`, `typst`, `markdown`, `html`, `svg`, `png`, `pdf`, `obj`, `stl`, `csv`, `json`, `mathrixz`).
         #[arg(long, value_enum, default_value_t = ExportFormatArg::Latex)]
         format: ExportFormatArg,
         /// Optional output file path (writes to stdout when omitted).
@@ -172,8 +174,13 @@ enum ExportFormatArg {
     Markdown,
     Html,
     Svg,
+    Png,
+    Pdf,
+    Obj,
+    Stl,
     Csv,
     Json,
+    Mathrixz,
 }
 
 impl From<ExportFormatArg> for ExportFormat {
@@ -184,8 +191,13 @@ impl From<ExportFormatArg> for ExportFormat {
             ExportFormatArg::Markdown => Self::Markdown,
             ExportFormatArg::Html => Self::HtmlMathMl,
             ExportFormatArg::Svg => Self::Svg,
+            ExportFormatArg::Png => Self::Png,
+            ExportFormatArg::Pdf => Self::Pdf,
+            ExportFormatArg::Obj => Self::Obj,
+            ExportFormatArg::Stl => Self::Stl,
             ExportFormatArg::Csv => Self::Csv,
             ExportFormatArg::Json => Self::Json,
+            ExportFormatArg::Mathrixz => Self::Mathrixz,
         }
     }
 }
@@ -347,8 +359,25 @@ fn run_eval(expr: String, common: &CommonArgs) -> i32 {
 }
 
 fn run_export(input: &str, format: ExportFormat, out: Option<&std::path::Path>) -> i32 {
+    use std::io::Write as _;
     let path = std::path::Path::new(input);
-    let rendered = if input.ends_with(".mathrix") || path.is_file() {
+    let rendered = if input.ends_with(".mathrixz") && path.is_file() {
+        let raw = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("export error: failed to read `{input}`: {e}");
+                return EXIT_SYNTAX_OR_DOMAIN;
+            }
+        };
+        let doc = match import_mathrixz(&raw) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("export error: invalid `.mathrixz` in `{input}`: {e}");
+                return EXIT_SYNTAX_OR_DOMAIN;
+            }
+        };
+        export_worksheet_bytes(&doc, format)
+    } else if input.ends_with(".mathrix") || path.is_file() {
         let raw = match std::fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
@@ -363,20 +392,21 @@ fn run_export(input: &str, format: ExportFormat, out: Option<&std::path::Path>) 
                 return EXIT_SYNTAX_OR_DOMAIN;
             }
         };
-        export_worksheet(&doc, format)
+        export_worksheet_bytes(&doc, format)
     } else {
-        export_expression(input, format)
+        export_expression_bytes(input, format)
     };
 
     match rendered {
-        Ok(content) => {
+        Ok(bytes) => {
             if let Some(target) = out {
-                if let Err(e) = std::fs::write(target, &content) {
+                if let Err(e) = std::fs::write(target, &bytes) {
                     eprintln!("export error: failed to write `{}`: {e}", target.display());
                     return EXIT_RUNTIME_LIMIT;
                 }
-            } else {
-                print!("{content}");
+            } else if let Err(e) = std::io::stdout().write_all(&bytes) {
+                eprintln!("export error: failed to write stdout: {e}");
+                return EXIT_RUNTIME_LIMIT;
             }
             0
         }

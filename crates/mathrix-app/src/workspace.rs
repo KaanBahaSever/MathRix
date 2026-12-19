@@ -2198,6 +2198,24 @@ impl MathrixWorkspace {
             },
             PaletteItem {
                 title: if is_tr {
+                    "Defteri 2D PNG görseli (.png) olarak dışa aktar".to_owned()
+                } else {
+                    "Export worksheet as 2D PNG image (.png)".to_owned()
+                },
+                hint: "PNG".to_owned(),
+                cmd: PaletteCmd::ExportWorksheetFile(ExportFormat::Png),
+            },
+            PaletteItem {
+                title: if is_tr {
+                    "Defteri Vektör PDF (.pdf) olarak dışa aktar".to_owned()
+                } else {
+                    "Export worksheet as Vector PDF (.pdf)".to_owned()
+                },
+                hint: "PDF".to_owned(),
+                cmd: PaletteCmd::ExportWorksheetFile(ExportFormat::Pdf),
+            },
+            PaletteItem {
+                title: if is_tr {
                     "Tema: Defter (Açık)".to_owned()
                 } else {
                     "Theme: Notebook (Light)".to_owned()
@@ -2352,29 +2370,51 @@ impl MathrixWorkspace {
     fn export_worksheet_to_file(&mut self, fmt: ExportFormat, cx: &mut Context<'_, Self>) {
         self.sync_active_plot_config(cx);
         let doc = self.to_worksheet_doc();
-        match export_worksheet(&doc, fmt) {
-            Ok(rendered) => {
-                let base = self
-                    .current_file
-                    .clone()
-                    .unwrap_or_else(default_worksheet_path);
-                let target = base.with_extension(fmt.extension());
-                let res = std::fs::write(&target, &rendered);
-                cx.write_to_clipboard(ClipboardItem::new_string(rendered));
-                self.status_banner = Some(match res {
-                    Ok(()) => {
-                        if self.lang == LangDto::Tr {
-                            format!("Dışa aktarıldı ve panoya kopyalandı: {}", target.display())
-                        } else {
-                            format!("Exported & copied to clipboard: {}", target.display())
-                        }
+        let base = self
+            .current_file
+            .clone()
+            .unwrap_or_else(default_worksheet_path);
+        let target = base.with_extension(fmt.extension());
+        match fmt {
+            ExportFormat::Png | ExportFormat::Pdf | ExportFormat::Mathrixz => {
+                match mathrix_export::export_worksheet_bytes(&doc, fmt) {
+                    Ok(bytes) => {
+                        let res = std::fs::write(&target, &bytes);
+                        self.status_banner = Some(match res {
+                            Ok(()) => {
+                                if self.lang == LangDto::Tr {
+                                    format!("Dışa aktarıldı: {}", target.display())
+                                } else {
+                                    format!("Exported: {}", target.display())
+                                }
+                            }
+                            Err(e) => format!("Export file write failed: {e}"),
+                        });
                     }
-                    Err(e) => format!("Clipboard copied (file write failed: {e})"),
-                });
+                    Err(err) => {
+                        self.status_banner = Some(format!("Export error: {err}"));
+                    }
+                }
             }
-            Err(err) => {
-                self.status_banner = Some(format!("Export error: {err}"));
-            }
+            _ => match export_worksheet(&doc, fmt) {
+                Ok(rendered) => {
+                    let res = std::fs::write(&target, &rendered);
+                    cx.write_to_clipboard(ClipboardItem::new_string(rendered));
+                    self.status_banner = Some(match res {
+                        Ok(()) => {
+                            if self.lang == LangDto::Tr {
+                                format!("Dışa aktarıldı ve panoya kopyalandı: {}", target.display())
+                            } else {
+                                format!("Exported & copied to clipboard: {}", target.display())
+                            }
+                        }
+                        Err(e) => format!("Clipboard copied (file write failed: {e})"),
+                    });
+                }
+                Err(err) => {
+                    self.status_banner = Some(format!("Export error: {err}"));
+                }
+            },
         }
         cx.notify();
     }
@@ -2711,8 +2751,8 @@ impl MathrixWorkspace {
                                     .items_center()
                                     .gap(px(2.0))
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_domain(cx)))
-                                    .child(segment_item("ℝ", is_real, &c))
-                                    .child(segment_item("ℂ", !is_real, &c)),
+                                    .child(math_segment_item("\u{211D}", is_real, &c))
+                                    .child(math_segment_item("\u{2102}", !is_real, &c)),
                             )
                             .child(div().w(px(1.0)).h(px(16.0)).bg(to_gpui(c.border)))
                             .child(
@@ -6091,6 +6131,24 @@ fn segment_item(label: &'static str, active: bool, c: &mathrix_theme::ThemeColor
         } else {
             gpui::FontWeight::MEDIUM
         })
+        .text_color(to_gpui(if active { c.chip_primary_text } else { c.muted }))
+        .child(label)
+}
+
+/// Domain toggle segment (`ℝ` / `ℂ`) rendered strictly in embedded `STIX Two Math` so true
+/// mathematical Blackboard Bold glyphs appear instead of OS sans-serif fallbacks.
+fn math_segment_item(
+    label: &'static str,
+    active: bool,
+    c: &mathrix_theme::ThemeColors,
+) -> gpui::Div {
+    div()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(6.0))
+        .bg(to_gpui(if active { c.chip_primary_bg } else { c.bg }))
+        .font_family(MATH_FONT_FAMILY)
+        .text_size(px(14.0))
         .text_color(to_gpui(if active { c.chip_primary_text } else { c.muted }))
         .child(label)
 }

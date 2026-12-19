@@ -66,11 +66,17 @@ pub struct MathMetrics {
 
 impl Default for MathMetrics {
     fn default() -> Self {
-        Self::default_tex()
+        Self::stix_two_math()
     }
 }
 
 impl MathMetrics {
+    /// Returns the real OpenType `MATH` table constants extracted from the embedded official
+    /// `STIXTwoMath-Regular.otf` font (cached once per process).
+    pub fn stix_two_math() -> Self {
+        crate::stix_font::StixMathFont::global().metrics()
+    }
+
     /// Clean `TeX` / STIX Two Math / Cambria Math standard typography ratios.
     pub const fn default_tex() -> Self {
         Self {
@@ -222,20 +228,17 @@ impl MathMetrics {
         Ok(m)
     }
 
-    /// Estimates the horizontal advance width (in pixels) of `text` at `font_size`, taking into
-    /// account Latin, Greek, digits, operators, thin spaces, and italic slight widening so glyph
-    /// runs never clip or overlap across Cambria Math / STIX Two Math.
+    /// Measures the exact horizontal advance width (in pixels) of `text` at `font_size` directly
+    /// from the embedded `STIXTwoMath-Regular.otf` font's `hmtx` and OpenType `MATH` italic
+    /// correction tables, guaranteeing zero overlap or clipping between adjacent runs.
     pub fn measure_text_width(&self, text: &str, font_size: f32, italic: bool) -> f32 {
         let fs = sanitize_font_size(font_size);
-        let mut ems = 0.0_f32;
-        for ch in text.chars() {
-            ems += char_advance_em(ch);
-        }
-        if italic && !text.is_empty() {
-            // Account for italic overhang so subsequent operators/delimiters never collide.
-            ems += 0.05;
-        }
-        ems * fs
+        let style = if italic {
+            crate::box_model::FontStyle::Italic
+        } else {
+            crate::box_model::FontStyle::Roman
+        };
+        crate::stix_font::StixMathFont::global().measure_text_px(text, fs, style)
     }
 
     /// Vertical ascender in pixels for a single glyph run at `font_size`.
@@ -258,29 +261,5 @@ pub(crate) fn sanitize_font_size(font_size: f32) -> f32 {
         font_size.clamp(6.0, 256.0)
     } else {
         20.0
-    }
-}
-
-/// Conservative per-character advance table (in `em` units) calibrated to Cambria Math / STIX Two
-/// Math metrics.
-fn char_advance_em(ch: char) -> f32 {
-    match ch {
-        '\u{2009}' => 0.18, // THIN SPACE (thousands grouping)
-        ' ' => 0.26,        // ASCII space
-        '.' | ',' | ':' | ';' | '!' | '\'' | '|' => 0.29,
-        'i' | 'l' | 'j' | 'I' => 0.34,
-        'f' | 'r' | 't' | '(' | ')' | '[' | ']' => 0.38,
-        '1' => 0.50,
-        '0'..='9' => 0.56,
-        'm' | 'w' | 'M' | 'W' => 0.84,
-        'A'..='Z' => 0.68,
-        'a'..='z' => 0.54,
-        '+' | '−' | '-' | '=' | '<' | '>' | '≤' | '≥' | '≠' | '≈' | '×' | 'Δ' | 'Σ' | 'Π' | 'Ω'
-        | 'Φ' | 'Θ' | 'Λ' => 0.72,
-        '·' => 0.32,
-        '∞' => 0.88,
-        'π' | 'θ' | 'φ' | 'α' | 'β' | 'γ' | 'δ' | 'λ' | 'μ' | 'ρ' | 'σ' | 'ω' => 0.60,
-        '°' | '₀'..='₉' => 0.42,
-        _ => 0.62,
     }
 }

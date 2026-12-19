@@ -20,6 +20,8 @@
 mod box_model;
 mod layout;
 mod metrics;
+pub mod raster;
+pub mod stix_font;
 
 pub use box_model::{ColorRole, DelimKind, FontStyle, LayoutItem, MathBox, MathStyle};
 pub use layout::{
@@ -27,6 +29,11 @@ pub use layout::{
     layout_equation_pair_with_role, to_svg, to_svg as layout_to_svg,
 };
 pub use metrics::{LayoutError, MathMetrics};
+pub use raster::{
+    RasterPalette, RasterResult, paint_math_box_onto_pixmap, render_math_box_pixmap,
+    render_math_box_png,
+};
+pub use stix_font::{PlacedGlyph, STIX_TWO_MATH_OTF, StixMathFont, VerticalConstruction};
 
 #[cfg(test)]
 mod tests {

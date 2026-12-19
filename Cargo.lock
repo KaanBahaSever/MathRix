@@ -2894,11 +2894,13 @@ name = "mathrix-editor"
 version = "0.1.0-alpha.0"
 dependencies = [
  "gpui",
+ "image",
  "mathrix-ir",
  "mathrix-mathlayout",
  "mathrix-num",
  "mathrix-syntax",
  "mathrix-theme",
+ "smallvec",
 ]
 
 [[package]]
@@ -2916,14 +2918,18 @@ dependencies = [
 name = "mathrix-export"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "flate2",
  "mathrix-eval-vm",
  "mathrix-ir",
  "mathrix-mathlayout",
+ "mathrix-num",
  "mathrix-proto",
  "mathrix-syntax",
  "serde",
  "serde_json",
  "thiserror",
+ "tiny-skia",
+ "ttf-parser",
 ]
 
 [[package]]
@@ -2956,6 +2962,7 @@ dependencies = [
  "mathrix-syntax",
  "proptest",
  "thiserror",
+ "tiny-skia",
  "ttf-parser",
 ]
 
@@ -3028,6 +3035,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "mathrix-registry"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-ir",
+ "mathrix-proto",
+ "mathrix-worker",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ mod theme_adapter;
 mod worker_bridge;
 mod workspace;
 
+use std::borrow::Cow;
 use std::process::ExitCode;
 
 use gpui::{
@@ -45,6 +46,17 @@ fn main() -> ExitCode {
         .map(std::path::PathBuf::from);
 
     application().run(move |cx: &mut App| {
+        // Register official embedded SIL OFL-1.1 fonts (Inter, STIX Two Math, JetBrains Mono)
+        // so UI, 2D formulas, ℝ/ℂ badges, and code inputs render identically across OSes.
+        let _ = cx.text_system().add_fonts(vec![
+            Cow::Borrowed(include_bytes!("../../../assets/fonts/Inter-Variable.ttf").as_slice()),
+            Cow::Borrowed(
+                include_bytes!("../../../assets/fonts/STIXTwoMath-Regular.otf").as_slice(),
+            ),
+            Cow::Borrowed(
+                include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf").as_slice(),
+            ),
+        ]);
         cx.set_global(AppTheme::default_theme());
         bind_input_keys(cx);
         bind_workspace_keys(cx);

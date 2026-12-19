@@ -16,8 +16,10 @@ workspace = true
 
 [dependencies]
 gpui.workspace = true
+image.workspace = true
 mathrix-ir.workspace = true
 mathrix-mathlayout.workspace = true
 mathrix-num.workspace = true
 mathrix-syntax.workspace = true
 mathrix-theme.workspace = true
+smallvec.workspace = true

@@ -17,6 +17,7 @@ workspace = true
 mathrix-ir.workspace = true
 mathrix-syntax.workspace = true
 thiserror.workspace = true
+tiny-skia.workspace = true
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
 
 [dev-dependencies]

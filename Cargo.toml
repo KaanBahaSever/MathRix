@@ -29,6 +29,7 @@ members = [
     "crates/mathrix-calculus",
     "crates/mathrix-nt",
     "crates/mathrix-solve",
+    "crates/mathrix-registry",
     "crates/mathrix-worker",
     "crates/mathrix-mcp",
     "crates/mathrix-cli",
@@ -105,6 +106,9 @@ serde_json = "1.0"
 postcard = { version = "1.1", features = ["use-std"] }
 clap = { version = "4.5", features = ["derive"] }
 toml = "0.8"
+tiny-skia = "0.12"
+flate2 = "1.1"
+image = { version = "0.25", default-features = false }
 unicode-ident = "1.0"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

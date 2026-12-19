@@ -1,0 +1,20 @@
+[package]
+name = "mathrix-registry"
+description = "Declarative OpSpec and PropSpec mathematical operation registry for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+mathrix-ir.workspace = true
+mathrix-proto.workspace = true
+mathrix-worker.workspace = true

@@ -4,29 +4,14 @@
 use gpui::{BoxShadow, Global, Hsla, hsla, point, px};
 use mathrix_theme::{HslaColor, ShadowSpec, Theme, ThemeSpec};
 
-/// Platform UI sans-serif font stack.
-#[cfg(windows)]
-pub(crate) const UI_FONT_FAMILY: &str = "Segoe UI";
-#[cfg(target_os = "macos")]
-pub(crate) const UI_FONT_FAMILY: &str = ".SystemUIFont";
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) const UI_FONT_FAMILY: &str = "sans-serif";
+/// Embedded official OFL-1.1 UI sans-serif font family (`Inter-Variable.ttf`).
+pub(crate) const UI_FONT_FAMILY: &str = "Inter";
 
-/// Platform Unicode math display font (`√`, `∫`, `π`, `θ`, `ℝ`, `ℂ`, `∅`, `∀`, `∈`, `≈`).
-#[cfg(windows)]
-pub(crate) const MATH_FONT_FAMILY: &str = "Cambria Math";
-#[cfg(target_os = "macos")]
+/// Embedded official OFL-1.1 Unicode mathematical display font (`STIXTwoMath-Regular.otf`).
 pub(crate) const MATH_FONT_FAMILY: &str = "STIX Two Math";
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) const MATH_FONT_FAMILY: &str = "serif";
 
-/// Platform monospace font for canonical expression input and code.
-#[cfg(windows)]
-pub(crate) const CODE_FONT_FAMILY: &str = "Consolas";
-#[cfg(target_os = "macos")]
-pub(crate) const CODE_FONT_FAMILY: &str = "Menlo";
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) const CODE_FONT_FAMILY: &str = "monospace";
+/// Embedded official OFL-1.1 monospace code font (`JetBrainsMono-Regular.ttf`).
+pub(crate) const CODE_FONT_FAMILY: &str = "JetBrains Mono";
 
 /// Converts a pure-data [`HslaColor`] from `mathrix-theme` into a GPUI [`Hsla`].
 #[inline]

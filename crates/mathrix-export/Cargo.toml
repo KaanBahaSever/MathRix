@@ -14,11 +14,15 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
+flate2.workspace = true
 mathrix-eval-vm.workspace = true
 mathrix-ir.workspace = true
 mathrix-mathlayout.workspace = true
+mathrix-num.workspace = true
 mathrix-proto.workspace = true
 mathrix-syntax.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tiny-skia.workspace = true
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
