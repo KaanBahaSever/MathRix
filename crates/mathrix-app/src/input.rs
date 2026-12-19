@@ -116,6 +116,7 @@ pub(crate) struct ExprInput {
     cached_visual_slots: Vec<Range<usize>>,
     last_math_origin: Option<Point<Pixels>>,
     scroll_x: f32,
+    text_size_px: f32,
 }
 
 impl EventEmitter<InputEvent> for ExprInput {}
@@ -146,6 +147,15 @@ impl ExprInput {
             cached_visual_slots: Vec::new(),
             last_math_origin: None,
             scroll_x: 0.0,
+            text_size_px: 14.0,
+        }
+    }
+
+    /// Sets the single-line text/placeholder font size in pixels (e.g. `12.5` for compact sidebars).
+    pub(crate) fn set_text_size(&mut self, size_px: f32, cx: &mut Context<'_, Self>) {
+        if size_px.is_finite() && size_px >= 10.0 {
+            self.text_size_px = size_px;
+            cx.notify();
         }
     }
 
@@ -1188,11 +1198,15 @@ impl Render for ExprInput {
             .border_color(border)
             .rounded(px(10.0))
             .overflow_hidden()
-            .px(px(14.0))
-            .py(px(9.0))
+            .px(px(if self.text_size_px <= 13.0 {
+                10.0
+            } else {
+                14.0
+            }))
+            .py(px(if self.text_size_px <= 13.0 { 7.5 } else { 9.0 }))
             .font_family(crate::theme_adapter::CODE_FONT_FAMILY)
-            .text_size(px(15.0))
-            .line_height(px(22.0))
+            .text_size(px(self.text_size_px))
+            .line_height(px((self.text_size_px * 1.45).round()))
             .text_color(self.palette.text)
             .child(InputTextElement { input: cx.entity() })
     }

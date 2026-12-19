@@ -50,7 +50,7 @@ tab_steps = "Steps"
 tab_certificate = "Certificate"
 
 [cell]
-input_placeholder = "Enter a mathematical expression, equation, or set..."
+input_placeholder = "Type math, e.g. sqrt(8)+2 or sin(x)..."
 fill_empty_slot = "Fill empty slot (Tab)"
 exact_badge = "= Exact Result"
 approx_prefix = "≈"

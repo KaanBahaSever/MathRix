@@ -50,7 +50,7 @@ tab_steps = "Adımlar"
 tab_certificate = "Sertifika"
 
 [cell]
-input_placeholder = "Bir matematik ifadesi, denklem veya küme yaz..."
+input_placeholder = "Matematik yazın, ör. sqrt(8)+2..."
 fill_empty_slot = "Boş kutuyu doldur (Tab)"
 exact_badge = "= Tam Sonuç"
 approx_prefix = "≈"

@@ -619,6 +619,12 @@ impl PlotView {
             let mut vp = PlotViewport::from_config(cfg);
             let aspect = self.canvas_aspect();
             if cfg.kind == SceneKind::DomainColoring {
+                if (vp.x_min - (-10.0)).abs() < 1e-6 && (vp.x_max - 10.0).abs() < 1e-6 {
+                    vp.x_min = -3.5;
+                    vp.x_max = 3.5;
+                    vp.y_min = -3.5;
+                    vp.y_max = 3.5;
+                }
                 fit_equal_aspect_viewport(&mut vp, aspect);
                 self.last_domain_aspect = aspect;
             } else {

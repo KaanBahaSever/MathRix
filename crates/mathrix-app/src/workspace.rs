@@ -264,12 +264,11 @@ impl GraphMode {
 
     const fn input_placeholder(self, is_tr: bool) -> &'static str {
         match (self, is_tr) {
-            (Self::Plot2D, true) => "Eğri ekle: sin(x), x^2 - 2, r = 1 + cos(theta)…",
-            (Self::Plot2D, false) => "Add curve: sin(x), x^2 - 2, r = 1 + cos(theta)…",
-            (Self::Plot3D, true) => "z = f(x,y) veya [cos(t), sin(t), t/3]…",
-            (Self::Plot3D, false) => "z = f(x,y) or [cos(t), sin(t), t/3]…",
-            (Self::Field, _) => "[y, -sin(x)], vec:[-y, x], [[1,0,4]], 17, 2, 2…",
-            (Self::Complex, _) => "f(z): (z^2 - 1)/(z^2 + 1), sin(z), exp(1/z)…",
+            (Self::Plot2D, true) => "sin(x) veya r = 1+cos(θ)",
+            (Self::Plot2D, false) => "sin(x) or r = 1+cos(θ)",
+            (Self::Plot3D, _) => "x^2 - y^2",
+            (Self::Field, _) => "[y, -sin(x)]",
+            (Self::Complex, _) => "(z^2 - 1)/(z^2 + 1)",
         }
     }
 
@@ -458,7 +457,7 @@ impl MathrixWorkspace {
         let placeholder = locale
             .get(
                 "cell.input_placeholder",
-                "Enter a mathematical expression, equation, or set...",
+                "Type math, e.g. sqrt(8)+2 or sin(x)...",
             )
             .to_owned();
         let init_decimal_mark = decimal_setting.resolved_mark(lang);
@@ -484,11 +483,13 @@ impl MathrixWorkspace {
         };
         let courses_input = cx.new(|cx| ExprInput::new(courses_placeholder, input_palette, cx));
         let graph_input = cx.new(|cx| {
-            ExprInput::new(
+            let mut inp = ExprInput::new(
                 GraphMode::Plot2D.input_placeholder(lang == LangDto::Tr),
                 input_palette,
                 cx,
-            )
+            );
+            inp.set_text_size(12.5, cx);
+            inp
         });
 
         let plot_theme = theme.clone();
@@ -1830,7 +1831,7 @@ impl MathrixWorkspace {
             .locale
             .get(
                 "cell.input_placeholder",
-                "Enter a mathematical expression, equation, or set...",
+                "Type math, e.g. sqrt(8)+2 or sin(x)...",
             )
             .to_owned();
         let pal_placeholder = self
@@ -6234,6 +6235,7 @@ impl MathrixWorkspace {
                             .h(px(48.0))
                             .flex_shrink_0()
                             .px(px(16.0))
+                            .rounded_t(px(theme.radii.panel - 1.0))
                             .border_b_1()
                             .border_color(to_gpui(c.border))
                             .bg(to_gpui(c.sidebar))
@@ -6373,6 +6375,7 @@ impl MathrixWorkspace {
                         div()
                             .px(px(18.0))
                             .py(px(12.0))
+                            .rounded_t(px(theme.radii.panel - 1.0))
                             .border_b_1()
                             .border_color(to_gpui(c.border))
                             .bg(to_gpui(c.sidebar))
@@ -6905,25 +6908,26 @@ fn segment_item(label: &'static str, active: bool, c: &mathrix_theme::ThemeColor
         .child(label)
 }
 
-/// Domain toggle segment (`ℝ` / `ℂ`) rendered strictly in embedded `STIX Two Math` so true
-/// mathematical Blackboard Bold glyphs appear on the exact optical centerline of `Deg | Rad`.
+/// Domain toggle segment (`ℝ` / `ℂ`) rendered strictly in embedded `STIX Two Math` with equal
+/// 30×24 px hit boxes and crisp high-contrast ink so both `ℝ` and `ℂ` sit dead-center on the
+/// optical centerline of `Deg | Rad`.
 fn math_segment_item(
     label: &'static str,
     active: bool,
     c: &mathrix_theme::ThemeColors,
 ) -> gpui::Div {
     div()
+        .w(px(30.0))
         .h(px(24.0))
-        .px(px(8.0))
         .rounded(px(6.0))
         .bg(to_gpui(if active { c.chip_primary_bg } else { c.bg }))
         .flex()
         .items_center()
         .justify_center()
         .font_family(MATH_FONT_FAMILY)
-        .text_size(px(14.0))
-        .line_height(px(14.0))
-        .text_color(to_gpui(if active { c.chip_primary_text } else { c.muted }))
+        .text_size(px(16.0))
+        .line_height(px(16.0))
+        .text_color(to_gpui(if active { c.chip_primary_text } else { c.text }))
         .child(label)
 }
 
@@ -7331,7 +7335,15 @@ mod tests {
             GraphMode::Plot3D.sidebar_title(3, false),
             "3D Surfaces & Curves"
         );
-        assert!(GraphMode::Field.input_placeholder(false).contains("vec:"));
-        assert!(GraphMode::Complex.input_placeholder(false).contains("f(z)"));
+        assert_eq!(
+            GraphMode::Plot2D.input_placeholder(false),
+            "sin(x) or r = 1+cos(θ)"
+        );
+        assert_eq!(GraphMode::Plot3D.input_placeholder(false), "x^2 - y^2");
+        assert_eq!(GraphMode::Field.input_placeholder(false), "[y, -sin(x)]");
+        assert_eq!(
+            GraphMode::Complex.input_placeholder(false),
+            "(z^2 - 1)/(z^2 + 1)"
+        );
     }
 }

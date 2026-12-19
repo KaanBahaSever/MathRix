@@ -781,16 +781,16 @@ impl LayoutCtx<'_> {
         let idx_box = index.map(|idx| self.layout_node(idx, MathStyle::ScriptScript, 0, depth));
         let idx_kern_x = idx_box
             .as_ref()
-            .map_or(0.0, |ib| (ib.width - hook_w * 0.36).max(0.0) + fs * 0.04);
+            .map_or(0.0, |ib| (ib.width - hook_w * 0.22).max(0.0) + fs * 0.14);
 
         let base_ascent = overbar_y_above_base + extra_asc;
         let base_descent =
             (rad_box.descent + fs * 0.05).max(actual_rad_h - overbar_y_above_base + fs * 0.04);
 
         // If the optional root index rises taller than the overbar, raise total ascent cleanly.
-        let idx_raise_from_bottom = (base_ascent + base_descent) * 0.56;
+        let idx_raise_from_bottom = (base_ascent + base_descent) * 0.62;
         let idx_top_above_base = idx_box.as_ref().map_or(0.0, |ib| {
-            (idx_raise_from_bottom - base_descent) + ib.height() + fs * 0.04
+            (idx_raise_from_bottom - base_descent) + ib.height() + fs * 0.06
         });
         let ascent = base_ascent.max(idx_top_above_base);
         let descent = base_descent;
@@ -820,8 +820,8 @@ impl LayoutCtx<'_> {
         );
 
         if let Some(ib) = idx_box {
-            let ix = (hook_left + hook_w * 0.32 - ib.width).max(0.0);
-            let iy = (mid_y - ib.height() - fs * 0.08).max(0.0);
+            let ix = (hook_left + hook_w * 0.20 - ib.width - fs * 0.04).max(0.0);
+            let iy = (mid_y - ib.height() - fs * 0.16).max(0.0);
             for mut it in ib.items {
                 it.translate(ix, iy);
                 items.push(it);
