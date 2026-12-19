@@ -1,5 +1,6 @@
-# Rust / Cargo build outputs
+# Rust / Cargo build outputs & local release bundles
 /target/
+/dist/
 **/*.rs.bk
 
 # IDE / Editor artifacts
