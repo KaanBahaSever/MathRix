@@ -34,7 +34,9 @@ use mathrix_editor::{
 };
 use mathrix_export::{ExportFormat, export_expression, export_worksheet};
 use mathrix_ir::{AngleMode, DomainMode};
-use mathrix_mathlayout::{ColorRole, LayoutItem, MathMetrics, layout_dnode_with_role};
+use mathrix_mathlayout::{
+    ColorRole, LayoutItem, MathMetrics, attach_source_spans, layout_dnode_with_role,
+};
 use mathrix_mcp::{LiveGateConfig, LiveServer, default_live_endpoint, generate_session_token};
 use mathrix_plot::{PlotLabels, PlotSeriesSpec, PlotView, PlotViewEvent, RootMarker};
 use mathrix_proto::{
@@ -2070,10 +2072,9 @@ impl MathrixWorkspace {
         }
 
         let mark = self.decimal_setting.resolved_mark(self.lang);
-        let cfg = ParseConfig { decimal: mark };
-        let parsed = parse(&trimmed, &cfg);
-        let classification = classify(&parsed.ast);
         let canonical = normalize_input_to_dot(&trimmed, mark);
+        let parsed = parse(&canonical, &ParseConfig::default());
+        let classification = classify(&parsed.ast);
 
         let cell_id = self.next_cell_id;
         self.next_cell_id += 1;
@@ -3727,13 +3728,10 @@ impl MathrixWorkspace {
                     )
                     // Preserved immutable user expression rendered as real 2D math (with clean code fallback)
                     .child({
-                        let input_cfg = ParseConfig {
-                            decimal: self.decimal_setting.resolved_mark(self.lang),
-                        };
-                        let input_box = if cell.input_raw.len() <= 240 {
+                        let input_box = if cell.input_canonical.len() <= 240 {
                             self.math_cache.borrow_mut().layout_code(
-                                &cell.input_raw,
-                                &input_cfg,
+                                &cell.input_canonical,
+                                &ParseConfig::default(),
                                 21.0,
                                 ColorRole::Ink,
                             )
@@ -5248,20 +5246,21 @@ impl MathrixWorkspace {
         let mark = self.decimal_setting.resolved_mark(self.lang);
 
         // Compute live interactive 2D MathBox + clickable `□` slot hit targets for the top tier.
+        // Normalize comma-decimal input to canonical dot-decimal (1-byte-for-1-byte, preserving
+        // exact UTF-8 byte offsets for `□` slots & cursor!) so keypad templates like
+        // `integrate(□, x)`, `limit(□, x, □)`, `[[□, □], [□, □]]` render full 2D math in Turkish
+        // `Auto (,)` mode as well as English `.` mode!
         let preview_state = if !raw_text.trim().is_empty() && raw_text.len() <= 320 {
-            let cfg = ParseConfig { decimal: mark };
-            let parsed = parse(&raw_text, &cfg);
+            let normalized = normalize_input_to_dot(&raw_text, mark);
+            let parsed = parse(&normalized, &ParseConfig::default());
             if parsed.ast.has_errors() {
                 None
             } else {
                 let dnode = surface_ast_to_dnode(&parsed.ast);
                 let metrics = MathMetrics::stix_two_math();
-                let mbox = Arc::new(layout_dnode_with_role(
-                    &dnode,
-                    22.0,
-                    &metrics,
-                    ColorRole::Ink,
-                ));
+                let mut raw_box = layout_dnode_with_role(&dnode, 22.0, &metrics, ColorRole::Ink);
+                attach_source_spans(&parsed.ast, &mut raw_box);
+                let mbox = Arc::new(raw_box);
                 let text_slots: Vec<std::ops::Range<usize>> = raw_text
                     .match_indices(SLOT_PLACEHOLDER)
                     .map(|(idx, _)| idx..idx + SLOT_PLACEHOLDER.len())
@@ -5327,9 +5326,9 @@ impl MathrixWorkspace {
                         div()
                             .id("input-2d-preview-scroll")
                             .w_full()
-                            .min_h(px(48.0))
-                            .max_h(px(116.0))
-                            .overflow_x_scroll()
+                            .min_h(px(52.0))
+                            .max_h(px(164.0))
+                            .overflow_scroll()
                             .px(px(16.0))
                             .py(px(8.0))
                             .bg(to_gpui(c.step_bg.with_alpha(0.55)))
@@ -5364,9 +5363,19 @@ impl MathrixWorkspace {
                                                         ),
                                                         &preview_theme,
                                                         active_slot,
-                                                        None,
-                                                        None,
-                                                        false,
+                                                        if active_slot.is_none() && input_focused {
+                                                            Some(sel_range.end)
+                                                        } else {
+                                                            None
+                                                        },
+                                                        if active_slot.is_none()
+                                                            && !sel_range.is_empty()
+                                                        {
+                                                            Some((sel_range.start, sel_range.end))
+                                                        } else {
+                                                            None
+                                                        },
+                                                        input_focused && active_slot.is_none(),
                                                         window,
                                                         cx,
                                                     );
@@ -7845,7 +7854,7 @@ fn extract_polar_rhs(canonical: &str) -> Option<String> {
 
 /// Converts linear comma-decimal input (`1,5` + `;` arg separator) into canonical dot-decimal
 /// MathRix syntax for the isolated worker (ADR-0008).
-fn normalize_input_to_dot(input: &str, mark: DecimalMark) -> String {
+pub(crate) fn normalize_input_to_dot(input: &str, mark: DecimalMark) -> String {
     if mark == DecimalMark::Dot {
         return input.to_owned();
     }
@@ -7933,6 +7942,38 @@ mod tests {
             normalize_input_to_dot("1.5 + 2.5", DecimalMark::Dot),
             "1.5 + 2.5"
         );
+        // Turkish `Auto (,)` mode MUST parse all multi-argument keypad templates cleanly into 2D MathBoxes!
+        for tpl in [
+            "integrate(□, x)",
+            "integrate(□, x, □, □)",
+            "limit(□, x, □)",
+            "limit(□, x, □, \"+\")",
+            "limit(□, x, □, \"-\")",
+            "[[□, □], [□, □]]",
+            "[[□, □, □], [□, □, □], [□, □, □]]",
+            "diff(□, x)",
+            "comb(□, □)",
+            "1,5 + integrate(cos(x), x)",
+        ] {
+            let norm = normalize_input_to_dot(tpl, DecimalMark::Comma);
+            assert_eq!(
+                norm.len(),
+                tpl.len(),
+                "byte offsets must stay 1-to-1 for {tpl}"
+            );
+            let parsed = parse(&norm, &ParseConfig::default());
+            assert!(
+                !parsed.ast.has_errors(),
+                "Turkish Comma-mode preview failed to parse keypad template `{tpl}` (norm: `{norm}`)"
+            );
+            let dnode = surface_ast_to_dnode(&parsed.ast);
+            let mbox =
+                layout_dnode_with_role(&dnode, 22.0, &MathMetrics::stix_two_math(), ColorRole::Ink);
+            assert!(
+                mbox.width > 0.0 && mbox.height() > 0.0,
+                "empty 2D box for {tpl}"
+            );
+        }
     }
 
     #[test]

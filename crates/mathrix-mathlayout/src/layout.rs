@@ -1567,10 +1567,14 @@ fn is_roman_operator_name(name: &str) -> bool {
 
 fn limit_dir_glyph(node: &DNode) -> Option<&'static str> {
     match node {
-        DNode::Sym(s) if matches!(s.to_ascii_lowercase().as_str(), "plus" | "right" | "+") => {
+        DNode::Sym(s) | DNode::Str(s)
+            if matches!(s.to_ascii_lowercase().as_str(), "plus" | "right" | "+") =>
+        {
             Some("+")
         }
-        DNode::Sym(s) if matches!(s.to_ascii_lowercase().as_str(), "minus" | "left" | "-") => {
+        DNode::Sym(s) | DNode::Str(s)
+            if matches!(s.to_ascii_lowercase().as_str(), "minus" | "left" | "-") =>
+        {
             Some("−")
         }
         DNode::Int(i) if i.is_positive() => Some("+"),

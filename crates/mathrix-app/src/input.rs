@@ -258,10 +258,9 @@ impl ExprInput {
             return self.cached_2d_box.clone();
         }
 
-        let cfg = ParseConfig {
-            decimal: self.decimal_mark,
-        };
-        let parsed = parse(self.content.as_ref(), &cfg);
+        let normalized =
+            crate::workspace::normalize_input_to_dot(self.content.as_ref(), self.decimal_mark);
+        let parsed = parse(&normalized, &ParseConfig::default());
         let (mbox, visual_slots) = if parsed.ast.has_errors() {
             (None, Vec::new())
         } else {
@@ -1519,12 +1518,8 @@ pub(crate) fn find_next_arg_span(
     decimal_mark: DecimalMark,
     reverse: bool,
 ) -> Option<Range<usize>> {
-    let parsed = parse(
-        text,
-        &ParseConfig {
-            decimal: decimal_mark,
-        },
-    );
+    let normalized = crate::workspace::normalize_input_to_dot(text, decimal_mark);
+    let parsed = parse(&normalized, &ParseConfig::default());
     if parsed.ast.has_errors() {
         return None;
     }
