@@ -246,6 +246,7 @@ level_engineer = "Mühendis"
 "int.definite_ftc" = "Newton–Leibniz (Analizin Temel Teoremi) uygula: F(b) − F(a)."
 "int.improper_limit" = "Genelleştirilmiş integrali sınır noktalarında sembolik limit alarak hesapla."
 "int.pole_divergent" = "İntegral aralığı içinde kutup/tekillik saptandı; integral ıraksar."
+"int.rubi_ph2" = "Derleme-zamanı Rubi Faz 2 indirgeme veya cebirsel/trigonometrik ters türev kuralını uygula."
 
 [courses]
 dept_foundations_algebra = "Temeller ve Cebir"

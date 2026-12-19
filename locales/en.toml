@@ -246,6 +246,7 @@ level_engineer = "Engineer"
 "int.definite_ftc" = "Apply the Fundamental Theorem of Calculus: F(b) − F(a)."
 "int.improper_limit" = "Evaluate the improper integral by taking symbolic limits at the boundary."
 "int.pole_divergent" = "Interior pole/singularity detected in the integration interval; the integral diverges."
+"int.rubi_ph2" = "Apply compile-time Rubi Phase 2 reduction or algebraic/trigonometric antiderivative rule."
 
 [courses]
 dept_foundations_algebra = "Foundations & Algebra"

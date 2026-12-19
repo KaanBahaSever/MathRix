@@ -1,0 +1,27 @@
+[package]
+name = "mathrix-lean"
+description = "Reusable pure-Rust Lean 4 theorem emitter and external Lean 4 LSP JSON-RPC client for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-ir.workspace = true
+mathrix-num.workspace = true
+mathrix-syntax.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[[test]]
+name = "lsp_e2e"
+harness = false

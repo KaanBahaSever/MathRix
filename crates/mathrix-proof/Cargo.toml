@@ -1,0 +1,27 @@
+[package]
+name = "mathrix-proof"
+description = "Three-valued mathematical decision engine (Layer 1) and interactive line-by-line proof notebook checker (Layer 2) for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-calculus.workspace = true
+mathrix-ir.workspace = true
+mathrix-num.workspace = true
+mathrix-rules.workspace = true
+mathrix-simplify.workspace = true
+mathrix-steps.workspace = true
+mathrix-structures.workspace = true
+mathrix-syntax.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true

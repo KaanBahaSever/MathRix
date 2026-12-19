@@ -1,0 +1,27 @@
+[package]
+name = "mathrix-stats"
+description = "Descriptive statistics, OLS regression, probability distributions & hypothesis tests, exact rational Markov chains & queues, convex analysis, and CFL-checked 1D/2D PDE solvers for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-calculus.workspace = true
+mathrix-eval-vm.workspace = true
+mathrix-ir.workspace = true
+mathrix-linalg.workspace = true
+mathrix-num.workspace = true
+mathrix-rules.workspace = true
+mathrix-simplify.workspace = true
+mathrix-steps.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true

@@ -22,6 +22,8 @@ members = [
     "crates/mathrix-units",
     "crates/mathrix-plot",
     "crates/mathrix-gpu",
+    "crates/mathrix-geom",
+    "crates/mathrix-lean",
     "crates/mathrix-editor",
     "crates/mathrix-steps",
     "crates/mathrix-rules",
@@ -33,6 +35,9 @@ members = [
     "crates/mathrix-eval",
     "crates/mathrix-numeric",
     "crates/mathrix-scenes",
+    "crates/mathrix-structures",
+    "crates/mathrix-proof",
+    "crates/mathrix-stats",
     "crates/mathrix-registry",
     "crates/mathrix-worker",
     "crates/mathrix-mcp",
@@ -88,6 +93,8 @@ mathrix-ode = { version = "0.1.0-alpha.0", path = "crates/mathrix-ode" }
 mathrix-units = { version = "0.1.0-alpha.0", path = "crates/mathrix-units" }
 mathrix-plot = { version = "0.1.0-alpha.0", path = "crates/mathrix-plot" }
 mathrix-gpu = { version = "0.1.0-alpha.0", path = "crates/mathrix-gpu" }
+mathrix-geom = { version = "0.1.0-alpha.0", path = "crates/mathrix-geom" }
+mathrix-lean = { version = "0.1.0-alpha.0", path = "crates/mathrix-lean" }
 mathrix-editor = { version = "0.1.0-alpha.0", path = "crates/mathrix-editor" }
 mathrix-steps = { version = "0.1.0-alpha.0", path = "crates/mathrix-steps" }
 mathrix-rules = { version = "0.1.0-alpha.0", path = "crates/mathrix-rules" }
@@ -99,6 +106,9 @@ mathrix-solve = { version = "0.1.0-alpha.0", path = "crates/mathrix-solve" }
 mathrix-eval = { version = "0.1.0-alpha.0", path = "crates/mathrix-eval" }
 mathrix-numeric = { version = "0.1.0-alpha.0", path = "crates/mathrix-numeric" }
 mathrix-scenes = { version = "0.1.0-alpha.0", path = "crates/mathrix-scenes" }
+mathrix-structures = { version = "0.1.0-alpha.0", path = "crates/mathrix-structures" }
+mathrix-proof = { version = "0.1.0-alpha.0", path = "crates/mathrix-proof" }
+mathrix-stats = { version = "0.1.0-alpha.0", path = "crates/mathrix-stats" }
 mathrix-worker = { version = "0.1.0-alpha.0", path = "crates/mathrix-worker" }
 mathrix-mcp = { version = "0.1.0-alpha.0", path = "crates/mathrix-mcp" }
 

@@ -75,8 +75,8 @@ mathrix/
     ├── mathrix-units/                 # [rocket] Pure-Rust 7-dim SI units, compound parser & affine °C/°F/K (Sprint 8)
     ├── mathrix-plot/                  # [rocket] gpui-plot drawing primitives (2D/3D, TimeSeriesStream)
     ├── mathrix-gpu/                   # [rocket] wgpu compute: VRAM raster, df64 GEMM, Monte Carlo
-    ├── mathrix-geom/                  # (v0.6+) Constraint geometry solver (LM/DogLeg + faer)
-    ├── mathrix-lean/                  # (v0.6+) External Lean 4 LSP client & emitter
+    ├── mathrix-geom/                  # [14th MIT wall] Constraint geometry solver (analytic LM) & triangle solver (Sprint 13)
+    ├── mathrix-lean/                  # [15th MIT wall] External Lean 4 LSP JSON-RPC client & theorem emitter (Sprint 13)
     ├── mathrix-proto/                 # MXP1 binary framing + JSON 1.0 DTOs + 20-variant SceneKind
     │
     ├── # --- APPLICATION, CAS, STRUCTURES/PROOF & FRONTENDS (GPL-3.0-or-later) ---
@@ -97,8 +97,9 @@ mathrix/
     ├── mathrix-ops-numeric/           # Numerical Analysis (iter tables), LP (Simplex/B&B), Convex, Finance
     ├── mathrix-ops-geometry/          # Analytic & Differential Geometry (Frenet, I/II forms, isometry)
     ├── mathrix-eval/                  # Exact/decimal pipeline, 3-valued zero test, verify, libloading
-    ├── mathrix-structures/            # Finite structures (bitset/atom), 1D Tarski RealSet/Lebesgue, Borel
-    ├── mathrix-proof/                 # Verdict (Proven/Refuted/Unknown), certificates, proof notebook
+    ├── mathrix-structures/            # Finite structures (bitset/atom), 1D Tarski RealSet/Lebesgue, Borel (Sprint 13)
+    ├── mathrix-proof/                 # Verdict (Proven/Refuted/Unknown), certificates, proof notebook L1/L2 (Sprint 13)
+    ├── mathrix-stats/                 # Descriptive stats, distributions, tests, exact Q Markov/queues, convex, PDEs (Sprint 13)
     ├── mathrix-editor/                # GPUI MathView + interactive MathEditor (IME, undo, code sync)
     ├── mathrix-scenes/                # Course scene composition (20 SceneKind implementations)
     ├── mathrix-engine/                # Job API, SessionLog, HardwarePlanner coordination

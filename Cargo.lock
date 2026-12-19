@@ -2944,6 +2944,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathrix-geom"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-ir",
+ "mathrix-num",
+ "thiserror",
+]
+
+[[package]]
 name = "mathrix-gpu"
 version = "0.1.0-alpha.0"
 dependencies = [
@@ -2962,6 +2971,18 @@ dependencies = [
  "mathrix-num",
  "proptest",
  "rustc-hash 2.1.5",
+ "thiserror",
+]
+
+[[package]]
+name = "mathrix-lean"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-ir",
+ "mathrix-num",
+ "mathrix-syntax",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -2993,7 +3014,13 @@ dependencies = [
 name = "mathrix-mcp"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "mathrix-ir",
+ "mathrix-lean",
+ "mathrix-num",
+ "mathrix-proof",
  "mathrix-proto",
+ "mathrix-structures",
+ "mathrix-units",
  "mathrix-worker",
  "serde",
  "serde_json",
@@ -3066,6 +3093,22 @@ dependencies = [
  "mathrix-syntax",
  "mathrix-theme",
  "smallvec",
+]
+
+[[package]]
+name = "mathrix-proof"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-calculus",
+ "mathrix-ir",
+ "mathrix-num",
+ "mathrix-rules",
+ "mathrix-simplify",
+ "mathrix-steps",
+ "mathrix-structures",
+ "mathrix-syntax",
+ "rustc-hash 2.1.5",
+ "thiserror",
 ]
 
 [[package]]
@@ -3142,6 +3185,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathrix-stats"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-calculus",
+ "mathrix-eval-vm",
+ "mathrix-ir",
+ "mathrix-linalg",
+ "mathrix-num",
+ "mathrix-rules",
+ "mathrix-simplify",
+ "mathrix-steps",
+ "rustc-hash 2.1.5",
+ "thiserror",
+]
+
+[[package]]
 name = "mathrix-steps"
 version = "0.1.0-alpha.0"
 dependencies = [
@@ -3149,6 +3208,16 @@ dependencies = [
  "mathrix-proto",
  "smallvec",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "mathrix-structures"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-ir",
+ "mathrix-num",
+ "rustc-hash 2.1.5",
+ "thiserror",
 ]
 
 [[package]]
@@ -3186,19 +3255,24 @@ dependencies = [
  "mathrix-calculus",
  "mathrix-eval",
  "mathrix-eval-vm",
+ "mathrix-geom",
  "mathrix-gpu",
  "mathrix-ir",
+ "mathrix-lean",
  "mathrix-linalg",
  "mathrix-nt",
  "mathrix-num",
  "mathrix-numeric",
  "mathrix-ode",
+ "mathrix-proof",
  "mathrix-proto",
  "mathrix-rules",
  "mathrix-scenes",
  "mathrix-simplify",
  "mathrix-solve",
+ "mathrix-stats",
  "mathrix-steps",
+ "mathrix-structures",
  "mathrix-syntax",
  "mathrix-units",
  "rustc-hash 2.1.5",

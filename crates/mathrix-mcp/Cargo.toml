@@ -35,7 +35,13 @@ cast_precision_loss = "allow"
 cast_possible_wrap = "allow"
 
 [dependencies]
+mathrix-ir.workspace = true
+mathrix-lean.workspace = true
+mathrix-num.workspace = true
+mathrix-proof.workspace = true
 mathrix-proto.workspace = true
+mathrix-structures.workspace = true
+mathrix-units.workspace = true
 mathrix-worker.workspace = true
 serde.workspace = true
 serde_json.workspace = true

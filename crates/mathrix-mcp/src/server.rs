@@ -13,11 +13,17 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use mathrix_ir::{AngleMode, CancelToken, DomainMode, EvalContext};
+use mathrix_lean::{LeanVerdict, emit_lean4_from_claim, verify_lean4_source};
+use mathrix_num::Rational;
+use mathrix_proof::{Verdict, decide, proof_check};
 use mathrix_proto::{
     AngleDto, DomainDto, ErrorDto, ErrorKind, EvalOpts, ExternalEnvelope, GoalDto,
     LIVE_PROTOCOL_VERSION, LangDto, LiveAction, LiveRequest, PlotConfigDto, RequestBody, SceneKind,
     SessionLogDto, StepLevelDto,
 };
+use mathrix_structures::{MeasureValue, parse_real_set, set_classify};
+use mathrix_units::convert_rational;
 use mathrix_worker::{Limits, Supervisor, WorkerKind};
 use serde_json::{Value, json};
 
@@ -293,6 +299,10 @@ impl McpServer {
             "mathrix_verify" => self.tool_verify(&args),
             "mathrix_session" => self.tool_session(&args),
             "mathrix_live_canvas" => self.tool_live_canvas(&args),
+            "mathrix_units" => tool_units(&args),
+            "mathrix_numeric" => self.tool_numeric(&args),
+            "mathrix_decide" => tool_decide(&args),
+            "mathrix_measure" => tool_measure(&args),
             unknown => (
                 json!({
                     "schema_version": mathrix_proto::SCHEMA_VERSION,
@@ -523,6 +533,23 @@ impl McpServer {
                 );
             }
         };
+        let kind = args.get("kind").and_then(Value::as_str).unwrap_or("equiv");
+        match kind {
+            "proof" => return tool_verify_proof(args, &opts),
+            "lean" => return tool_verify_lean(args),
+            "equiv" => {}
+            other => {
+                return envelope_error_value(
+                    "verify",
+                    opts.domain,
+                    opts.angle,
+                    ErrorKind::Syntax,
+                    &format!(
+                        "unsupported verify `kind` `{other}` (expected `equiv`, `proof`, or `lean`)"
+                    ),
+                );
+            }
+        }
         let pair = if let (Some(l), Some(r)) = (
             args.get("lhs").and_then(Value::as_str),
             args.get("rhs").and_then(Value::as_str),
@@ -768,6 +795,76 @@ impl McpServer {
         }
     }
 
+    fn tool_numeric(&mut self, args: &Value) -> (Value, bool) {
+        let opts = match parse_eval_opts(args) {
+            Ok(o) => o,
+            Err(msg) => {
+                return envelope_error_value(
+                    "numeric",
+                    DomainDto::Real,
+                    AngleDto::Rad,
+                    ErrorKind::Syntax,
+                    &msg,
+                );
+            }
+        };
+        let expr_str = if let Some(raw) = args.get("expr").and_then(Value::as_str) {
+            raw.to_owned()
+        } else if let Some(op) = args.get("op").and_then(Value::as_str) {
+            let op_clean = op.trim();
+            if op_clean.is_empty()
+                || !op_clean
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return envelope_error_value(
+                    "numeric",
+                    opts.domain,
+                    opts.angle,
+                    ErrorKind::Syntax,
+                    "`op` must be a valid MathRix function identifier",
+                );
+            }
+            let rendered_args: Vec<String> = args
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!("{op_clean}({})", rendered_args.join(", "))
+        } else {
+            return envelope_error_value(
+                "numeric",
+                opts.domain,
+                opts.angle,
+                ErrorKind::Syntax,
+                "mathrix_numeric requires either `expr` or `op` (+ optional `args` array)",
+            );
+        };
+        let session_id = args.get("session_id").and_then(Value::as_str);
+        let sup = match self.ensure_worker_with_session(session_id) {
+            Ok(s) => s,
+            Err(err) => {
+                let env = ExternalEnvelope::from_error("numeric", opts.domain, opts.angle, err);
+                return (serde_json::to_value(env).unwrap_or(Value::Null), true);
+            }
+        };
+        let resp = sup.run(
+            RequestBody::Eval {
+                input: expr_str,
+                opts: opts.clone(),
+            },
+            None,
+        );
+        envelope_from_worker("numeric", &opts, resp.result)
+    }
+
     fn tool_live_canvas(&self, args: &Value) -> (Value, bool) {
         let Some(action_str) = args.get("action").and_then(Value::as_str) else {
             return (
@@ -848,12 +945,19 @@ impl McpServer {
                     Some(v) => match v.as_str() {
                         Some("curve_2d" | "Curve2D") => SceneKind::Curve2D,
                         Some("polar_2d" | "Polar2D") => SceneKind::Polar2D,
+                        Some("surface_3d" | "Surface3D") => SceneKind::Surface3D,
+                        Some("frenet_3d" | "Frenet3D") => SceneKind::Frenet3D,
+                        Some("vector_field" | "VectorField") => SceneKind::VectorField,
+                        Some("phase_portrait" | "PhasePortrait") => SceneKind::PhasePortrait,
+                        Some("domain_coloring" | "DomainColoring") => SceneKind::DomainColoring,
+                        Some("lp_polytope" | "LpPolytope") => SceneKind::LpPolytope,
+                        Some("modular_ec" | "ModularEC") => SceneKind::ModularEC,
                         Some(other) => {
                             return (
                                 json!({
                                     "ok": false,
                                     "applied": false,
-                                    "error": format!("unsupported `scene_kind` `{other}` (expected `curve_2d` or `polar_2d`)")
+                                    "error": format!("unsupported `scene_kind` `{other}`")
                                 }),
                                 true,
                             );
@@ -978,7 +1082,10 @@ fn parse_eval_opts(args: &Value) -> Result<EvalOpts, String> {
             d.clamp(1, 10_000) as u32
         }
     };
-    let steps = match args.get("steps") {
+    let steps_val = args
+        .get("steps_level")
+        .or_else(|| args.get("steps").filter(|v| !v.is_array()));
+    let steps = match steps_val {
         None | Some(Value::Null) => StepLevelDto::None,
         Some(v) => match v.as_str() {
             Some("none") => StepLevelDto::None,
@@ -1136,15 +1243,19 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "mathrix_verify",
-            "description": "Three-valued zero-hallucination mathematical verification (proven | refuted | unknown) with deterministic counterexamples.",
+            "description": "Three-valued zero-hallucination mathematical verification: algebraic equivalence (`kind='equiv'`), interactive Layer 2 proof notebook checking (`kind='proof'` with `steps`), or external Lean 4 LSP verification (`kind='lean'`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "kind": { "type": "string", "enum": ["equiv", "proof", "lean"], "default": "equiv" },
                     "lhs": { "type": "string" },
                     "rhs": { "type": "string" },
-                    "claim": { "type": "string", "description": "Alternative single-string equality claim 'lhs == rhs'." },
+                    "claim": { "type": "string", "description": "Single-string claim ('lhs == rhs', inequality, or Lean claim)." },
+                    "steps": { "type": "array", "items": { "type": "string" }, "description": "Line-by-line proof steps when kind='proof'." },
+                    "source": { "type": "string", "description": "Raw Lean 4 source when kind='lean'." },
+                    "name": { "type": "string", "description": "Optional theorem name when kind='lean'." },
                     "digits": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 20 },
-                    "steps": { "type": "string", "enum": ["none", "student", "standard", "engineer"], "default": "none" },
+                    "steps_level": { "type": "string", "enum": ["none", "student", "standard", "engineer"], "default": "none" },
                     "domain": { "type": "string", "enum": ["real", "complex"], "default": "real" },
                     "angle_unit": { "type": "string", "enum": ["rad", "deg"], "default": "rad" },
                     "lang": { "type": "string", "enum": ["en", "tr"], "default": "en" },
@@ -1169,13 +1280,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "mathrix_live_canvas",
-            "description": "Interact with an open opt-in MathRix GPUI window configured via --live-pipe / MATHRIX_LIVE_PIPE with a 256-bit user session token (read_worksheet, append_cell tagged [AI], or render_plot_scene for Curve2D/Polar2D). Never modifies or deletes user cells.",
+            "description": "Interact with an open opt-in MathRix GPUI window configured via --live-pipe / MATHRIX_LIVE_PIPE with a 256-bit user session token (read_worksheet, append_cell tagged [AI], or render_plot_scene). Never modifies or deletes user cells.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["read_worksheet", "append_cell", "render_plot_scene"] },
                     "input_code": { "type": "string" },
-                    "scene_kind": { "type": "string", "enum": ["curve_2d", "polar_2d"], "default": "curve_2d" },
+                    "scene_kind": { "type": "string", "enum": ["curve_2d", "polar_2d", "surface_3d", "frenet_3d", "vector_field", "phase_portrait", "domain_coloring", "lp_polytope", "modular_ec"], "default": "curve_2d" },
                     "expr": { "type": "string" },
                     "x_min": { "type": "number" },
                     "x_max": { "type": "number" },
@@ -1188,8 +1299,412 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["action"]
             }
+        },
+        {
+            "name": "mathrix_units",
+            "description": "Exact SI dimensional analysis and physical unit conversion (length, mass, time, force, energy, power, pressure, velocity, angle, affine temperature °C/°F/K). Rejects incompatible dimensions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "value": { "description": "Exact rational/decimal string or finite number." },
+                    "from": { "type": "string", "description": "Source unit expression (e.g. 'km/h', 'kN', 'degC')." },
+                    "to": { "type": "string", "description": "Target unit expression (e.g. 'm/s', 'kg*m/s^2', 'K')." }
+                },
+                "required": ["value", "from", "to"]
+            }
+        },
+        {
+            "name": "mathrix_numeric",
+            "description": "Execute numerical analysis, ODE RK45, PDE grids, exact rational LP/ILP, finance, Markov chains, queues, statistics, Monte Carlo, and geometric constraint solvers in the isolated compute worker.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "description": "Built-in operation name (e.g. 'root_newton', 'lp_solve', 'rk45', 'pde_heat_1d', 'triangle_solve', 'markov_stationary', 'black_scholes')." },
+                    "args": { "type": "array", "description": "Positional arguments rendered into MathRix syntax." },
+                    "expr": { "type": "string", "description": "Alternative direct MathRix call string." },
+                    "digits": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 20 },
+                    "domain": { "type": "string", "enum": ["real", "complex"], "default": "real" },
+                    "angle_unit": { "type": "string", "enum": ["rad", "deg"], "default": "rad" },
+                    "session_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "mathrix_decide",
+            "description": "Layer 1 three-valued mathematical decision engine (proven | refuted with concrete counterexample | unknown) covering propositional logic, 1D RealSet properties, Lebesgue measure claims, algebraic identities, and 1D polynomial inequalities.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "claim": { "type": "string", "description": "Mathematical claim (e.g. 'is_closed(harmonic)', 'measure(fat_cantor(1/3)) = 2/3', 'x^2 + 1 > 0', '(p -> q) <-> (!p | q)')." },
+                    "domain": { "type": "string", "enum": ["real", "complex"], "default": "real" },
+                    "angle_unit": { "type": "string", "enum": ["rad", "deg"], "default": "rad" }
+                },
+                "required": ["claim"]
+            }
+        },
+        {
+            "name": "mathrix_measure",
+            "description": "Compute exact 1D Lebesgue measure m(A) and complete topological/Borel/Baire classification (open, closed, clopen, bounded, compact, connected, dense, nowhere_dense, borel, f_sigma, g_delta) for intervals, unions/complements, {1/n}, Q, R\\Q, Z, Cantor, and fat_cantor(alpha).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "set": { "type": "string", "description": "1D RealSet expression (e.g. 'fat_cantor(1/3)', 'harmonic', 'Q', '[0, 1] U [2, 5]')." }
+                },
+                "required": ["set"]
+            }
         }
     ])
+}
+
+fn tool_verify_proof(args: &Value, opts: &EvalOpts) -> (Value, bool) {
+    let Some(arr) = args.get("steps").and_then(Value::as_array) else {
+        return envelope_error_value(
+            "verify",
+            opts.domain,
+            opts.angle,
+            ErrorKind::Syntax,
+            "verify with kind='proof' requires string array `steps`",
+        );
+    };
+    let mut steps = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return envelope_error_value(
+                "verify",
+                opts.domain,
+                opts.angle,
+                ErrorKind::Syntax,
+                "every entry in `steps` must be a string",
+            );
+        };
+        steps.push(s.to_owned());
+    }
+    let ctx = EvalContext {
+        angle: match opts.angle {
+            AngleDto::Rad => AngleMode::Radian,
+            AngleDto::Deg => AngleMode::Degree,
+        },
+        domain: match opts.domain {
+            DomainDto::Real => DomainMode::Real,
+            DomainDto::Complex => DomainMode::Complex,
+        },
+        digits: opts.digits,
+    };
+    let cancel = CancelToken::new();
+    let res = proof_check(&steps, ctx, &cancel);
+    let (verdict_str, counterexample, reason) = match &res.verdict {
+        Verdict::Proven { .. } => ("proven", None, None),
+        Verdict::Refuted { counterexample, .. } => ("refuted", Some(counterexample.clone()), None),
+        Verdict::Unknown { reason } => ("unknown", None, Some(reason.clone())),
+    };
+    let step_json: Vec<Value> = res
+        .step_verdicts
+        .iter()
+        .map(|st| {
+            let status = match &st.verdict {
+                Verdict::Proven { .. } => "proven",
+                Verdict::Refuted { .. } => "refuted",
+                Verdict::Unknown { .. } => "unknown",
+            };
+            json!({
+                "step_number": st.step_number,
+                "step": st.step_text,
+                "verdict": status,
+                "summary": st.verdict.summary(),
+            })
+        })
+        .collect();
+    (
+        json!({
+            "schema_version": mathrix_proto::SCHEMA_VERSION,
+            "ok": true,
+            "command": "verify",
+            "kind": "proof",
+            "verdict": verdict_str,
+            "steps_checked": res.steps_checked,
+            "failed_step": res.failed_step,
+            "counterexample": counterexample,
+            "reason": reason,
+            "step_verdicts": step_json,
+        }),
+        false,
+    )
+}
+
+fn tool_verify_lean(args: &Value) -> (Value, bool) {
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("mathrix_claim");
+    let source = if let Some(src) = args.get("source").and_then(Value::as_str) {
+        src.to_owned()
+    } else if let Some(claim) = args.get("claim").and_then(Value::as_str) {
+        emit_lean4_from_claim(name, claim)
+    } else if let (Some(l), Some(r)) = (
+        args.get("lhs").and_then(Value::as_str),
+        args.get("rhs").and_then(Value::as_str),
+    ) {
+        emit_lean4_from_claim(name, &format!("{l} = {r}"))
+    } else {
+        return envelope_error_value(
+            "verify",
+            DomainDto::Real,
+            AngleDto::Rad,
+            ErrorKind::Syntax,
+            "verify with kind='lean' requires `source`, `claim`, or `lhs`+`rhs`",
+        );
+    };
+
+    let rep = verify_lean4_source(&source);
+    let (verdict_str, reason) = match &rep.verdict {
+        LeanVerdict::Verified => ("verified", None),
+        LeanVerdict::Refuted { .. } => ("refuted", None),
+        LeanVerdict::BackendUnavailable { reason } => ("backend_unavailable", Some(reason.clone())),
+    };
+    (
+        json!({
+            "schema_version": mathrix_proto::SCHEMA_VERSION,
+            "ok": true,
+            "command": "verify",
+            "kind": "lean",
+            "verdict": verdict_str,
+            "reason": reason,
+            "lean_source": rep.lean_source,
+            "diagnostics": rep.diagnostics,
+        }),
+        false,
+    )
+}
+
+fn tool_units(args: &Value) -> (Value, bool) {
+    let Some(from_u) = args.get("from").and_then(Value::as_str) else {
+        return envelope_error_value(
+            "units",
+            DomainDto::Real,
+            AngleDto::Rad,
+            ErrorKind::Syntax,
+            "mathrix_units requires string `from`",
+        );
+    };
+    let Some(to_u) = args.get("to").and_then(Value::as_str) else {
+        return envelope_error_value(
+            "units",
+            DomainDto::Real,
+            AngleDto::Rad,
+            ErrorKind::Syntax,
+            "mathrix_units requires string `to`",
+        );
+    };
+    let val_str = match args.get("value") {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => {
+            return envelope_error_value(
+                "units",
+                DomainDto::Real,
+                AngleDto::Rad,
+                ErrorKind::Syntax,
+                "mathrix_units requires numeric or rational string `value`",
+            );
+        }
+    };
+    let rat = if let Some((n, d)) = val_str.split_once('/') {
+        match (n.trim().parse::<i64>(), d.trim().parse::<i64>()) {
+            (Ok(nv), Ok(dv)) => match Rational::from_i64_pair(nv, dv) {
+                Ok(q) => q,
+                Err(e) => {
+                    return envelope_error_value(
+                        "units",
+                        DomainDto::Real,
+                        AngleDto::Rad,
+                        ErrorKind::Domain,
+                        &format!("invalid rational value `{val_str}`: {e}"),
+                    );
+                }
+            },
+            _ => {
+                return envelope_error_value(
+                    "units",
+                    DomainDto::Real,
+                    AngleDto::Rad,
+                    ErrorKind::Syntax,
+                    &format!("invalid rational value `{val_str}`"),
+                );
+            }
+        }
+    } else {
+        match Rational::from_decimal_str(&val_str) {
+            Ok(q) => q,
+            Err(_) => {
+                return envelope_error_value(
+                    "units",
+                    DomainDto::Real,
+                    AngleDto::Rad,
+                    ErrorKind::Syntax,
+                    &format!("invalid numeric value `{val_str}`"),
+                );
+            }
+        }
+    };
+
+    match convert_rational(&rat, from_u, to_u) {
+        Ok(conv) => {
+            let exact = if conv.pi_pow == 0 {
+                conv.coeff.to_string()
+            } else if conv.pi_pow == 1 {
+                format!("({})*pi", conv.coeff)
+            } else {
+                format!("({})*pi^({})", conv.coeff, conv.pi_pow)
+            };
+            let approx =
+                conv.coeff.to_f64_lossy() * std::f64::consts::PI.powi(i32::from(conv.pi_pow));
+            (
+                json!({
+                    "schema_version": mathrix_proto::SCHEMA_VERSION,
+                    "ok": true,
+                    "command": "units",
+                    "from": from_u,
+                    "to": to_u,
+                    "exact": exact,
+                    "pi_power": conv.pi_pow,
+                    "decimal": approx,
+                }),
+                false,
+            )
+        }
+        Err(err) => envelope_error_value(
+            "units",
+            DomainDto::Real,
+            AngleDto::Rad,
+            ErrorKind::Domain,
+            &err.to_string(),
+        ),
+    }
+}
+
+fn tool_decide(args: &Value) -> (Value, bool) {
+    let Some(claim) = args.get("claim").and_then(Value::as_str) else {
+        return envelope_error_value(
+            "decide",
+            DomainDto::Real,
+            AngleDto::Rad,
+            ErrorKind::Syntax,
+            "mathrix_decide requires string `claim`",
+        );
+    };
+    let opts = match parse_eval_opts(args) {
+        Ok(o) => o,
+        Err(msg) => {
+            return envelope_error_value(
+                "decide",
+                DomainDto::Real,
+                AngleDto::Rad,
+                ErrorKind::Syntax,
+                &msg,
+            );
+        }
+    };
+    let ctx = EvalContext {
+        angle: match opts.angle {
+            AngleDto::Rad => AngleMode::Radian,
+            AngleDto::Deg => AngleMode::Degree,
+        },
+        domain: match opts.domain {
+            DomainDto::Real => DomainMode::Real,
+            DomainDto::Complex => DomainMode::Complex,
+        },
+        digits: opts.digits,
+    };
+    let cancel = CancelToken::new();
+    let v = decide(claim, ctx, &cancel);
+    let payload = match v {
+        Verdict::Proven {
+            method,
+            certificate,
+        } => json!({
+            "schema_version": mathrix_proto::SCHEMA_VERSION,
+            "ok": true,
+            "command": "decide",
+            "verdict": "proven",
+            "method": method,
+            "certificate": certificate,
+            "counterexample": Value::Null,
+        }),
+        Verdict::Refuted {
+            method,
+            counterexample,
+        } => json!({
+            "schema_version": mathrix_proto::SCHEMA_VERSION,
+            "ok": true,
+            "command": "decide",
+            "verdict": "refuted",
+            "method": method,
+            "counterexample": counterexample,
+        }),
+        Verdict::Unknown { reason } => json!({
+            "schema_version": mathrix_proto::SCHEMA_VERSION,
+            "ok": true,
+            "command": "decide",
+            "verdict": "unknown",
+            "reason": reason,
+            "counterexample": Value::Null,
+        }),
+    };
+    (payload, false)
+}
+
+fn tool_measure(args: &Value) -> (Value, bool) {
+    let Some(set_str) = args.get("set").and_then(Value::as_str) else {
+        return envelope_error_value(
+            "measure",
+            DomainDto::Real,
+            AngleDto::Rad,
+            ErrorKind::Syntax,
+            "mathrix_measure requires string `set`",
+        );
+    };
+    let set = match parse_real_set(set_str) {
+        Ok(s) => s,
+        Err(e) => {
+            return envelope_error_value(
+                "measure",
+                DomainDto::Real,
+                AngleDto::Rad,
+                ErrorKind::Domain,
+                &e.to_string(),
+            );
+        }
+    };
+    let cls = set_classify(&set);
+    let (measure_exact, measure_decimal) = match &cls.measure {
+        MeasureValue::Finite(q) => (q.to_string(), json!(q.to_f64_lossy())),
+        MeasureValue::Infinite => ("inf".to_owned(), Value::Null),
+    };
+    (
+        json!({
+            "schema_version": mathrix_proto::SCHEMA_VERSION,
+            "ok": true,
+            "command": "measure",
+            "set": set_str,
+            "lebesgue_measure": measure_exact,
+            "lebesgue_decimal": measure_decimal,
+            "properties": {
+                "open": cls.open,
+                "closed": cls.closed,
+                "clopen": cls.clopen,
+                "bounded": cls.bounded,
+                "compact": cls.compact,
+                "connected": cls.connected,
+                "dense": cls.dense,
+                "nowhere_dense": cls.nowhere_dense,
+                "borel": cls.borel,
+                "f_sigma": cls.f_sigma,
+                "g_delta": cls.g_delta,
+            },
+            "summary": cls.summary,
+        }),
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -1221,7 +1736,61 @@ mod tests {
             .handle_raw_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
             .expect("tools/list response");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 9);
+
+        // Verify new roadmap MCP tools: units, decide, measure, verify(proof), verify(lean).
+        let u = srv
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mathrix_units","arguments":{"value":100,"from":"km/h","to":"m/s"}}}"#,
+            )
+            .expect("units response");
+        assert_eq!(u["result"]["isError"], false);
+        let u_body: Value =
+            serde_json::from_str(u["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(u_body["exact"], "250/9");
+
+        let d = srv
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"mathrix_decide","arguments":{"claim":"is_closed(harmonic)"}}}"#,
+            )
+            .expect("decide response");
+        let d_body: Value =
+            serde_json::from_str(d["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(d_body["verdict"], "refuted");
+
+        let m = srv
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"mathrix_measure","arguments":{"set":"fat_cantor(1/3)"}}}"#,
+            )
+            .expect("measure response");
+        let m_body: Value =
+            serde_json::from_str(m["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(m_body["lebesgue_measure"], "2/3");
+        assert_eq!(m_body["properties"]["compact"], true);
+
+        let p = srv
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"mathrix_verify","arguments":{"kind":"proof","steps":["(x + 1)^2","x^2 + 1"]}}}"#,
+            )
+            .expect("verify proof response");
+        let p_body: Value =
+            serde_json::from_str(p["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p_body["verdict"], "refuted");
+        assert_eq!(p_body["failed_step"], 2);
+
+        let l = srv
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"mathrix_verify","arguments":{"kind":"lean","claim":"2 + 2 = 4"}}}"#,
+            )
+            .expect("verify lean response");
+        let l_body: Value =
+            serde_json::from_str(l["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            l_body["lean_source"]
+                .as_str()
+                .unwrap()
+                .contains("theorem mathrix_claim")
+        );
 
         let sess = srv
             .handle_raw_line(

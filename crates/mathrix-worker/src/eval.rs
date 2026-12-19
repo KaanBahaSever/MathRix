@@ -13,17 +13,20 @@ use mathrix_calculus::{
 };
 use mathrix_eval::flint_status;
 use mathrix_eval_vm::Program;
+use mathrix_geom::{GeomError, eval_geom_calls};
 use mathrix_gpu::monte_carlo_integrate;
 use mathrix_ir::{
     AngleMode, Arena, Assumptions, Budget, BuiltinFn, CancelToken, Constant, DisplayOptions,
     DomainMode, EvalContext, ExprId, Func, Interrupted, LowerError, Node, SymbolId, SymbolTable,
     lower, to_display,
 };
+use mathrix_lean::{LeanError, eval_lean_calls};
 use mathrix_linalg::{LinalgError, eval_linalg_calls};
 use mathrix_nt::{eval_nt_calls, is_top_level_factor_call};
 use mathrix_num::{Ball, Precision, Rational};
 use mathrix_numeric::{NumericError, eval_numeric_calls};
 use mathrix_ode::{OdeError, eval_ode_calls};
+use mathrix_proof::{ProofError, eval_proof_calls};
 use mathrix_proto::{
     AngleDto, DiagnosticDto, DomainDto, ErrorDto, ErrorKind, EvalOpts, GoalDto, MetaDto,
     PrecisionTagDto, ResultDto, SessionLogDto, SizeEstimateDto, SolutionSetKindDto, SolveDto,
@@ -36,10 +39,12 @@ use mathrix_simplify::{
     simplify, substitute_symbols,
 };
 use mathrix_solve::{SolutionSet, solve as solve_equation};
+use mathrix_stats::{StatsError, eval_stats_calls};
 use mathrix_steps::{
     Assume, ExprPath, Lang, Localizer, NoopSink, RuleId, Step, StepKind, StepLevel, StepSink,
     Template, TraceSink,
 };
+use mathrix_structures::{StructureError, eval_structure_calls};
 use mathrix_syntax::{
     DiagnosticSeverity, NumberFormat, ParseConfig, parse, print_code, print_latex, print_unicode,
 };
@@ -1674,7 +1679,14 @@ fn extract_unit_numeric(arena: &Arena, id: ExprId) -> Option<(Rational, i8)> {
 fn eval_sprint12_calls(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId, ErrorDto> {
     let e1 = eval_flint_and_mc_calls(rcx, expr)?;
     let e2 = eval_numeric_calls(rcx, e1).map_err(map_numeric_error)?;
-    eval_scene_calls(rcx, e2).map_err(map_scene_error)
+    let e3 = eval_scene_calls(rcx, e2).map_err(map_scene_error)?;
+    let e4 = eval_stats_calls(rcx, e3).map_err(map_stats_error)?;
+    let e5 =
+        eval_structure_calls(rcx.arena, rcx.syms, e4, rcx.cancel).map_err(map_structure_error)?;
+    let e6 =
+        eval_proof_calls(rcx.arena, rcx.syms, e5, *rcx.ctx, rcx.cancel).map_err(map_proof_error)?;
+    let e7 = eval_geom_calls(rcx.arena, rcx.syms, e6, rcx.cancel).map_err(map_geom_error)?;
+    eval_lean_calls(rcx.arena, rcx.syms, e7, rcx.cancel).map_err(map_lean_error)
 }
 
 fn eval_flint_and_mc_calls(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId, ErrorDto> {
@@ -1809,6 +1821,66 @@ fn map_scene_error(e: SceneError) -> ErrorDto {
         },
         message: e.to_string(),
         span: None,
+    }
+}
+
+fn map_stats_error(e: StatsError) -> ErrorDto {
+    match e {
+        StatsError::Interrupted(i) => map_interrupted(i),
+        StatsError::Domain(msg) => ErrorDto {
+            kind: ErrorKind::Domain,
+            message: msg,
+            span: None,
+        },
+    }
+}
+
+fn map_structure_error(e: StructureError) -> ErrorDto {
+    match e {
+        StructureError::Interrupted(i) => map_interrupted(i),
+        other => ErrorDto {
+            kind: ErrorKind::Domain,
+            message: other.to_string(),
+            span: None,
+        },
+    }
+}
+
+fn map_proof_error(e: ProofError) -> ErrorDto {
+    match e {
+        ProofError::Interrupted(i) => map_interrupted(i),
+        ProofError::InvalidArg(msg) => ErrorDto {
+            kind: ErrorKind::Domain,
+            message: msg,
+            span: None,
+        },
+    }
+}
+
+fn map_geom_error(e: GeomError) -> ErrorDto {
+    match e {
+        GeomError::Interrupted(i) => map_interrupted(i),
+        other => ErrorDto {
+            kind: ErrorKind::Domain,
+            message: other.to_string(),
+            span: None,
+        },
+    }
+}
+
+fn map_lean_error(e: LeanError) -> ErrorDto {
+    match e {
+        LeanError::Interrupted(i) => map_interrupted(i),
+        LeanError::Unavailable(msg) => ErrorDto {
+            kind: ErrorKind::BackendUnavailable,
+            message: msg,
+            span: None,
+        },
+        other => ErrorDto {
+            kind: ErrorKind::Domain,
+            message: other.to_string(),
+            span: None,
+        },
     }
 }
 

@@ -1,0 +1,21 @@
+[package]
+name = "mathrix-structures"
+description = "1D Tarski RealSet & exact Lebesgue measure, finite topologies, minimal-atom sigma-algebras, finite groups/rings/fields, and propositional logic for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "GPL-3.0-or-later"
+publish = false
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-ir.workspace = true
+mathrix-num.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true

@@ -255,6 +255,106 @@ pub enum BuiltinFn {
     HammingDecode,
     /// Minimum Hamming distance `d_min` of a binary linear code `linear_code_weight(G)`.
     LinearCodeWeight,
+    /// Exact 1D Lebesgue measure `lebesgue_measure(set)`.
+    LebesgueMeasure,
+    /// Exact 1D topological/Borel classification `set_classify(set)`.
+    SetClassify,
+    /// Finite topology axiom & separation verification `topology_check(n, opens)`.
+    TopologyCheck,
+    /// Closure of subset in a finite topology `topology_closure(n, opens, subset)`.
+    TopologyClosure,
+    /// Interior of subset in a finite topology `topology_interior(n, opens, subset)`.
+    TopologyInterior,
+    /// Boundary of subset in a finite topology `topology_boundary(n, opens, subset)`.
+    TopologyBoundary,
+    /// Finite σ-algebra axiom verification `sigma_algebra_check(n, family)`.
+    SigmaAlgebraCheck,
+    /// Minimal-atom σ-algebra generation `sigma_algebra_generate(n, generators)`.
+    SigmaAlgebraGenerate,
+    /// Finite group Cayley table verifier `group_check(table)`.
+    GroupCheck,
+    /// Finite ring/field Cayley table verifier `ring_check(add_table, mul_table)`.
+    RingCheck,
+    /// Propositional logic tautology checker `tautology(formula)`.
+    Tautology,
+    /// Propositional logic satisfiability checker `sat(formula)`.
+    Sat,
+    /// Propositional logic truth table `truth_table(formula)`.
+    TruthTable,
+    /// Layer 1 three-valued decision engine `decide(claim)`.
+    Decide,
+    /// Layer 1 proof engine alias `prove(claim)`.
+    Prove,
+    /// Layer 2 interactive line-by-line proof checker `proof_check(steps)`.
+    ProofCheck,
+    /// Arithmetic mean `mean(data)`.
+    Mean,
+    /// Sample variance `variance(data)`.
+    Variance,
+    /// Sample standard deviation `stddev(data)`.
+    StdDev,
+    /// Median `median(data)`.
+    Median,
+    /// Linear-interpolated quantile `quantile(data, q)`.
+    Quantile,
+    /// Sample covariance `cov(xs, ys)`.
+    Cov,
+    /// Pearson correlation `corr(xs, ys)`.
+    Corr,
+    /// Ordinary least-squares linear regression `linreg(xs, ys)`.
+    LinReg,
+    /// Normal distribution PDF `normal_pdf(x[, mu, sigma])`.
+    NormalPdf,
+    /// Normal distribution CDF `normal_cdf(x[, mu, sigma])`.
+    NormalCdf,
+    /// Inverse normal CDF `normal_inv(p[, mu, sigma])`.
+    NormalInv,
+    /// Binomial distribution PMF `binom_pmf(k, n, p)`.
+    BinomPmf,
+    /// Binomial distribution CDF `binom_cdf(k, n, p)`.
+    BinomCdf,
+    /// Poisson distribution PMF `poisson_pmf(k, lambda)`.
+    PoissonPmf,
+    /// Poisson distribution CDF `poisson_cdf(k, lambda)`.
+    PoissonCdf,
+    /// Exponential distribution PDF `exp_pdf(x, lambda)`.
+    ExpPdf,
+    /// Exponential distribution CDF `exp_cdf(x, lambda)`.
+    ExpCdf,
+    /// Chi-squared distribution CDF `chi2_cdf(x, df)`.
+    Chi2Cdf,
+    /// Student-t distribution CDF `student_t_cdf(t, df)`.
+    StudentTCdf,
+    /// One-sample Z hypothesis test `z_test(sample_mean, mu0, sigma, n)`.
+    ZTest,
+    /// One-sample Student-t hypothesis test `t_test(data, mu0)`.
+    TTest,
+    /// Pearson Chi-squared goodness-of-fit test `chi2_test(observed, expected)`.
+    Chi2Test,
+    /// Exact rational Markov chain stationary distribution `markov_stationary(P)`.
+    MarkovStationary,
+    /// Exact rational absorbing Markov chain `(N, B)` analysis `markov_absorbing(P)`.
+    MarkovAbsorbing,
+    /// Exact rational M/M/1 queueing metrics `queue_mm1(lambda, mu)`.
+    QueueMm1,
+    /// Exact rational M/M/c Erlang-C queueing metrics `queue_mmc(lambda, mu, c)`.
+    QueueMmc,
+    /// Convexity test via 2nd derivative / Hessian PSD `is_convex(expr, var_or_vars)`.
+    IsConvex,
+    /// 1D explicit heat PDE solver with CFL check `pde_heat_1d(alpha, L, nx, dt, steps, ic, x)`.
+    PdeHeat1D,
+    /// 1D explicit wave PDE solver with CFL check `pde_wave_1d(c, L, nx, dt, steps, ic, x)`.
+    PdeWave1D,
+    /// 2D Laplace PDE solver `pde_laplace_2d(nx, ny, top, bottom, left, right[, max_iter])`.
+    PdeLaplace2D,
+    /// Exact/multi-solution triangle solver `triangle_solve(kind, p1, p2, p3)`.
+    TriangleSolve,
+    /// 2D/3D geometric constraint Levenberg-Marquardt solver `geom_solve(points, constraints)`.
+    GeomSolve,
+    /// Emit Lean 4 theorem source from a mathematical claim `lean_emit(claim[, name])`.
+    LeanEmit,
+    /// Verify a claim via external Lean 4 LSP server `lean_verify(claim[, name])`.
+    LeanVerify,
 }
 
 impl BuiltinFn {
@@ -344,6 +444,56 @@ impl BuiltinFn {
             Self::HammingEncode => "hamming_encode",
             Self::HammingDecode => "hamming_decode",
             Self::LinearCodeWeight => "linear_code_weight",
+            Self::LebesgueMeasure => "lebesgue_measure",
+            Self::SetClassify => "set_classify",
+            Self::TopologyCheck => "topology_check",
+            Self::TopologyClosure => "topology_closure",
+            Self::TopologyInterior => "topology_interior",
+            Self::TopologyBoundary => "topology_boundary",
+            Self::SigmaAlgebraCheck => "sigma_algebra_check",
+            Self::SigmaAlgebraGenerate => "sigma_algebra_generate",
+            Self::GroupCheck => "group_check",
+            Self::RingCheck => "ring_check",
+            Self::Tautology => "tautology",
+            Self::Sat => "sat",
+            Self::TruthTable => "truth_table",
+            Self::Decide => "decide",
+            Self::Prove => "prove",
+            Self::ProofCheck => "proof_check",
+            Self::Mean => "mean",
+            Self::Variance => "variance",
+            Self::StdDev => "stddev",
+            Self::Median => "median",
+            Self::Quantile => "quantile",
+            Self::Cov => "cov",
+            Self::Corr => "corr",
+            Self::LinReg => "linreg",
+            Self::NormalPdf => "normal_pdf",
+            Self::NormalCdf => "normal_cdf",
+            Self::NormalInv => "normal_inv",
+            Self::BinomPmf => "binom_pmf",
+            Self::BinomCdf => "binom_cdf",
+            Self::PoissonPmf => "poisson_pmf",
+            Self::PoissonCdf => "poisson_cdf",
+            Self::ExpPdf => "exp_pdf",
+            Self::ExpCdf => "exp_cdf",
+            Self::Chi2Cdf => "chi2_cdf",
+            Self::StudentTCdf => "student_t_cdf",
+            Self::ZTest => "z_test",
+            Self::TTest => "t_test",
+            Self::Chi2Test => "chi2_test",
+            Self::MarkovStationary => "markov_stationary",
+            Self::MarkovAbsorbing => "markov_absorbing",
+            Self::QueueMm1 => "queue_mm1",
+            Self::QueueMmc => "queue_mmc",
+            Self::IsConvex => "is_convex",
+            Self::PdeHeat1D => "pde_heat_1d",
+            Self::PdeWave1D => "pde_wave_1d",
+            Self::PdeLaplace2D => "pde_laplace_2d",
+            Self::TriangleSolve => "triangle_solve",
+            Self::GeomSolve => "geom_solve",
+            Self::LeanEmit => "lean_emit",
+            Self::LeanVerify => "lean_verify",
         }
     }
 
@@ -439,6 +589,56 @@ impl BuiltinFn {
             ("hamming_encode", 1) => Some(Self::HammingEncode),
             ("hamming_decode", 1) => Some(Self::HammingDecode),
             ("linear_code_weight", 1) => Some(Self::LinearCodeWeight),
+            ("lebesgue_measure", 1) => Some(Self::LebesgueMeasure),
+            ("set_classify", 1) => Some(Self::SetClassify),
+            ("topology_check", 2) => Some(Self::TopologyCheck),
+            ("topology_closure", 3) => Some(Self::TopologyClosure),
+            ("topology_interior", 3) => Some(Self::TopologyInterior),
+            ("topology_boundary", 3) => Some(Self::TopologyBoundary),
+            ("sigma_algebra_check", 2) => Some(Self::SigmaAlgebraCheck),
+            ("sigma_algebra_generate", 2) => Some(Self::SigmaAlgebraGenerate),
+            ("group_check", 1) => Some(Self::GroupCheck),
+            ("ring_check", 2) => Some(Self::RingCheck),
+            ("tautology", 1) => Some(Self::Tautology),
+            ("sat", 1) => Some(Self::Sat),
+            ("truth_table", 1) => Some(Self::TruthTable),
+            ("decide", 1) => Some(Self::Decide),
+            ("prove", 1) => Some(Self::Prove),
+            ("proof_check", 1) => Some(Self::ProofCheck),
+            ("mean", 1) => Some(Self::Mean),
+            ("variance" | "var", 1) => Some(Self::Variance),
+            ("stddev" | "std", 1) => Some(Self::StdDev),
+            ("median", 1) => Some(Self::Median),
+            ("quantile", 2) => Some(Self::Quantile),
+            ("cov", 2) => Some(Self::Cov),
+            ("corr", 2) => Some(Self::Corr),
+            ("linreg", 2) => Some(Self::LinReg),
+            ("normal_pdf", 1..=3) => Some(Self::NormalPdf),
+            ("normal_cdf", 1..=3) => Some(Self::NormalCdf),
+            ("normal_inv", 1..=3) => Some(Self::NormalInv),
+            ("binom_pmf", 3) => Some(Self::BinomPmf),
+            ("binom_cdf", 3) => Some(Self::BinomCdf),
+            ("poisson_pmf", 2) => Some(Self::PoissonPmf),
+            ("poisson_cdf", 2) => Some(Self::PoissonCdf),
+            ("exp_pdf", 2) => Some(Self::ExpPdf),
+            ("exp_cdf", 2) => Some(Self::ExpCdf),
+            ("chi2_cdf", 2) => Some(Self::Chi2Cdf),
+            ("student_t_cdf", 2) => Some(Self::StudentTCdf),
+            ("z_test", 4) => Some(Self::ZTest),
+            ("t_test", 2) => Some(Self::TTest),
+            ("chi2_test", 2) => Some(Self::Chi2Test),
+            ("markov_stationary", 1) => Some(Self::MarkovStationary),
+            ("markov_absorbing", 1) => Some(Self::MarkovAbsorbing),
+            ("queue_mm1", 2) => Some(Self::QueueMm1),
+            ("queue_mmc", 3) => Some(Self::QueueMmc),
+            ("is_convex", 2) => Some(Self::IsConvex),
+            ("pde_heat_1d", 7) => Some(Self::PdeHeat1D),
+            ("pde_wave_1d", 7) => Some(Self::PdeWave1D),
+            ("pde_laplace_2d", 6..=7) => Some(Self::PdeLaplace2D),
+            ("triangle_solve", 4) => Some(Self::TriangleSolve),
+            ("geom_solve", 2) => Some(Self::GeomSolve),
+            ("lean_emit", 1..=2) => Some(Self::LeanEmit),
+            ("lean_verify", 1..=2) => Some(Self::LeanVerify),
             _ => None,
         }
     }

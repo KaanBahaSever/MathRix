@@ -346,6 +346,12 @@ fn integrate_rec(
         return Ok(Some(res));
     }
 
+    // 6b. Compile-time Rubi Phase 2 rule table (`sin^n`, `cos^n`, `tan^n`, `sin^m*cos^n`,
+    //     product-to-sum, `x*atan/asin/acos`, hyperbolic squares/products, quadratic radicals).
+    if let Some(res) = crate::rubi_table::apply_rubi_phase2(rcx, expr, var)? {
+        return Ok(Some(res));
+    }
+
     // 7. Trigonometric power identities (`sin(u)^2`, `cos(u)^2`, `sin(u)/cos(u)`, `cos(u)/sin(u)`).
     if let Some(res) = try_trig_rewrites(rcx, expr, var, depth, ibp_depth)? {
         return Ok(Some(res));
@@ -1661,7 +1667,7 @@ fn bound_to_expr(rcx: &mut RewriteCtx<'_>, v: BoundVal) -> Result<ExprId, Interr
 // ============================================================================
 
 /// Extracts `(a, b)` such that `expr == a * var + b` with `a != 0` and both `a, b` free of `var`.
-fn extract_affine(
+pub(crate) fn extract_affine(
     rcx: &mut RewriteCtx<'_>,
     expr: ExprId,
     var: SymbolId,
@@ -1682,7 +1688,7 @@ fn extract_affine(
 
 /// Converts a univariate polynomial expression in `var` (degree `<= 16`) into ascending-degree
 /// coefficient vector `[c0, c1, ..., cd]` (each coefficient free of `var`).
-fn to_poly(
+pub(crate) fn to_poly(
     rcx: &mut RewriteCtx<'_>,
     expr: ExprId,
     var: SymbolId,
@@ -1875,7 +1881,10 @@ fn poly_to_expr(
 }
 
 /// Returns a clean symbolic square root for positive constants OR symbolic squares (`a^2 -> a`).
-fn symbolic_pos_sqrt(rcx: &mut RewriteCtx<'_>, id: ExprId) -> Result<Option<ExprId>, Interrupted> {
+pub(crate) fn symbolic_pos_sqrt(
+    rcx: &mut RewriteCtx<'_>,
+    id: ExprId,
+) -> Result<Option<ExprId>, Interrupted> {
     if let Node::Pow(base, exp) = rcx.arena.get(id).clone()
         && matches!(rcx.arena.get(exp), Node::Integer(k) if k.to_i64() == Some(2))
     {
@@ -1888,7 +1897,7 @@ fn symbolic_pos_sqrt(rcx: &mut RewriteCtx<'_>, id: ExprId) -> Result<Option<Expr
     Ok(None)
 }
 
-fn make_log_abs(
+pub(crate) fn make_log_abs(
     arena: &mut Arena,
     inner: ExprId,
     domain: DomainMode,
@@ -1982,7 +1991,7 @@ fn const_sign(arena: &Arena, id: ExprId) -> Option<i8> {
     }
 }
 
-fn simplify_silent(rcx: &mut RewriteCtx<'_>, id: ExprId) -> Result<ExprId, Interrupted> {
+pub(crate) fn simplify_silent(rcx: &mut RewriteCtx<'_>, id: ExprId) -> Result<ExprId, Interrupted> {
     let mut noop = NoopSink;
     let mut tmp = RewriteCtx::new(
         rcx.arena, rcx.syms, rcx.ctx, rcx.budget, rcx.cancel, &mut noop,
@@ -2100,7 +2109,7 @@ fn sum_list(arena: &mut Arena, items: &[ExprId]) -> Result<ExprId, Interrupted> 
     }
 }
 
-fn is_zero_node(arena: &Arena, id: ExprId) -> bool {
+pub(crate) fn is_zero_node(arena: &Arena, id: ExprId) -> bool {
     matches!(arena.get(id), Node::Integer(i) if i.is_zero())
 }
 
@@ -2155,7 +2164,7 @@ fn subtree_size(arena: &Arena, root: ExprId) -> usize {
     visited.len()
 }
 
-fn record_int_step(
+pub(crate) fn record_int_step(
     rcx: &mut RewriteCtx<'_>,
     rule: &'static str,
     level: StepLevel,

@@ -1,0 +1,20 @@
+[package]
+name = "mathrix-geom"
+description = "Reusable pure-Rust 2D/3D geometric constraint solver (analytic-Jacobian Levenberg-Marquardt) and exact triangle solver for MathRix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-ir.workspace = true
+mathrix-num.workspace = true
+thiserror.workspace = true

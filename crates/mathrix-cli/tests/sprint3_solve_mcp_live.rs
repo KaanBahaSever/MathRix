@@ -264,7 +264,7 @@ fn cli_mcp_stdio_full_jsonrpc_and_live_ipc_end_to_end() {
     // tools/list
     let list = rpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 9);
 
     // mathrix_evaluate (defaults strictly to rad + real)
     let eval_res = rpc(json!({

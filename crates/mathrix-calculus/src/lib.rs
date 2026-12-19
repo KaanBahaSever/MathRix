@@ -14,11 +14,13 @@
 
 mod integrate;
 mod limit;
+mod rubi_table;
 
 pub use integrate::{
     SPRINT7_INTEGRATE_RULE_IDS, eval_integrate_calls, integrate, integrate_definite,
 };
 pub use limit::{LimitDir, SPRINT6_LIMIT_RULE_IDS, eval_limit_calls, limit};
+pub use rubi_table::{RUBI_PHASE2_RULES, RubiCategory, RubiRule};
 
 use mathrix_ir::{
     AngleMode, Arena, BuiltinFn, Constant, ExprId, Func, Interrupted, Node, RelOp, SymbolId,
