@@ -17,6 +17,7 @@ use mathrix_proto::{PlotConfigDto, SceneKind};
 use mathrix_syntax::{ParseConfig, parse};
 use mathrix_theme::{HslaColor, Theme, ThemeMode};
 
+use crate::rich_scenes::{OrbitCamera, RichSceneData, compile_rich_scene, paint_rich_scene};
 use crate::viewport::{
     MAX_SPAN, POLAR_SPOKE_DEGREES, PlotViewport, clip_segment_rect, format_tick_label, nice_ticks,
     polar_radii,
@@ -351,6 +352,8 @@ pub struct PlotView {
     expr_label: String,
     var_name: String,
     polylines: Arc<PlotPolylines>,
+    rich_scene: Option<Arc<RichSceneData>>,
+    orbit: OrbitCamera,
     extra_series: Vec<CompiledSeries>,
     multi_mode: bool,
     show_header: bool,
@@ -386,6 +389,8 @@ impl PlotView {
             expr_label: String::new(),
             var_name: "x".to_owned(),
             polylines: Arc::new(PlotPolylines::default()),
+            rich_scene: None,
+            orbit: OrbitCamera::default(),
             extra_series: Vec::new(),
             multi_mode: false,
             show_header: true,
@@ -421,6 +426,7 @@ impl PlotView {
     pub fn set_series(&mut self, specs: &[PlotSeriesSpec], cx: &mut Context<'_, Self>) {
         self.multi_mode = true;
         self.program = None;
+        self.rich_scene = None;
         self.polylines = Arc::new(PlotPolylines::default());
         self.exact_roots.clear();
         self.error_message = None;
@@ -555,6 +561,17 @@ impl PlotView {
         self.apply_config_with_roots(cfg, Vec::new(), cx);
     }
 
+    /// Displays a rich 3D, Vector Field, Phase Portrait, Complex Domain Coloring, LP Polytope,
+    /// or Modular Elliptic Curve scene directly inside [`PlotView`].
+    pub fn set_rich_scene(&mut self, kind: SceneKind, expr: &str, cx: &mut Context<'_, Self>) {
+        let cfg = PlotConfigDto {
+            kind,
+            expr: expr.to_owned(),
+            ..PlotConfigDto::default()
+        };
+        self.apply_config_with_roots(&cfg, Vec::new(), cx);
+    }
+
     /// Applies `cfg` together with optional exact solver [`RootMarker`] highlights.
     pub fn apply_config_with_roots(
         &mut self,
@@ -567,6 +584,37 @@ impl PlotView {
         self.expr_label.clone_from(&cfg.expr);
         self.hover_world = None;
         self.drag_last = None;
+        if matches!(
+            cfg.kind,
+            SceneKind::Surface3D
+                | SceneKind::Frenet3D
+                | SceneKind::VectorField
+                | SceneKind::PhasePortrait
+                | SceneKind::DomainColoring
+                | SceneKind::LpPolytope
+                | SceneKind::ModularEC
+        ) {
+            self.program = None;
+            self.polylines = Arc::new(PlotPolylines::default());
+            self.exact_roots.clear();
+            let vp = PlotViewport::from_config(cfg);
+            self.viewport = vp.clone();
+            self.default_viewport = vp.clone();
+            self.orbit = OrbitCamera::default();
+            match compile_rich_scene(cfg.kind, &cfg.expr, &vp) {
+                Ok(scene) => {
+                    self.rich_scene = Some(Arc::new(scene));
+                    self.error_message = None;
+                }
+                Err(err) => {
+                    self.rich_scene = None;
+                    self.error_message = Some(err);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        self.rich_scene = None;
         if !matches!(cfg.kind, SceneKind::Curve2D | SceneKind::Polar2D) {
             self.program = None;
             self.polylines = Arc::new(PlotPolylines::default());
@@ -598,6 +646,17 @@ impl PlotView {
     /// Resets pan/zoom back to the scene's initial fitted viewport.
     pub fn reset_view(&mut self, cx: &mut Context<'_, Self>) {
         self.viewport = self.default_viewport.clone();
+        self.orbit = OrbitCamera::default();
+        if let Some(rs) = &self.rich_scene {
+            let kind = rs.kind();
+            if !rs.is_3d()
+                && let Ok(rebuilt) = compile_rich_scene(kind, &self.expr_label, &self.viewport)
+            {
+                self.rich_scene = Some(Arc::new(rebuilt));
+            }
+            cx.notify();
+            return;
+        }
         if self.multi_mode || self.viewport.kind != SceneKind::Polar2D {
             self.resample();
         }
@@ -653,6 +712,9 @@ impl PlotView {
     }
 
     fn has_active_plot(&self) -> bool {
+        if self.rich_scene.is_some() {
+            return true;
+        }
         if self.multi_mode {
             self.extra_series
                 .iter()
@@ -685,11 +747,28 @@ impl PlotView {
             if ev.pressed_button == Some(MouseButton::Left) {
                 let dx = f32::from(ev.position.x - prev.x);
                 let dy = f32::from(ev.position.y - prev.y);
-                self.viewport.pan_pixels(dx, dy, w, h);
                 self.drag_last = Some(ev.position);
-                // Polar2D samples depend only on [theta_min, theta_max], never pan/zoom!
-                if self.multi_mode || self.viewport.kind != SceneKind::Polar2D {
-                    self.resample();
+                if self.rich_scene.as_ref().is_some_and(|r| r.is_3d()) {
+                    self.orbit.yaw += f64::from(dx) * 0.012;
+                    self.orbit.pitch =
+                        (self.orbit.pitch + f64::from(dy) * 0.012).clamp(-1.45, 1.45);
+                } else {
+                    self.viewport.pan_pixels(dx, dy, w, h);
+                    if let Some(rs) = &self.rich_scene {
+                        let kind = rs.kind();
+                        if matches!(
+                            kind,
+                            SceneKind::VectorField
+                                | SceneKind::PhasePortrait
+                                | SceneKind::DomainColoring
+                        ) && let Ok(rebuilt) =
+                            compile_rich_scene(kind, &self.expr_label, &self.viewport)
+                        {
+                            self.rich_scene = Some(Arc::new(rebuilt));
+                        }
+                    } else if self.multi_mode || self.viewport.kind != SceneKind::Polar2D {
+                        self.resample();
+                    }
                 }
                 changed = true;
             } else {
@@ -729,7 +808,24 @@ impl PlotView {
             ScrollDelta::Pixels(pt) => f64::from(f32::from(pt.y)) / 36.0,
         };
         let factor = 0.88_f64.powf(delta_y.clamp(-6.0, 6.0));
+        if self.rich_scene.as_ref().is_some_and(|r| r.is_3d()) {
+            self.orbit.zoom = (self.orbit.zoom / factor).clamp(0.35, 3.5);
+            cx.notify();
+            return;
+        }
         self.viewport.zoom_at_local(factor, local_x, local_y, w, h);
+        if let Some(rs) = &self.rich_scene {
+            let kind = rs.kind();
+            if matches!(
+                kind,
+                SceneKind::VectorField | SceneKind::PhasePortrait | SceneKind::DomainColoring
+            ) && let Ok(rebuilt) = compile_rich_scene(kind, &self.expr_label, &self.viewport)
+            {
+                self.rich_scene = Some(Arc::new(rebuilt));
+            }
+            cx.notify();
+            return;
+        }
         // Polar2D samples depend only on [theta_min, theta_max]; panning/zooming needs zero VM work!
         if self.multi_mode || self.viewport.kind != SceneKind::Polar2D {
             self.resample();
@@ -783,6 +879,13 @@ impl Render for PlotView {
 
         let kind_badge = match self.viewport.kind {
             SceneKind::Polar2D => self.labels.title_polar.clone(),
+            SceneKind::Surface3D => "3D Surface".to_owned(),
+            SceneKind::Frenet3D => "3D Frenet".to_owned(),
+            SceneKind::VectorField => "Vector Field".to_owned(),
+            SceneKind::PhasePortrait => "Phase Portrait".to_owned(),
+            SceneKind::DomainColoring => "Domain Coloring".to_owned(),
+            SceneKind::LpPolytope => "LP Polytope".to_owned(),
+            SceneKind::ModularEC => "Modular EC".to_owned(),
             _ => self.labels.title_2d.clone(),
         };
         let reset_label = self.labels.reset_label.clone();
@@ -829,8 +932,11 @@ impl Render for PlotView {
             Vec::new()
         };
         let hover_snap = self.hover_world;
+        let rich_snap = self.rich_scene.clone();
+        let orbit_snap = self.orbit;
+        let theme_snap = self.theme.clone();
         let bounds_sink = Arc::clone(&self.canvas_bounds);
-        let has_plot = !curves_snap.is_empty() || self.multi_mode;
+        let has_plot = rich_snap.is_some() || !curves_snap.is_empty() || self.multi_mode;
         let show_header = self.show_header;
 
         let rect = self.canvas_rect();
@@ -1073,21 +1179,33 @@ impl Render for PlotView {
                                     window.with_content_mask(
                                         Some(ContentMask { bounds }),
                                         |window| {
-                                            paint_plot_scene(
-                                                window,
-                                                bounds,
-                                                &viewport_snap,
-                                                &curves_snap,
-                                                &x_ticks_paint,
-                                                &y_ticks_paint,
-                                                &roots,
-                                                hover_snap,
-                                                grid_color,
-                                                axis_color,
-                                                root_color,
-                                                crosshair_color,
-                                                bg_color,
-                                            );
+                                            if let Some(rs) = &rich_snap {
+                                                window.paint_quad(fill(bounds, bg_color));
+                                                paint_rich_scene(
+                                                    rs,
+                                                    orbit_snap,
+                                                    &viewport_snap,
+                                                    bounds,
+                                                    &theme_snap,
+                                                    window,
+                                                );
+                                            } else {
+                                                paint_plot_scene(
+                                                    window,
+                                                    bounds,
+                                                    &viewport_snap,
+                                                    &curves_snap,
+                                                    &x_ticks_paint,
+                                                    &y_ticks_paint,
+                                                    &roots,
+                                                    hover_snap,
+                                                    grid_color,
+                                                    axis_color,
+                                                    root_color,
+                                                    crosshair_color,
+                                                    bg_color,
+                                                );
+                                            }
                                         },
                                     );
                                 },

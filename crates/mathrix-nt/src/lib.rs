@@ -17,7 +17,16 @@
 //! - [`euler_totient`] (`totient` / `phi`), [`divisors`] (upper-bound guarded), [`crt`]
 //!   (Chinese Remainder Theorem), and [`jacobi_symbol`] (`jacobi`).
 
+pub mod coding;
+pub mod crypto;
+
 use std::collections::BTreeMap;
+
+pub use coding::{hamming_decode, hamming_encode, linear_code_weight};
+pub use crypto::{
+    EcPoint, MAX_EC_ENUM_PRIME, aes_gf_mul, aes_sbox, dh_exchange, ec_add, ec_is_on_curve, ec_mul,
+    ec_points, lfsr, validate_ec_curve,
+};
 
 use dashu_int::UBig;
 use dashu_int::ops::BitTest;
@@ -1094,8 +1103,205 @@ fn eval_nt_builtin(
             record_nt_step(rcx, "nt.jacobi", before, out);
             Ok(out)
         }
+        BuiltinFn::EcAdd if args.len() == 7 => {
+            let Some(vals) = ints(args, rcx.arena) else {
+                return Ok(before);
+            };
+            let p1 = EcPoint::Affine(vals[3].clone(), vals[4].clone());
+            let p2 = EcPoint::Affine(vals[5].clone(), vals[6].clone());
+            match ec_add(&vals[0], &vals[1], &vals[2], &p1, &p2, rcx.cancel) {
+                Ok(EcPoint::Infinity) => rcx.arena.constant(Constant::Infinity),
+                Ok(EcPoint::Affine(x, y)) => {
+                    let xi = rcx.arena.int(x)?;
+                    let yi = rcx.arena.int(y)?;
+                    rcx.arena.matrix(1, 2, vec![xi, yi])
+                }
+                Err(_) => rcx.arena.constant(Constant::Undefined),
+            }
+        }
+        BuiltinFn::EcMul if args.len() == 6 => {
+            let Some(vals) = ints(args, rcx.arena) else {
+                return Ok(before);
+            };
+            let pt = EcPoint::Affine(vals[4].clone(), vals[5].clone());
+            match ec_mul(&vals[0], &vals[1], &vals[2], &vals[3], &pt, rcx.cancel) {
+                Ok(EcPoint::Infinity) => rcx.arena.constant(Constant::Infinity),
+                Ok(EcPoint::Affine(x, y)) => {
+                    let xi = rcx.arena.int(x)?;
+                    let yi = rcx.arena.int(y)?;
+                    rcx.arena.matrix(1, 2, vec![xi, yi])
+                }
+                Err(_) => rcx.arena.constant(Constant::Undefined),
+            }
+        }
+        BuiltinFn::EcPoints if args.len() == 3 => {
+            let Some(vals) = ints(args, rcx.arena) else {
+                return Ok(before);
+            };
+            let (Some(p), Some(a), Some(b)) =
+                (vals[0].to_u64(), vals[1].to_i64(), vals[2].to_i64())
+            else {
+                return rcx.arena.constant(Constant::Undefined);
+            };
+            match ec_points(p, a, b, rcx.cancel) {
+                Ok((pts, order)) => {
+                    let ord_id = rcx.arena.int(Integer::from(order as u64))?;
+                    let mut out = Vec::with_capacity(pts.len().min(64) + 1);
+                    out.push(ord_id);
+                    for (x, y) in pts.into_iter().take(64) {
+                        let xi = rcx.arena.int(Integer::from(x))?;
+                        let yi = rcx.arena.int(Integer::from(y))?;
+                        out.push(rcx.arena.matrix(1, 2, vec![xi, yi])?);
+                    }
+                    rcx.arena.apply_builtin(BuiltinFn::List, out)
+                }
+                Err(_) => rcx.arena.constant(Constant::Undefined),
+            }
+        }
+        BuiltinFn::DhExchange if args.len() == 4 => {
+            let Some(vals) = ints(args, rcx.arena) else {
+                return Ok(before);
+            };
+            let Some((pub_a, pub_b, shared)) =
+                dh_exchange(&vals[0], &vals[1], &vals[2], &vals[3], rcx.cancel)?
+            else {
+                return rcx.arena.constant(Constant::Undefined);
+            };
+            let a_id = rcx.arena.int(pub_a)?;
+            let b_id = rcx.arena.int(pub_b)?;
+            let s_id = rcx.arena.int(shared)?;
+            rcx.arena
+                .apply_builtin(BuiltinFn::List, vec![a_id, b_id, s_id])
+        }
+        BuiltinFn::AesSbox if args.len() == 1 => {
+            let Some(vals) = ints(args, rcx.arena) else {
+                return Ok(before);
+            };
+            let Some(b) = vals[0].to_u64().and_then(|v| u8::try_from(v).ok()) else {
+                return rcx.arena.constant(Constant::Undefined);
+            };
+            rcx.arena.int(i64::from(aes_sbox(b)))
+        }
+        BuiltinFn::AesGfMul if args.len() == 2 => {
+            let Some(vals) = ints(args, rcx.arena) else {
+                return Ok(before);
+            };
+            let (Some(a), Some(b)) = (
+                vals[0].to_u64().and_then(|v| u8::try_from(v).ok()),
+                vals[1].to_u64().and_then(|v| u8::try_from(v).ok()),
+            ) else {
+                return rcx.arena.constant(Constant::Undefined);
+            };
+            rcx.arena.int(i64::from(aes_gf_mul(a, b)))
+        }
+        BuiltinFn::Lfsr if args.len() == 3 => {
+            let (Some(taps_raw), Some(seed_raw), Some(steps)) = (
+                extract_u64_vec(rcx.arena, args[0]),
+                extract_u64_vec(rcx.arena, args[1]),
+                match rcx.arena.get(args[2]) {
+                    Node::Integer(n) => n.to_u64().map(|v| v as usize),
+                    _ => None,
+                },
+            ) else {
+                return Ok(before);
+            };
+            let taps: Vec<usize> = taps_raw.into_iter().map(|v| v as usize).collect();
+            let seed: Vec<u8> = seed_raw.into_iter().map(|v| (v & 1) as u8).collect();
+            match lfsr(&taps, &seed, steps) {
+                Ok(bits) => {
+                    let ids: Vec<ExprId> = bits
+                        .into_iter()
+                        .map(|b| rcx.arena.int(i64::from(b)))
+                        .collect::<Result<_, _>>()?;
+                    let cols = u16::try_from(ids.len()).unwrap_or(0);
+                    rcx.arena.matrix(1, cols, ids)
+                }
+                Err(_) => rcx.arena.constant(Constant::Undefined),
+            }
+        }
+        BuiltinFn::HammingEncode if args.len() == 1 => {
+            let Some(raw) = extract_u64_vec(rcx.arena, args[0]) else {
+                return Ok(before);
+            };
+            let bits: Vec<u8> = raw.into_iter().map(|v| (v & 1) as u8).collect();
+            match hamming_encode(&bits) {
+                Ok(cw) => {
+                    let ids: Vec<ExprId> = cw
+                        .into_iter()
+                        .map(|b| rcx.arena.int(i64::from(b)))
+                        .collect::<Result<_, _>>()?;
+                    let cols = u16::try_from(ids.len()).unwrap_or(0);
+                    rcx.arena.matrix(1, cols, ids)
+                }
+                Err(_) => rcx.arena.constant(Constant::Undefined),
+            }
+        }
+        BuiltinFn::HammingDecode if args.len() == 1 => {
+            let Some(raw) = extract_u64_vec(rcx.arena, args[0]) else {
+                return Ok(before);
+            };
+            let bits: Vec<u8> = raw.into_iter().map(|v| (v & 1) as u8).collect();
+            match hamming_decode(&bits) {
+                Ok((dec, errs)) => {
+                    let dec_ids: Vec<ExprId> = dec
+                        .into_iter()
+                        .map(|b| rcx.arena.int(i64::from(b)))
+                        .collect::<Result<_, _>>()?;
+                    let dec_cols = u16::try_from(dec_ids.len()).unwrap_or(0);
+                    let dec_vec = rcx.arena.matrix(1, dec_cols, dec_ids)?;
+                    let err_pos = errs.first().copied().unwrap_or(0);
+                    let err_id = rcx.arena.int(Integer::from(err_pos as u64))?;
+                    rcx.arena
+                        .apply_builtin(BuiltinFn::List, vec![dec_vec, err_id])
+                }
+                Err(_) => rcx.arena.constant(Constant::Undefined),
+            }
+        }
+        BuiltinFn::LinearCodeWeight if args.len() == 1 => {
+            let Node::Matrix {
+                rows,
+                cols,
+                entries,
+            } = rcx.arena.get(args[0]).clone()
+            else {
+                return Ok(before);
+            };
+            let r_cnt = usize::from(rows);
+            let c_cnt = usize::from(cols);
+            let mut gen_mat = Vec::with_capacity(r_cnt);
+            for r in 0..r_cnt {
+                let mut row = Vec::with_capacity(c_cnt);
+                for c in 0..c_cnt {
+                    let Node::Integer(n) = rcx.arena.get(entries[r * c_cnt + c]) else {
+                        return Ok(before);
+                    };
+                    row.push((n.to_i64().unwrap_or(0).rem_euclid(2)) as u8);
+                }
+                gen_mat.push(row);
+            }
+            match linear_code_weight(&gen_mat) {
+                Ok(d_min) => rcx.arena.int(Integer::from(d_min as u64)),
+                Err(_) => rcx.arena.constant(Constant::Undefined),
+            }
+        }
         _ => Ok(before),
     }
+}
+
+fn extract_u64_vec(arena: &mathrix_ir::Arena, id: ExprId) -> Option<Vec<u64>> {
+    let slice: &[ExprId] = match arena.get(id) {
+        Node::Matrix { entries, .. } => entries,
+        Node::Apply(Func::Builtin(BuiltinFn::List), args) => args,
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(slice.len());
+    for &e in slice {
+        let Node::Integer(n) = arena.get(e) else {
+            return None;
+        };
+        out.push(n.to_u64()?);
+    }
+    Some(out)
 }
 
 fn record_nt_step(rcx: &mut RewriteCtx<'_>, rule: &'static str, before: ExprId, after: ExprId) {
@@ -1293,5 +1499,51 @@ mod tests {
             assert!(!tr.is_empty() && tr != rule.0, "missing TR key {}", rule.0);
             assert_ne!(en, tr, "EN and TR identical for {}", rule.0);
         }
+    }
+
+    #[test]
+    fn sprint12_elliptic_curves_crypto_and_coding_theory_work_cleanly() {
+        // Curve y^2 = x^3 + 2x + 2 (mod 17), P = (5, 1): 2P = (6, 3), 19P = O (order 19).
+        assert_eq!(eval_nt_str("ec_add(17, 2, 2, 5, 1, 5, 1)"), "[6, 3]");
+        assert_eq!(eval_nt_str("ec_mul(17, 2, 2, 2, 5, 1)"), "[6, 3]");
+        assert_eq!(eval_nt_str("ec_mul(17, 2, 2, 19, 5, 1)"), "inf");
+        let pts_out = eval_nt_str("ec_points(17, 2, 2)");
+        assert!(
+            pts_out.starts_with("list(19,"),
+            "expected order 19 for y^2=x^3+2x+2 mod 17, got {pts_out}"
+        );
+
+        // Diffie-Hellman: p=23, g=5, a=6, b=15 -> A=8, B=19, shared=2
+        assert_eq!(eval_nt_str("dh_exchange(23, 5, 6, 15)"), "list(8, 19, 2)");
+
+        // FIPS-197 AES S-Box & GF(2^8) multiplication vectors
+        assert_eq!(eval_nt_str("aes_sbox(0)"), "99"); // 0x63
+        assert_eq!(eval_nt_str("aes_sbox(83)"), "237"); // 0x53 -> 0xED
+        assert_eq!(eval_nt_str("aes_sbox(255)"), "22"); // 0xFF -> 0x16
+        assert_eq!(eval_nt_str("aes_gf_mul(87, 131)"), "193"); // 0x57 * 0x83 = 0xC1
+
+        // 4-bit maximal-length LFSR (taps [4, 3], seed [1, 0, 0, 1]) has period 15
+        let seq = lfsr(&[4, 3], &[1, 0, 0, 1], 16).unwrap();
+        assert_eq!(seq.len(), 16);
+        assert_eq!(seq[0], seq[15]);
+        assert_eq!(
+            eval_nt_str("lfsr([4, 3], [1, 0, 0, 1], 5)"),
+            "[1, 0, 0, 1, 1]"
+        );
+
+        // Hamming(7,4) encode + single-bit flip syndrome decode
+        assert_eq!(
+            eval_nt_str("hamming_encode([1, 0, 1, 1])"),
+            "[0, 1, 1, 0, 0, 1, 1]"
+        );
+        // Flip bit #5 (1-based: 0 -> 1): [0, 1, 1, 0, 1, 1, 1] -> decodes back to [1, 0, 1, 1], err=5
+        assert_eq!(
+            eval_nt_str("hamming_decode([0, 1, 1, 0, 1, 1, 1])"),
+            "list([1, 0, 1, 1], 5)"
+        );
+
+        // Hamming(7,4) generator matrix has exact minimum distance d_min = 3
+        let g = "[[1,0,0,0,1,1,0],[0,1,0,0,1,0,1],[0,0,1,0,0,1,1],[0,0,0,1,1,1,1]]";
+        assert_eq!(eval_nt_str(&format!("linear_code_weight({g})")), "3");
     }
 }

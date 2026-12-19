@@ -38,13 +38,18 @@ cast_possible_wrap = "allow"
 
 [dependencies]
 mathrix-calculus.workspace = true
+mathrix-eval.workspace = true
+mathrix-eval-vm.workspace = true
+mathrix-gpu.workspace = true
 mathrix-ir.workspace = true
 mathrix-linalg.workspace = true
 mathrix-nt.workspace = true
 mathrix-num.workspace = true
+mathrix-numeric.workspace = true
 mathrix-ode.workspace = true
 mathrix-proto.workspace = true
 mathrix-rules.workspace = true
+mathrix-scenes.workspace = true
 mathrix-simplify.workspace = true
 mathrix-solve.workspace = true
 mathrix-steps.workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "mathrix-scenes"
+description = "Differential geometry (Frenet-Serret, surface curvature), conic classification, 2D isometries, and complex residues for MathRix"
+license = "GPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-calculus.workspace = true
+mathrix-ir.workspace = true
+mathrix-num.workspace = true
+mathrix-rules.workspace = true
+mathrix-simplify.workspace = true
+mathrix-steps.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+mathrix-syntax.workspace = true

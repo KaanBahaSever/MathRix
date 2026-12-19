@@ -24,13 +24,19 @@ fn every_implemented_op_spec_golden_example_passes_worker_eval() {
                 run_eval(&mut state, ex.input, &EvalOpts::default(), &cancel).unwrap_or_else(|e| {
                     panic!("OpSpec `{}` input `{}` failed: {e:?}", spec.id, ex.input)
                 });
+            let exact_ok = res.exact_code.contains(ex.expected_exact_contains);
+            let dec_ok = res
+                .decimal_guaranteed
+                .as_deref()
+                .is_some_and(|d| d.contains(ex.expected_exact_contains));
             assert!(
-                res.exact_code.contains(ex.expected_exact_contains),
-                "OpSpec `{}` input `{}` expected exact_code to contain `{}`, got `{}`",
+                exact_ok || dec_ok,
+                "OpSpec `{}` input `{}` expected exact_code `{}` or decimal `{:?}` to contain `{}`",
                 spec.id,
                 ex.input,
-                ex.expected_exact_contains,
-                res.exact_code
+                res.exact_code,
+                res.decimal_guaranteed,
+                ex.expected_exact_contains
             );
             verified_count += 1;
         }

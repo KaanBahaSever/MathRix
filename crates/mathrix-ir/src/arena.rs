@@ -195,6 +195,66 @@ pub enum BuiltinFn {
     DSolve,
     /// Numerical Dormand–Prince RK45 ODE solver `rk45(rhs, x, y, x0, y0, x1)`.
     Rk45,
+    /// Dynamic FLINT 3 / Arb bridge diagnostic status `flint_status()`.
+    FlintStatus,
+    /// Deterministic seeded Monte Carlo integral `mc_integrate(expr, var, a, b[, samples[, seed]])`.
+    McIntegrate,
+    /// Bisection root-finder `root_bisect(expr, var, a, b[, tol[, max_iter]])`.
+    RootBisect,
+    /// Newton–Raphson root-finder `root_newton(expr, var, x0[, tol[, max_iter]])`.
+    RootNewton,
+    /// Secant root-finder `root_secant(expr, var, x0, x1[, tol[, max_iter]])`.
+    RootSecant,
+    /// Fixed-point iteration `fixed_point(g_expr, var, x0[, tol[, max_iter]])`.
+    FixedPoint,
+    /// Exact rational Lagrange interpolating polynomial `interp_lagrange(xs, ys[, var])`.
+    InterpLagrange,
+    /// Composite Simpson quadrature `quad_simpson(expr, var, a, b[, n])`.
+    QuadSimpson,
+    /// Gauss–Legendre quadrature `quad_gauss(expr, var, a, b[, order])`.
+    QuadGauss,
+    /// Exact rational 2-Phase Simplex LP `lp_solve(c, A, b)`.
+    LpSolve,
+    /// Exact rational Branch-and-Bound ILP `ilp_solve(c, A, b)`.
+    IlpSolve,
+    /// Net Present Value `npv(rate, cashflows)`.
+    Npv,
+    /// Internal Rate of Return `irr(cashflows)`.
+    Irr,
+    /// Loan amortization summary `amortize(principal, periodic_rate, periods)`.
+    Amortize,
+    /// Black–Scholes European option prices & Greeks `black_scholes(S, K, r, sigma, T)`.
+    BlackScholes,
+    /// Symbolic 3D Frenet–Serret frame, curvature, and torsion `frenet([x,y,z], t)`.
+    Frenet,
+    /// Symbolic surface fundamental forms and Gaussian/Mean curvatures `surface_curvature([x,y,z], u, v)`.
+    SurfaceCurvature,
+    /// Exact rational conic section classifier `conic_classify(A, B, C, D, E, F)`.
+    ConicClassify,
+    /// Exact 2D Euclidean isometry `isometry_2d(kind, params, [x, y])`.
+    Isometry2D,
+    /// Complex isolated pole residue `residue(expr, z, z0)`.
+    Residue,
+    /// Elliptic curve point addition over `𝔽_p` `ec_add(p, a, b, x1, y1, x2, y2)`.
+    EcAdd,
+    /// Elliptic curve scalar multiplication over `𝔽_p` `ec_mul(p, a, b, k, x, y)`.
+    EcMul,
+    /// Enumerate points and group order of `E(𝔽_p)` `ec_points(p, a, b)`.
+    EcPoints,
+    /// Diffie–Hellman key exchange `dh_exchange(p, g, a, b)`.
+    DhExchange,
+    /// FIPS-197 AES `SubBytes` S-Box `aes_sbox(byte)`.
+    AesSbox,
+    /// AES GF(2^8) polynomial multiplication `aes_gf_mul(a, b)`.
+    AesGfMul,
+    /// Linear Feedback Shift Register `lfsr(taps, seed, steps)`.
+    Lfsr,
+    /// Hamming(7,4) error-correcting encoder `hamming_encode(bits)`.
+    HammingEncode,
+    /// Hamming(7,4) syndrome decoder `hamming_decode(bits)`.
+    HammingDecode,
+    /// Minimum Hamming distance `d_min` of a binary linear code `linear_code_weight(G)`.
+    LinearCodeWeight,
 }
 
 impl BuiltinFn {
@@ -254,6 +314,36 @@ impl BuiltinFn {
             Self::UnitConvert => "convert",
             Self::DSolve => "dsolve",
             Self::Rk45 => "rk45",
+            Self::FlintStatus => "flint_status",
+            Self::McIntegrate => "mc_integrate",
+            Self::RootBisect => "root_bisect",
+            Self::RootNewton => "root_newton",
+            Self::RootSecant => "root_secant",
+            Self::FixedPoint => "fixed_point",
+            Self::InterpLagrange => "interp_lagrange",
+            Self::QuadSimpson => "quad_simpson",
+            Self::QuadGauss => "quad_gauss",
+            Self::LpSolve => "lp_solve",
+            Self::IlpSolve => "ilp_solve",
+            Self::Npv => "npv",
+            Self::Irr => "irr",
+            Self::Amortize => "amortize",
+            Self::BlackScholes => "black_scholes",
+            Self::Frenet => "frenet",
+            Self::SurfaceCurvature => "surface_curvature",
+            Self::ConicClassify => "conic_classify",
+            Self::Isometry2D => "isometry_2d",
+            Self::Residue => "residue",
+            Self::EcAdd => "ec_add",
+            Self::EcMul => "ec_mul",
+            Self::EcPoints => "ec_points",
+            Self::DhExchange => "dh_exchange",
+            Self::AesSbox => "aes_sbox",
+            Self::AesGfMul => "aes_gf_mul",
+            Self::Lfsr => "lfsr",
+            Self::HammingEncode => "hamming_encode",
+            Self::HammingDecode => "hamming_decode",
+            Self::LinearCodeWeight => "linear_code_weight",
         }
     }
 
@@ -319,6 +409,36 @@ impl BuiltinFn {
             ("convert", 3) => Some(Self::UnitConvert),
             ("dsolve", 3..=5) => Some(Self::DSolve),
             ("rk45", 6) => Some(Self::Rk45),
+            ("flint_status", 0) => Some(Self::FlintStatus),
+            ("mc_integrate" | "monte_carlo", 4..=6) => Some(Self::McIntegrate),
+            ("root_bisect" | "bisect", 4..=6) => Some(Self::RootBisect),
+            ("root_newton" | "newton", 3..=5) => Some(Self::RootNewton),
+            ("root_secant" | "secant", 4..=6) => Some(Self::RootSecant),
+            ("fixed_point", 3..=5) => Some(Self::FixedPoint),
+            ("interp_lagrange" | "lagrange", 2..=3) => Some(Self::InterpLagrange),
+            ("quad_simpson" | "simpson", 4..=5) => Some(Self::QuadSimpson),
+            ("quad_gauss" | "gauss_quad", 4..=5) => Some(Self::QuadGauss),
+            ("lp_solve", 3) => Some(Self::LpSolve),
+            ("ilp_solve", 3) => Some(Self::IlpSolve),
+            ("npv", 2) => Some(Self::Npv),
+            ("irr", 1) => Some(Self::Irr),
+            ("amortize", 3) => Some(Self::Amortize),
+            ("black_scholes", 5) => Some(Self::BlackScholes),
+            ("frenet", 2) => Some(Self::Frenet),
+            ("surface_curvature", 3) => Some(Self::SurfaceCurvature),
+            ("conic_classify", 6) => Some(Self::ConicClassify),
+            ("isometry_2d", 3) => Some(Self::Isometry2D),
+            ("residue", 3) => Some(Self::Residue),
+            ("ec_add", 7) => Some(Self::EcAdd),
+            ("ec_mul", 6) => Some(Self::EcMul),
+            ("ec_points", 3) => Some(Self::EcPoints),
+            ("dh_exchange", 4) => Some(Self::DhExchange),
+            ("aes_sbox", 1) => Some(Self::AesSbox),
+            ("aes_gf_mul", 2) => Some(Self::AesGfMul),
+            ("lfsr", 3) => Some(Self::Lfsr),
+            ("hamming_encode", 1) => Some(Self::HammingEncode),
+            ("hamming_decode", 1) => Some(Self::HammingDecode),
+            ("linear_code_weight", 1) => Some(Self::LinearCodeWeight),
             _ => None,
         }
     }

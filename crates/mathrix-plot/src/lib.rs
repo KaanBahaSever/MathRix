@@ -5,9 +5,11 @@
 //! Powered by `mathrix-eval-vm` (interval-guarded pole/asymptote splitting + bisection roots) and
 //! `mathrix-theme` (Okabe-Ito colorblind-safe series palettes).
 
+pub mod rich_scenes;
 pub mod view;
 pub mod viewport;
 
+pub use rich_scenes::{OrbitCamera, RichSceneData, compile_rich_scene, paint_rich_scene};
 pub use view::{
     PlotLabels, PlotSeriesSpec, PlotView, PlotViewEvent, RootMarker, SampledScene,
     SampledSeriesEntry, compile_plot_program, sample_plot_config, sample_series_headless,

@@ -192,6 +192,31 @@ enum AppPage {
     Graphing,
 }
 
+/// Interactive visualization mode inside the `Graphing` studio (`2D | 3D | Field | Complex`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum GraphMode {
+    #[default]
+    Plot2D,
+    Plot3D,
+    Field,
+    Complex,
+}
+
+impl GraphMode {
+    const ALL: [Self; 4] = [Self::Plot2D, Self::Plot3D, Self::Field, Self::Complex];
+
+    const fn label(self, is_tr: bool) -> &'static str {
+        match (self, is_tr) {
+            (Self::Plot2D, _) => "2D",
+            (Self::Plot3D, _) => "3D",
+            (Self::Field, false) => "Field",
+            (Self::Field, true) => "Alan",
+            (Self::Complex, false) => "Complex",
+            (Self::Complex, true) => "Kompleks",
+        }
+    }
+}
+
 /// Pure, testable state model for the multi-curve `Graphing` studio sidebar & canvas.
 #[derive(Clone, Debug, Default)]
 struct GraphStudioState {
@@ -290,6 +315,7 @@ pub(crate) struct MathrixWorkspace {
     graph_input: Entity<ExprInput>,
     graph_plot_view: Entity<PlotView>,
     graph_studio: GraphStudioState,
+    graph_mode: GraphMode,
     fullscreen_plot: Option<FullscreenPlotOverlay>,
     _subscriptions: Vec<Subscription>,
     bridge: WorkerBridge,
@@ -433,6 +459,7 @@ impl MathrixWorkspace {
             graph_input,
             graph_plot_view,
             graph_studio: GraphStudioState::new(),
+            graph_mode: GraphMode::Plot2D,
             fullscreen_plot: None,
             _subscriptions: vec![
                 sub_input,
@@ -515,6 +542,43 @@ impl MathrixWorkspace {
         }
     }
 
+    fn activate_rich_graph(
+        &mut self,
+        mode: GraphMode,
+        kind: SceneKind,
+        expr: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.graph_mode = mode;
+        self.graph_plot_view.update(cx, |pv, cx| {
+            pv.set_rich_scene(kind, expr, cx);
+        });
+        cx.notify();
+    }
+
+    fn switch_graph_mode(&mut self, mode: GraphMode, cx: &mut Context<'_, Self>) {
+        self.graph_mode = mode;
+        match mode {
+            GraphMode::Plot2D => self.sync_graph_studio_plot(cx),
+            GraphMode::Plot3D => {
+                self.graph_plot_view.update(cx, |pv, cx| {
+                    pv.set_rich_scene(SceneKind::Surface3D, "x^2 - y^2", cx);
+                });
+            }
+            GraphMode::Field => {
+                self.graph_plot_view.update(cx, |pv, cx| {
+                    pv.set_rich_scene(SceneKind::PhasePortrait, "[y, -sin(x)]", cx);
+                });
+            }
+            GraphMode::Complex => {
+                self.graph_plot_view.update(cx, |pv, cx| {
+                    pv.set_rich_scene(SceneKind::DomainColoring, "(z^2 - 1)/(z^2 + 1)", cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
     fn add_curve_to_graphing(
         &mut self,
         raw: &str,
@@ -529,6 +593,37 @@ impl MathrixWorkspace {
         }
         let mark = self.decimal_setting.resolved_mark(self.lang);
         let canonical = normalize_input_to_dot(trimmed, mark);
+        if self.graph_mode != GraphMode::Plot2D && !switch_to_page {
+            let rich_kind = match self.graph_mode {
+                GraphMode::Plot3D => {
+                    if canonical.starts_with('[') {
+                        SceneKind::Frenet3D
+                    } else {
+                        SceneKind::Surface3D
+                    }
+                }
+                GraphMode::Field => {
+                    if canonical.starts_with("[[") {
+                        SceneKind::LpPolytope
+                    } else if canonical.starts_with('[') {
+                        SceneKind::PhasePortrait
+                    } else {
+                        SceneKind::ModularEC
+                    }
+                }
+                GraphMode::Complex => SceneKind::DomainColoring,
+                GraphMode::Plot2D => unreachable!(),
+            };
+            self.graph_plot_view.update(cx, |pv, cx| {
+                pv.set_rich_scene(rich_kind, &canonical, cx);
+            });
+            if let Some(w) = window {
+                self.graph_input.update(cx, |inp, cx| inp.clear(w, cx));
+            }
+            cx.notify();
+            return;
+        }
+        self.graph_mode = GraphMode::Plot2D;
         let parsed = parse(&canonical, &ParseConfig::default());
         let kind = if detect_polar_curve(&parsed.ast).is_some() {
             SceneKind::Polar2D
@@ -5181,6 +5276,52 @@ impl MathrixWorkspace {
                             .flex_col()
                             .gap(px(8.0))
                             .child(
+                                // Sprint 12 Graphing Studio Mode Switcher: 2D | 3D | Field | Complex
+                                div()
+                                    .w_full()
+                                    .p(px(2.0))
+                                    .rounded(px(9.0))
+                                    .bg(to_gpui(c.bg))
+                                    .border_1()
+                                    .border_color(to_gpui(c.border))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .children(GraphMode::ALL.into_iter().enumerate().map(
+                                        |(idx, mode)| {
+                                            let active = self.graph_mode == mode;
+                                            div()
+                                                .id(("graph-mode-tab", idx))
+                                                .flex_1()
+                                                .cursor_pointer()
+                                                .py(px(4.0))
+                                                .rounded(px(7.0))
+                                                .bg(to_gpui(if active {
+                                                    c.chip_primary_bg
+                                                } else {
+                                                    c.bg
+                                                }))
+                                                .flex()
+                                                .justify_center()
+                                                .text_size(px(11.0))
+                                                .font_weight(if active {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::MEDIUM
+                                                })
+                                                .text_color(to_gpui(if active {
+                                                    c.chip_primary_text
+                                                } else {
+                                                    c.muted
+                                                }))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.switch_graph_mode(mode, cx);
+                                                }))
+                                                .child(mode.label(is_tr))
+                                        },
+                                    )),
+                            )
+                            .child(
                                 div()
                                     .flex()
                                     .items_center()
@@ -5269,7 +5410,138 @@ impl MathrixWorkspace {
                                     .flex()
                                     .flex_col()
                                     .gap(px(8.0))
-                                    .when(curve_rows.is_empty(), |col| {
+                                    .when(self.graph_mode != GraphMode::Plot2D, |col| {
+                                        let mode = self.graph_mode;
+                                        let (hint, presets): (&str, &[(&str, SceneKind, &str)]) =
+                                            match mode {
+                                                GraphMode::Plot3D => (
+                                                    if is_tr {
+                                                        "Sürükleyerek 3B döndürün · tekerlek ile yakınlaştırın:"
+                                                    } else {
+                                                        "Drag to orbit 3D camera · scroll to zoom:"
+                                                    },
+                                                    &[
+                                                        (
+                                                            "Saddle z = x^2 - y^2",
+                                                            SceneKind::Surface3D,
+                                                            "x^2 - y^2",
+                                                        ),
+                                                        (
+                                                            "Ripple sin(sqrt(x^2+y^2))",
+                                                            SceneKind::Surface3D,
+                                                            "sin(sqrt(x^2 + y^2))",
+                                                        ),
+                                                        (
+                                                            "Helix Frenet (T,N,B)",
+                                                            SceneKind::Frenet3D,
+                                                            "[cos(t), sin(t), t/3]",
+                                                        ),
+                                                    ],
+                                                ),
+                                                GraphMode::Field => (
+                                                    if is_tr {
+                                                        "Vektör alanı, RK45 faz portresi, LP politopu & Modüler EC:"
+                                                    } else {
+                                                        "Vector fields, RK45 phase portraits, LP polytope & Modular EC:"
+                                                    },
+                                                    &[
+                                                        (
+                                                            "Rotation Field [-y, x]",
+                                                            SceneKind::VectorField,
+                                                            "[-y, x]",
+                                                        ),
+                                                        (
+                                                            "Pendulum Phase [y, -sin(x)]",
+                                                            SceneKind::PhasePortrait,
+                                                            "[y, -sin(x)]",
+                                                        ),
+                                                        (
+                                                            "LP Feasible Polytope",
+                                                            SceneKind::LpPolytope,
+                                                            "[[1, 0, 4], [0, 2, 12], [3, 2, 18]]",
+                                                        ),
+                                                        (
+                                                            "Modular EC E(F_17)",
+                                                            SceneKind::ModularEC,
+                                                            "17, 2, 2",
+                                                        ),
+                                                    ],
+                                                ),
+                                                GraphMode::Complex => (
+                                                    if is_tr {
+                                                        "HSV faz & genlik konturlu Kompleks Domain Coloring:"
+                                                    } else {
+                                                        "HSV phase & modulus-contour Complex Domain Coloring:"
+                                                    },
+                                                    &[
+                                                        (
+                                                            "(z^2 - 1)/(z^2 + 1)",
+                                                            SceneKind::DomainColoring,
+                                                            "(z^2 - 1)/(z^2 + 1)",
+                                                        ),
+                                                        (
+                                                            "Essential Pole exp(1/z)",
+                                                            SceneKind::DomainColoring,
+                                                            "exp(1/z)",
+                                                        ),
+                                                        (
+                                                            "Complex sin(z)",
+                                                            SceneKind::DomainColoring,
+                                                            "sin(z)",
+                                                        ),
+                                                        (
+                                                            "Roots of Unity z^3 - 1",
+                                                            SceneKind::DomainColoring,
+                                                            "z^3 - 1",
+                                                        ),
+                                                    ],
+                                                ),
+                                                GraphMode::Plot2D => ("", &[]),
+                                            };
+                                        col.child(
+                                            div()
+                                                .px(px(4.0))
+                                                .text_size(px(11.5))
+                                                .text_color(to_gpui(c.muted))
+                                                .child(hint),
+                                        )
+                                        .children(presets.iter().enumerate().map(
+                                            |(idx, &(label, kind, expr))| {
+                                                div()
+                                                    .id(("graph-rich-preset", idx))
+                                                    .cursor_pointer()
+                                                    .px(px(10.0))
+                                                    .py(px(8.0))
+                                                    .rounded(px(9.0))
+                                                    .bg(to_gpui(c.card))
+                                                    .border_1()
+                                                    .border_color(to_gpui(c.border))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.activate_rich_graph(
+                                                            mode, kind, expr, cx,
+                                                        );
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(to_gpui(c.text))
+                                                            .child(label),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(CODE_FONT_FAMILY)
+                                                            .text_size(px(10.5))
+                                                            .text_color(to_gpui(c.muted))
+                                                            .child(expr),
+                                                    )
+                                            },
+                                        ))
+                                    })
+                                    .when(self.graph_mode == GraphMode::Plot2D && curve_rows.is_empty(), |col| {
                                         col.child(
                                             div()
                                                 .px(px(4.0))

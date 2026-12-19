@@ -1,0 +1,24 @@
+[package]
+name = "mathrix-numeric"
+description = "Numerical analysis (root finding, interpolation, quadrature), exact rational Q LP/ILP, and financial mathematics for MathRix"
+license = "GPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mathrix-calculus.workspace = true
+mathrix-eval-vm.workspace = true
+mathrix-ir.workspace = true
+mathrix-num.workspace = true
+mathrix-rules.workspace = true
+mathrix-simplify.workspace = true
+mathrix-steps.workspace = true
+thiserror.workspace = true

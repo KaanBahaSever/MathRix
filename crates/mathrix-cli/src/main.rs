@@ -112,6 +112,12 @@ enum Commands {
         #[arg(long, alias = "mem-limit-mb", default_value_t = 2048)]
         mem: u64,
     },
+    /// Inspect optional FLINT 3 dynamic bridge availability and pure-Rust fallback status.
+    FlintStatus {
+        /// Output structured JSON status payload.
+        #[arg(long)]
+        json: bool,
+    },
     /// Internal isolated MXP1 worker subprocess (invoked automatically by GUI/CLI/MCP).
     #[command(hide = true)]
     Worker {
@@ -345,8 +351,25 @@ fn main() -> ExitCode {
             timeout,
             mem,
         } => run_mcp(live_pipe, live_token, timeout, mem),
+        Commands::FlintStatus { json } => run_flint_status(json),
     };
     ExitCode::from(code as u8)
+}
+
+fn run_flint_status(json: bool) -> i32 {
+    let st = mathrix_eval::flint_status();
+    if json {
+        match serde_json::to_string_pretty(&st) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("json serialization error: {e}");
+                return EXIT_RUNTIME_LIMIT;
+            }
+        }
+    } else {
+        println!("{}", st.summary_line());
+    }
+    0
 }
 
 fn run_eval(expr: String, common: &CommonArgs) -> i32 {

@@ -21,6 +21,7 @@ members = [
     "crates/mathrix-ode",
     "crates/mathrix-units",
     "crates/mathrix-plot",
+    "crates/mathrix-gpu",
     "crates/mathrix-editor",
     "crates/mathrix-steps",
     "crates/mathrix-rules",
@@ -29,6 +30,9 @@ members = [
     "crates/mathrix-calculus",
     "crates/mathrix-nt",
     "crates/mathrix-solve",
+    "crates/mathrix-eval",
+    "crates/mathrix-numeric",
+    "crates/mathrix-scenes",
     "crates/mathrix-registry",
     "crates/mathrix-worker",
     "crates/mathrix-mcp",
@@ -83,6 +87,7 @@ mathrix-linalg = { version = "0.1.0-alpha.0", path = "crates/mathrix-linalg" }
 mathrix-ode = { version = "0.1.0-alpha.0", path = "crates/mathrix-ode" }
 mathrix-units = { version = "0.1.0-alpha.0", path = "crates/mathrix-units" }
 mathrix-plot = { version = "0.1.0-alpha.0", path = "crates/mathrix-plot" }
+mathrix-gpu = { version = "0.1.0-alpha.0", path = "crates/mathrix-gpu" }
 mathrix-editor = { version = "0.1.0-alpha.0", path = "crates/mathrix-editor" }
 mathrix-steps = { version = "0.1.0-alpha.0", path = "crates/mathrix-steps" }
 mathrix-rules = { version = "0.1.0-alpha.0", path = "crates/mathrix-rules" }
@@ -91,6 +96,9 @@ mathrix-classify = { version = "0.1.0-alpha.0", path = "crates/mathrix-classify"
 mathrix-calculus = { version = "0.1.0-alpha.0", path = "crates/mathrix-calculus" }
 mathrix-nt = { version = "0.1.0-alpha.0", path = "crates/mathrix-nt" }
 mathrix-solve = { version = "0.1.0-alpha.0", path = "crates/mathrix-solve" }
+mathrix-eval = { version = "0.1.0-alpha.0", path = "crates/mathrix-eval" }
+mathrix-numeric = { version = "0.1.0-alpha.0", path = "crates/mathrix-numeric" }
+mathrix-scenes = { version = "0.1.0-alpha.0", path = "crates/mathrix-scenes" }
 mathrix-worker = { version = "0.1.0-alpha.0", path = "crates/mathrix-worker" }
 mathrix-mcp = { version = "0.1.0-alpha.0", path = "crates/mathrix-mcp" }
 
@@ -109,6 +117,7 @@ toml = "0.8"
 tiny-skia = "0.12"
 flate2 = "1.1"
 image = { version = "0.25", default-features = false }
+libloading = "0.8"
 unicode-ident = "1.0"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

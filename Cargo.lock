@@ -2882,6 +2882,7 @@ name = "mathrix-cli"
 version = "0.1.0-alpha.0"
 dependencies = [
  "clap",
+ "mathrix-eval",
  "mathrix-export",
  "mathrix-mcp",
  "mathrix-proto",
@@ -2901,6 +2902,16 @@ dependencies = [
  "mathrix-syntax",
  "mathrix-theme",
  "smallvec",
+]
+
+[[package]]
+name = "mathrix-eval"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "libloading",
+ "mathrix-num",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -2930,6 +2941,18 @@ dependencies = [
  "thiserror",
  "tiny-skia",
  "ttf-parser",
+]
+
+[[package]]
+name = "mathrix-gpu"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "bytemuck",
+ "mathrix-ir",
+ "mathrix-syntax",
+ "pollster",
+ "thiserror",
+ "wgpu",
 ]
 
 [[package]]
@@ -3006,6 +3029,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathrix-numeric"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-calculus",
+ "mathrix-eval-vm",
+ "mathrix-ir",
+ "mathrix-num",
+ "mathrix-rules",
+ "mathrix-simplify",
+ "mathrix-steps",
+ "thiserror",
+]
+
+[[package]]
 name = "mathrix-ode"
 version = "0.1.0-alpha.0"
 dependencies = [
@@ -3020,11 +3057,15 @@ name = "mathrix-plot"
 version = "0.1.0-alpha.0"
 dependencies = [
  "gpui",
+ "image",
  "mathrix-eval-vm",
+ "mathrix-gpu",
  "mathrix-ir",
+ "mathrix-ode",
  "mathrix-proto",
  "mathrix-syntax",
  "mathrix-theme",
+ "smallvec",
 ]
 
 [[package]]
@@ -3054,6 +3095,21 @@ dependencies = [
  "mathrix-num",
  "mathrix-steps",
  "smallvec",
+]
+
+[[package]]
+name = "mathrix-scenes"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "mathrix-calculus",
+ "mathrix-ir",
+ "mathrix-num",
+ "mathrix-rules",
+ "mathrix-simplify",
+ "mathrix-steps",
+ "mathrix-syntax",
+ "rustc-hash 2.1.5",
+ "thiserror",
 ]
 
 [[package]]
@@ -3128,13 +3184,18 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "libc",
  "mathrix-calculus",
+ "mathrix-eval",
+ "mathrix-eval-vm",
+ "mathrix-gpu",
  "mathrix-ir",
  "mathrix-linalg",
  "mathrix-nt",
  "mathrix-num",
+ "mathrix-numeric",
  "mathrix-ode",
  "mathrix-proto",
  "mathrix-rules",
+ "mathrix-scenes",
  "mathrix-simplify",
  "mathrix-solve",
  "mathrix-steps",

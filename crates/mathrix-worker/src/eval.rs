@@ -11,6 +11,9 @@ use mathrix_calculus::{
     diff, eval_diff_calls, eval_integrate_calls, eval_limit_calls, has_trig_of_var, polar_slope,
     used_degree_trig_in_calculus,
 };
+use mathrix_eval::flint_status;
+use mathrix_eval_vm::Program;
+use mathrix_gpu::monte_carlo_integrate;
 use mathrix_ir::{
     AngleMode, Arena, Assumptions, Budget, BuiltinFn, CancelToken, Constant, DisplayOptions,
     DomainMode, EvalContext, ExprId, Func, Interrupted, LowerError, Node, SymbolId, SymbolTable,
@@ -19,6 +22,7 @@ use mathrix_ir::{
 use mathrix_linalg::{LinalgError, eval_linalg_calls};
 use mathrix_nt::{eval_nt_calls, is_top_level_factor_call};
 use mathrix_num::{Ball, Precision, Rational};
+use mathrix_numeric::{NumericError, eval_numeric_calls};
 use mathrix_ode::{OdeError, eval_ode_calls};
 use mathrix_proto::{
     AngleDto, DiagnosticDto, DomainDto, ErrorDto, ErrorKind, EvalOpts, GoalDto, MetaDto,
@@ -26,6 +30,7 @@ use mathrix_proto::{
     SpanDto, VerdictDto, VerificationDto, VerificationStatusDto, ZeroEquivDto,
 };
 use mathrix_rules::RewriteCtx;
+use mathrix_scenes::{SceneError, eval_scene_calls};
 use mathrix_simplify::{
     SimplifyGoal, detect_huge_power, eval_ball_in_domain, eval_guaranteed_decimal_in_domain,
     simplify, substitute_symbols,
@@ -196,13 +201,14 @@ pub fn run_eval(
         );
         let expanded_calc = eval_calculus_directives(&mut rcx, expr).map_err(map_interrupted)?;
         let pre_linalg = simplify(&mut rcx, expanded_calc, goal).map_err(map_interrupted)?;
-        let after_units = eval_unit_convert_calls(rcx.arena, rcx.syms, pre_linalg, cancel)
+        let after_s12 = eval_sprint12_calls(&mut rcx, pre_linalg)?;
+        let after_units = eval_unit_convert_calls(rcx.arena, rcx.syms, after_s12, cancel)
             .map_err(map_unit_error)?;
         let after_linalg =
             eval_linalg_calls(rcx.arena, rcx.syms, after_units, eval_ctx.domain, cancel)
                 .map_err(map_linalg_error)?;
-        let pre_nt = if after_linalg == pre_linalg {
-            pre_linalg
+        let pre_nt = if after_linalg == after_s12 {
+            after_s12
         } else {
             simplify(&mut rcx, after_linalg, goal).map_err(map_interrupted)?
         };
@@ -231,13 +237,14 @@ pub fn run_eval(
         );
         let expanded_calc = eval_calculus_directives(&mut rcx, expr).map_err(map_interrupted)?;
         let pre_linalg = simplify(&mut rcx, expanded_calc, goal).map_err(map_interrupted)?;
-        let after_units = eval_unit_convert_calls(rcx.arena, rcx.syms, pre_linalg, cancel)
+        let after_s12 = eval_sprint12_calls(&mut rcx, pre_linalg)?;
+        let after_units = eval_unit_convert_calls(rcx.arena, rcx.syms, after_s12, cancel)
             .map_err(map_unit_error)?;
         let after_linalg =
             eval_linalg_calls(rcx.arena, rcx.syms, after_units, eval_ctx.domain, cancel)
                 .map_err(map_linalg_error)?;
-        let pre_nt = if after_linalg == pre_linalg {
-            pre_linalg
+        let pre_nt = if after_linalg == after_s12 {
+            after_s12
         } else {
             simplify(&mut rcx, after_linalg, goal).map_err(map_interrupted)?
         };
@@ -1661,6 +1668,147 @@ fn extract_unit_numeric(arena: &Arena, id: ExprId) -> Option<(Rational, i8)> {
             None
         }
         _ => None,
+    }
+}
+
+fn eval_sprint12_calls(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId, ErrorDto> {
+    let e1 = eval_flint_and_mc_calls(rcx, expr)?;
+    let e2 = eval_numeric_calls(rcx, e1).map_err(map_numeric_error)?;
+    eval_scene_calls(rcx, e2).map_err(map_scene_error)
+}
+
+fn eval_flint_and_mc_calls(rcx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId, ErrorDto> {
+    if rcx.cancel.is_cancelled() {
+        return Err(map_interrupted(Interrupted::Cancelled));
+    }
+    match rcx.arena.get(expr).clone() {
+        Node::Add(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs.iter().copied() {
+                out.push(eval_flint_and_mc_calls(rcx, x)?);
+            }
+            rcx.arena.add(out).map_err(map_interrupted)
+        }
+        Node::Mul(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs.iter().copied() {
+                out.push(eval_flint_and_mc_calls(rcx, x)?);
+            }
+            rcx.arena.mul(out).map_err(map_interrupted)
+        }
+        Node::Pow(b, e) => {
+            let nb = eval_flint_and_mc_calls(rcx, b)?;
+            let ne = eval_flint_and_mc_calls(rcx, e)?;
+            rcx.arena.pow(nb, ne).map_err(map_interrupted)
+        }
+        Node::Apply(Func::Builtin(BuiltinFn::FlintStatus), args) if args.is_empty() => {
+            let st = flint_status();
+            rcx.arena
+                .str_lit(st.summary_line())
+                .map_err(map_interrupted)
+        }
+        Node::Apply(Func::Builtin(BuiltinFn::McIntegrate), args)
+            if (4..=6).contains(&args.len()) =>
+        {
+            let Node::Symbol(var_sym) = *rcx.arena.get(args[1]) else {
+                return Err(ErrorDto {
+                    kind: ErrorKind::Domain,
+                    message: "mc_integrate second argument must be a variable symbol".to_owned(),
+                    span: None,
+                });
+            };
+            let prog = Program::compile(rcx.arena, rcx.syms, args[0], &[var_sym]).map_err(|e| {
+                ErrorDto {
+                    kind: ErrorKind::Domain,
+                    message: format!("mc_integrate failed compiling integrand: {e}"),
+                    span: None,
+                }
+            })?;
+            let a = expr_const_f64(rcx.arena, args[2])?;
+            let b = expr_const_f64(rcx.arena, args[3])?;
+            let samples = if args.len() >= 5 {
+                expr_const_f64(rcx.arena, args[4])?.max(16.0) as usize
+            } else {
+                50_000
+            };
+            let seed = if args.len() >= 6 {
+                expr_const_f64(rcx.arena, args[5])?.max(0.0) as u64
+            } else {
+                42
+            };
+            let res = monte_carlo_integrate(&[(a, b)], samples, seed, |pt| {
+                let mut out = [0.0_f64; 1];
+                prog.eval_batch_1d(&[pt[0]], &mut out);
+                out[0]
+            })
+            .map_err(|e| ErrorDto {
+                kind: ErrorKind::Domain,
+                message: e.to_string(),
+                span: None,
+            })?;
+            let est_r = Rational::from_decimal_str(&format!("{:.8}", res.estimate))
+                .unwrap_or_else(|_| Rational::zero());
+            let err_r = Rational::from_decimal_str(&format!("{:.8}", res.std_error))
+                .unwrap_or_else(|_| Rational::zero());
+            let est_id = rcx.arena.rat(est_r).map_err(map_interrupted)?;
+            let err_id = rcx.arena.rat(err_r).map_err(map_interrupted)?;
+            rcx.arena
+                .apply_builtin(BuiltinFn::List, vec![est_id, err_id])
+                .map_err(map_interrupted)
+        }
+        _ => Ok(expr),
+    }
+}
+
+fn expr_const_f64(arena: &Arena, id: ExprId) -> Result<f64, ErrorDto> {
+    match arena.get(id) {
+        Node::Integer(i) => Ok(Rational::from_integer(i.clone()).to_f64_lossy()),
+        Node::Rational(r) => Ok(r.to_f64_lossy()),
+        _ => {
+            let env: FxHashMap<SymbolId, Ball> = FxHashMap::default();
+            let b = eval_ball_in_domain(arena, id, &env, Precision::clamped(96), DomainMode::Real)
+                .ok_or_else(|| ErrorDto {
+                    kind: ErrorKind::Domain,
+                    message: "expected numeric bound".to_owned(),
+                    span: None,
+                })?;
+            let d = b.to_decimal(17).ok_or_else(|| ErrorDto {
+                kind: ErrorKind::Domain,
+                message: "non-finite numeric bound".to_owned(),
+                span: None,
+            })?;
+            d.to_canonical_string()
+                .parse::<f64>()
+                .map_err(|_| ErrorDto {
+                    kind: ErrorKind::Domain,
+                    message: "invalid numeric bound".to_owned(),
+                    span: None,
+                })
+        }
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn map_numeric_error(e: NumericError) -> ErrorDto {
+    ErrorDto {
+        kind: match e {
+            NumericError::Cancelled => ErrorKind::Cancelled,
+            _ => ErrorKind::Domain,
+        },
+        message: e.to_string(),
+        span: None,
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn map_scene_error(e: SceneError) -> ErrorDto {
+    ErrorDto {
+        kind: match e {
+            SceneError::Cancelled => ErrorKind::Cancelled,
+            SceneError::Domain(_) => ErrorKind::Domain,
+        },
+        message: e.to_string(),
+        span: None,
     }
 }
 

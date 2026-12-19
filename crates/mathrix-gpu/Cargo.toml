@@ -1,0 +1,26 @@
+[package]
+name = "mathrix-gpu"
+description = "MIT/Apache reusable GPU/CPU compute crate (df64 GEMM + Freivalds, Complex Domain Coloring, deterministic Monte Carlo) for MathRix"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["wgpu-compute"]
+wgpu-compute = ["dep:wgpu", "dep:pollster"]
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+mathrix-ir.workspace = true
+mathrix-syntax.workspace = true
+pollster = { version = "0.4", optional = true }
+thiserror.workspace = true
+wgpu = { version = "31.0", default-features = false, features = ["wgsl", "dx12", "vulkan", "metal"], optional = true }

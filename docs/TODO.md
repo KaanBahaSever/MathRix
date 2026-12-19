@@ -119,9 +119,16 @@
 
 ---
 
+## Sprint 12 — `v0.2` FLINT 3 Dynamic Bridge + `v0.3`/`v0.3.x` GPU (`13th MIT Wall`), Numerical Analysis/LP/Finance, 3D/Rich Scenes & Crypto/Coding (`v0.2` & `v0.3.x` Complete)
+- [x] **Optional Dynamic FLINT 3 / Arb / `qqbar` Bridge (`bridges/mathrix-flint-bridge/`, `tools/fetch_flint.ps1`, `crates/mathrix-eval`):** Real C11 shared library bridge (`flint_bridge.h`, `flint_bridge.c`, `CMakeLists.txt`, `README.md`) + local `conda-forge`/`pixi` `win-64` fetcher; isolated `libloading` dynamic loader (`FlintBackend::probe()`) with clean `BackendUnavailable` fallback to pure-Rust `dashu`/`Ball` + `flint_status()` worker/CLI diagnostic (`mathrix flint-status`)
+- [x] **13th MIT/Apache Reusable Crate (`crates/mathrix-gpu`, `MIT OR Apache-2.0`, `#![forbid(unsafe_code)]`):** `wgpu 31` WGSL compute + deterministic CPU fallback with `df64` GEMM + seeded Freivalds verification (automatic exact `f64` fallback + startup self-test), HSV phase + modulus-contour 2D Complex Domain Coloring (`render_domain_coloring_rgba`), and deterministic `Xoshiro256++` Monte Carlo integrator (`monte_carlo_integrate` / `mc_integrate`)
+- [x] **Numerical Analysis, Exact `ℚ` LP/ILP & Financial Math (`crates/mathrix-numeric`, `GPL-3.0-or-later`, `#![forbid(unsafe_code)]`):** `root_bisect`, `root_newton`, `root_secant`, `fixed_point` (with full iteration trace tables), exact rational `interp_lagrange`, `quad_simpson`, `quad_gauss`; zero-rounding-error 2-Phase Rational Simplex `lp_solve` (with dual shadow prices + unbounded/infeasible detection) + Branch-and-Bound `ilp_solve`; `npv`, `irr`, `amortize`, and `black_scholes` (Call/Put + analytical `Δ, Γ, Θ, Vega, ρ`)
+- [x] **Differential/Analytic Geometry, Complex Residues & Multi-Scene 3D/Field/Complex Plotting (`crates/mathrix-scenes`, `crates/mathrix-plot`, `crates/mathrix-app`):** Exact symbolic `frenet`, `surface_curvature` (`E,F,G,L,M,N,K,H`), `conic_classify`, `isometry_2d`, and `residue`; interactive orbit-draggable `Surface3D` & `Frenet3D`, `VectorField` & RK45 `PhasePortrait`, GPU-backed `DomainColoring`, `LpPolytope`, and `ModularEC` inside `PlotView` + `2D | 3D | Field | Complex` (`2D | 3D | Alan | Kompleks`) mode switcher in `Graphing` studio
+- [x] **Cryptography & Coding Theory (`crates/mathrix-nt`):** Elliptic curves over `𝔽_p` (`ec_add`, `ec_mul`, `ec_points`), Diffie–Hellman (`dh_exchange`), FIPS-197 `aes_sbox` & `aes_gf_mul`, `lfsr`, Hamming(7,4) `hamming_encode`/`hamming_decode` (syndrome single-bit repair), and exact binary linear code `d_min` (`linear_code_weight`); all 60+ `OpSpec`s live-verified in `mathrix-registry` and activated in `Ctrl+K` / `Ctrl+D` Courses
+
+---
+
 ## Upcoming Milestones (Tracked in `docs/ROADMAP.md`)
-- [ ] **`v0.2` Remainder:** `bridges/mathrix-flint-bridge` (`libloading` + `conda-forge` `win-64`), `qqbar`, Arb guaranteed digits
-- [ ] **`v0.3` Remainder & `v0.3.x`:** `mathrix-gpu` (`wgpu` + async readback), `mathrix-scenes` (Frenet, DomainColoring, NumericIterPlot, LP, ModularEC)
-- [ ] **`v0.4` & `v0.4.x`:** `mathrix-structures` + `mathrix-proof` Layer 1 (`Proven`/`Refuted`/`Unknown`), Lebesgue measure, Borel/Baire, finite topologies/σ-algebras/groups, Markov, PDE grids, GPU `df64` GEMM + Freivalds
+- [ ] **`v0.4` & `v0.4.x`:** `mathrix-structures` + `mathrix-proof` Layer 1 (`Proven`/`Refuted`/`Unknown`), Lebesgue measure, Borel/Baire, finite topologies/σ-algebras/groups, Markov, PDE grids
 - [ ] **`v0.5`:** Interactive Proof Notebook (Layer 2), Rubi Phase 2 compile-time rule compiler
 - [ ] **`v0.6+`:** `mathrix-lean` (external Lean 4 LSP), `mathrix-geom` (LM/DogLeg), optional PARI/GAP
