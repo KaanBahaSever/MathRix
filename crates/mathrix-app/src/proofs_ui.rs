@@ -2222,25 +2222,88 @@ impl MathrixWorkspace {
 // Clean Shared Visual Helpers
 // ============================================================================
 
+fn humanize_proof_method(method: &str, is_tr: bool) -> String {
+    match method {
+        "domain_hole" => if is_tr {
+            "Tanım kümesi tekilliği (bölme veya logaritma tanım boşluğu)"
+        } else {
+            "Domain singularity (expression undefined at a point in its domain)"
+        }
+        .to_owned(),
+        "symbolic_identity" => if is_tr {
+            "Sembolik cebirsel özdeşlik sadeleştirmesi"
+        } else {
+            "Symbolic algebraic identity simplification"
+        }
+        .to_owned(),
+        "quadratic_complete_square" => if is_tr {
+            "Tam kareye tamamlama ile gerçel işaret analizi"
+        } else {
+            "Real sign analysis via completing the square"
+        }
+        .to_owned(),
+        "propositional_truth_table" => if is_tr {
+            "Kesin önermeler mantığı doğruluk tablosu"
+        } else {
+            "Exhaustive propositional logic truth table"
+        }
+        .to_owned(),
+        "lebesgue_measure" => if is_tr {
+            "Kesin 1B Tarski / Lebesgue ölçü hesabı"
+        } else {
+            "Exact 1D Tarski / Lebesgue measure evaluation"
+        }
+        .to_owned(),
+        "real_set_property" => if is_tr {
+            "Gerçel küme topolojik / Borel sınıflandırması"
+        } else {
+            "Real-set topological / Borel classification"
+        }
+        .to_owned(),
+        "numeric_counterexample" => if is_tr {
+            "Sayısal nokta değerlendirmesiyle karşı-örnek"
+        } else {
+            "Counterexample found by exact/numeric point evaluation"
+        }
+        .to_owned(),
+        "step_proof_checker" => if is_tr {
+            "Adım adım etkileşimli ispat doğrulayıcı"
+        } else {
+            "Line-by-line interactive proof checker"
+        }
+        .to_owned(),
+        "eps_delta_limit" => if is_tr {
+            "1B ε–δ limit tanımı doğrulayıcısı"
+        } else {
+            "1D ε–δ limit definition verifier"
+        }
+        .to_owned(),
+        other => other.replace('_', " "),
+    }
+}
+
 fn render_verdict_banner(v: &Verdict, is_tr: bool, theme: &Theme) -> gpui::Div {
     let c = theme.colors;
     let (badge, accent, detail, ce) = match v {
         Verdict::Proven {
             method,
             certificate,
-        } => (
-            if is_tr {
-                "✓ İSPATLANDI (PROVEN)"
-            } else {
-                "✓ PROVEN"
-            },
-            theme.math.verdict_proven,
-            match certificate {
-                Some(cert) => format!("{method} · {cert}"),
-                None => method.clone(),
-            },
-            None,
-        ),
+        } => {
+            let pretty = humanize_proof_method(method, is_tr);
+            (
+                if is_tr {
+                    "✓ İSPATLANDI (PROVEN)"
+                } else {
+                    "✓ PROVEN"
+                },
+                theme.math.verdict_proven,
+                match certificate {
+                    Some(cert) => format!("{pretty} · {cert}"),
+                    None => pretty,
+                },
+                None,
+            )
+        }
         Verdict::Refuted {
             method,
             counterexample,
@@ -2251,7 +2314,7 @@ fn render_verdict_banner(v: &Verdict, is_tr: bool, theme: &Theme) -> gpui::Div {
                 "✕ REFUTED"
             },
             theme.math.verdict_refuted,
-            method.clone(),
+            humanize_proof_method(method, is_tr),
             Some(counterexample.clone()),
         ),
         Verdict::Unknown { reason } => (

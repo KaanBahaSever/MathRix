@@ -1819,16 +1819,19 @@ impl MathrixWorkspace {
                                             .text_size(px(12.5))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(to_gpui(c.muted))
-                                            .child(if sols.len() == 2 {
-                                                if is_tr {
-                                                    format!("Mod: {kind:?} · Belirsiz SSA — 2 Geçerli Üçgen Bulundu")
+                                            .child({
+                                                let mode_code = format!("{kind:?}").to_uppercase();
+                                                if sols.len() == 2 {
+                                                    if is_tr {
+                                                        format!("Mod: {mode_code} · Belirsiz SSA — 2 Geçerli Üçgen Bulundu")
+                                                    } else {
+                                                        format!("Mode: {mode_code} · Ambiguous SSA — 2 Valid Triangles Found")
+                                                    }
+                                                } else if is_tr {
+                                                    format!("Mod: {mode_code} · Tekil Çözüm")
                                                 } else {
-                                                    format!("Mode: {kind:?} · Ambiguous SSA — 2 Valid Triangles Found")
+                                                    format!("Mode: {mode_code} · Unique Solution")
                                                 }
-                                            } else if is_tr {
-                                                format!("Mod: {kind:?} · Tekil Çözüm")
-                                            } else {
-                                                format!("Mode: {kind:?} · Unique Solution")
                                             }),
                                     )
                                     .child(secondary_btn(

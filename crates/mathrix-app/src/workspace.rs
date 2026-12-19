@@ -5586,7 +5586,7 @@ impl MathrixWorkspace {
                 div()
                     .w(px(900.0))
                     .max_w_full()
-                    .h(px(600.0))
+                    .h(px(648.0))
                     .max_h_full()
                     .p(px(16.0))
                     .rounded(px(theme.radii.panel))
