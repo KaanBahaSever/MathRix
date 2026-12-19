@@ -293,4 +293,249 @@ mod tests {
         assert_eq!(ed_bad.failed_step, Some(1));
         assert!(matches!(ed_bad.verdict, Verdict::Refuted { .. }));
     }
+
+    #[test]
+    fn adversarial_domain_holes_never_return_proven() {
+        let ctx = EvalContext::default();
+        let cancel = CancelToken::new();
+
+        for claim in [
+            "x/x = 1",
+            "1/x - 1/x = 0",
+            "0*(1/x) = 0",
+            "ln(x) - ln(x) = 0",
+            "sqrt(x)^2 = x",
+        ] {
+            let v = decide(claim, ctx, &cancel);
+            assert!(
+                !matches!(v, Verdict::Proven { .. }),
+                "domain-hole claim `{claim}` must NEVER return Proven, got {v:?}"
+            );
+        }
+
+        // Globally safe denominator `x^2 + 1 > 0` on `ℝ` MUST still prove cleanly!
+        assert!(matches!(
+            decide("(x^2 + 1)/(x^2 + 1) = 1", ctx, &cancel),
+            Verdict::Proven { .. }
+        ));
+        // Constant valid domain `ln(2) - ln(2) = 0` still proves!
+        assert!(matches!(
+            decide("ln(2) - ln(2) = 0", ctx, &cancel),
+            Verdict::Proven { .. }
+        ));
+    }
+
+    #[test]
+    fn adversarial_complex_domain_order_guard() {
+        let complex_ctx = EvalContext {
+            domain: mathrix_ir::DomainMode::Complex,
+            ..EvalContext::default()
+        };
+        let cancel = CancelToken::new();
+
+        for claim in ["x^2 >= 0", "x^2 + 1 > 0", "x^4 + 1 > 0", "i >= 0"] {
+            let v = decide(claim, complex_ctx, &cancel);
+            assert!(
+                matches!(v, Verdict::Unknown { .. }),
+                "Complex order claim `{claim}` must return Unknown, got {v:?}"
+            );
+        }
+
+        // Real constant order `2 > 1` remains valid even in Complex mode.
+        assert!(matches!(
+            decide("2 > 1", complex_ctx, &cancel),
+            Verdict::Proven { .. }
+        ));
+    }
+
+    #[test]
+    fn adversarial_measure_relational_operators_and_unicode_logic() {
+        let ctx = EvalContext::default();
+        let cancel = CancelToken::new();
+
+        assert!(matches!(
+            decide("measure([0, 1]) != 1", ctx, &cancel),
+            Verdict::Refuted { .. }
+        ));
+        assert!(matches!(
+            decide("measure([0, 1]) != 2", ctx, &cancel),
+            Verdict::Proven { .. }
+        ));
+        assert!(matches!(
+            decide("measure([0, 1]) <= 2", ctx, &cancel),
+            Verdict::Proven { .. }
+        ));
+        assert!(matches!(
+            decide("measure([0, 1]) < 2", ctx, &cancel),
+            Verdict::Proven { .. }
+        ));
+        assert!(matches!(
+            decide("measure([0, 1]) >= 2", ctx, &cancel),
+            Verdict::Refuted { .. }
+        ));
+        assert!(matches!(
+            decide("measure(fat_cantor(1/3) U (2, 3)) = 5/3", ctx, &cancel),
+            Verdict::Proven { .. }
+        ));
+        assert!(matches!(
+            decide("measure(R) > 100", ctx, &cancel),
+            Verdict::Proven { .. }
+        ));
+
+        // Unicode propositional logic + `|x| >= 0` disambiguation.
+        assert!(matches!(
+            decide("p ∨ ¬p", ctx, &cancel),
+            Verdict::Proven { .. }
+        ));
+        assert!(matches!(
+            decide("p ∧ ¬p", ctx, &cancel),
+            Verdict::Refuted { .. }
+        ));
+        // `|x| >= 0` must NOT be sent to propositional parser (would fail with syntax error).
+        let abs_v = decide("|x| >= 0", ctx, &cancel);
+        assert!(
+            !matches!(abs_v, Verdict::Unknown { ref reason } if reason.contains("propositional")),
+            "`|x| >= 0` was misrouted to propositional logic: {abs_v:?}"
+        );
+    }
+
+    #[test]
+    fn adversarial_eps_delta_sign_constant_and_tight_counterexample() {
+        let ctx = EvalContext::default();
+        let cancel = CancelToken::new();
+
+        // Negative delta coefficient MUST be Refuted (not `.abs()`ed to positive!).
+        let neg_k = proof_check(
+            &["eps_delta: 2*x + 3, x, 1, 5, delta = -eps/2".to_owned()],
+            ctx,
+            &cancel,
+        );
+        assert!(matches!(neg_k.verdict, Verdict::Refuted { .. }));
+
+        // Constant function with negative or zero delta MUST be Refuted!
+        let const_neg = proof_check(
+            &["eps_delta: 5, x, 1, 5, delta = -1".to_owned()],
+            ctx,
+            &cancel,
+        );
+        assert!(matches!(const_neg.verdict, Verdict::Refuted { .. }));
+
+        let const_zero = proof_check(
+            &["eps_delta: 5, x, 1, 5, delta = 0".to_owned()],
+            ctx,
+            &cancel,
+        );
+        assert!(matches!(const_zero.verdict, Verdict::Refuted { .. }));
+
+        // Constant function with valid positive delta IS Proven.
+        let const_ok = proof_check(
+            &["eps_delta: 5, x, 1, 5, delta = 1".to_owned()],
+            ctx,
+            &cancel,
+        );
+        assert!(matches!(const_ok.verdict, Verdict::Proven { .. }));
+
+        // Tight invalid delta `(3/5)*eps` for slope 2 (`2 * 3/5 = 6/5 > 1`):
+        // midpoint h = (3/5 + 1/2)/2 = 11/20, error = 2 * 11/20 = 11/10 > 1 (TRUE counterexample!).
+        let tight = proof_check(
+            &["eps_delta: 2*x + 3, x, 1, 5, delta = (3/5)*eps".to_owned()],
+            ctx,
+            &cancel,
+        );
+        match tight.verdict {
+            Verdict::Refuted { counterexample, .. } => {
+                assert!(
+                    counterexample.contains("11/10 > 1"),
+                    "expected exact counterexample 11/10 > 1, got: {counterexample}"
+                );
+            }
+            other => panic!("expected Refuted for delta=(3/5)*eps, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn adversarial_proof_check_single_step_induction_and_direction_reversal() {
+        let ctx = EvalContext::default();
+        let cancel = CancelToken::new();
+
+        // Single bare false predicate must NEVER be Proven via chain_anchor!
+        let bare1 = proof_check(&["is_closed(harmonic)".to_owned()], ctx, &cancel);
+        assert!(matches!(bare1.verdict, Verdict::Refuted { .. }));
+
+        let bare2 = proof_check(&["p & !p".to_owned()], ctx, &cancel);
+        assert!(matches!(bare2.verdict, Verdict::Refuted { .. }));
+
+        // Incomplete induction (missing step: or missing base:) MUST NOT be Proven!
+        let only_base = proof_check(&["base: 0 = 0".to_owned()], ctx, &cancel);
+        assert!(matches!(only_base.verdict, Verdict::Unknown { .. }));
+
+        let only_step = proof_check(
+            &["step: (n+1)*(n+2)/2 - n*(n+1)/2 = n + 1".to_owned()],
+            ctx,
+            &cancel,
+        );
+        assert!(matches!(only_step.verdict, Verdict::Unknown { .. }));
+
+        // Unlinked step without shifted variable (`x + 0 = x`) MUST be rejected!
+        let unlinked = proof_check(
+            &["base: 0 = 0".to_owned(), "step: x + 0 = x".to_owned()],
+            ctx,
+            &cancel,
+        );
+        assert!(matches!(unlinked.verdict, Verdict::Unknown { .. }));
+
+        // Base case with free variable MUST be rejected!
+        let free_base = proof_check(
+            &["base: x = x".to_owned(), "step: (n+1) - n = 1".to_owned()],
+            ctx,
+            &cancel,
+        );
+        assert!(matches!(free_base.verdict, Verdict::Unknown { .. }));
+
+        // Inequality chain direction reversal `x^2 >= 0 <= 1` MUST be rejected!
+        let rev = proof_check(
+            &["x^2".to_owned(), ">= 0".to_owned(), "<= 1".to_owned()],
+            ctx,
+            &cancel,
+        );
+        assert!(matches!(rev.verdict, Verdict::Unknown { .. }));
+        assert_eq!(rev.failed_step, Some(3));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_quadratic_soundness(a in 1i64..=12, b in -20i64..=20, c in -20i64..=20) {
+            let ctx = EvalContext::default();
+            let cancel = CancelToken::new();
+            let claim = format!("{a}*x^2 + ({b})*x + ({c}) >= 0");
+            let disc = b * b - 4 * a * c;
+            let v = decide(&claim, ctx, &cancel);
+            if disc <= 0 {
+                proptest::prop_assert!(matches!(v, Verdict::Proven { .. }), "expected Proven for {claim}, got {v:?}");
+            } else {
+                proptest::prop_assert!(matches!(v, Verdict::Refuted { .. }), "expected Refuted for {claim}, got {v:?}");
+            }
+        }
+
+        #[test]
+        fn prop_affine_eps_delta_exact(m in 1i64..=10, num in 1i64..=12, den in 1i64..=12) {
+            let ctx = EvalContext::default();
+            let cancel = CancelToken::new();
+            let step = format!("eps_delta: {m}*x + 1, x, 0, 1, delta = ({num}/{den})*eps");
+            let res = proof_check(&[step], ctx, &cancel);
+            if m * num <= den {
+                proptest::prop_assert!(
+                    matches!(res.verdict, Verdict::Proven { .. }),
+                    "expected Proven, got {:?}",
+                    res.verdict
+                );
+            } else {
+                proptest::prop_assert!(
+                    matches!(res.verdict, Verdict::Refuted { .. }),
+                    "expected Refuted, got {:?}",
+                    res.verdict
+                );
+            }
+        }
+    }
 }

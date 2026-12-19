@@ -117,4 +117,34 @@ mod tests {
         assert_eq!(eval_str("residue(sin(z)/z^4, z, 0)"), "-(1/6)");
         assert_eq!(eval_str("residue(exp(z)/z^3, z, 0)"), "1/2");
     }
+
+    #[test]
+    fn adversarial_imaginary_conics_double_pole_trig_residues_and_straight_frenet() {
+        let r = |n: i64| Rational::from_i64_pair(n, 1).unwrap();
+
+        // `x^2 + y^2 + 1 = 0` and `-x^2 - y^2 - 1 = 0` are empty in ℝ² -> `imaginary_circle`!
+        let ic1 = conic_classify(&r(1), &r(0), &r(1), &r(0), &r(0), &r(1));
+        assert_eq!(ic1.kind, "imaginary_circle");
+        assert_eq!(ic1.eccentricity, None);
+
+        let ic2 = conic_classify(&r(-1), &r(0), &r(-1), &r(0), &r(0), &r(-1));
+        assert_eq!(ic2.kind, "imaginary_circle");
+
+        // `4x^2 + 9y^2 + 36 = 0` -> `imaginary_ellipse`!
+        let ie = conic_classify(&r(4), &r(0), &r(9), &r(0), &r(0), &r(36));
+        assert_eq!(ie.kind, "imaginary_ellipse");
+        assert_eq!(ie.eccentricity, None);
+
+        // `tan(z) / (z - pi/2)` at `z = pi/2` and `cot(z) / z` at `z = 0` have DOUBLE poles
+        // with exact residue `0` (must NOT crash or return `undefined` via simple-pole fast path)!
+        assert_eq!(eval_str("residue(cot(z)/z, z, 0)"), "0");
+        assert_eq!(eval_str("residue(tan(z)/(z - pi/2), z, pi/2)"), "0");
+
+        // Straight line Frenet frame (`κ = 0`): N, B, τ MUST be `undefined`, NOT `[0, 0, 0]`!
+        let line_frenet = eval_str("frenet([t, 2*t, 3*t], t)");
+        assert!(
+            line_frenet.contains("undefined"),
+            "straight-line Frenet must report undefined N/B/tau, got: {line_frenet}"
+        );
+    }
 }

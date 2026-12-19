@@ -22,3 +22,6 @@ mathrix-rules.workspace = true
 mathrix-simplify.workspace = true
 mathrix-steps.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

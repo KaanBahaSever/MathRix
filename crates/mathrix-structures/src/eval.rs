@@ -154,13 +154,20 @@ pub fn eval_structure_calls(
                 let tbl = extract_cayley_table(arena, args[0])?;
                 let res = group_check(&tbl)?;
                 if res.valid {
+                    let sg_info = if res.subgroups_enumerated {
+                        format!(
+                            "subgroups={}, normal={}",
+                            res.subgroups.len(),
+                            res.normal_subgroups.len()
+                        )
+                    } else {
+                        "subgroups=not_enumerated(order>24)".to_owned()
+                    };
                     let msg = format!(
-                        "valid group (order={}, identity={}, abelian={}, subgroups={}, normal={})",
+                        "valid group (order={}, identity={}, abelian={}, {sg_info})",
                         res.order,
                         res.identity.unwrap_or(0),
                         res.abelian,
-                        res.subgroups.len(),
-                        res.normal_subgroups.len()
                     );
                     Ok(arena.str_lit(msg)?)
                 } else {
@@ -340,28 +347,54 @@ fn parse_family_str_u64(raw: &str) -> Result<Vec<u64>, StructureError> {
     let mut masks = Vec::new();
     let mut depth = 0i32;
     let mut start = None;
+    let mut expect_comma = false;
     for (i, ch) in inner.char_indices() {
         match ch {
             '[' | '{' => {
                 if depth == 0 {
+                    if expect_comma {
+                        return Err(StructureError::Domain(format!(
+                            "missing comma between subsets in `{s}`"
+                        )));
+                    }
                     start = Some(i);
                 }
                 depth += 1;
             }
             ']' | '}' => {
                 depth -= 1;
+                if depth < 0 {
+                    return Err(StructureError::Domain(format!(
+                        "unbalanced brackets in subset family `{s}`"
+                    )));
+                }
                 if depth == 0
                     && let Some(st) = start.take()
                 {
                     masks.push(parse_subset_str_u64(&inner[st..=i])?);
+                    expect_comma = true;
                 }
+            }
+            ',' if depth == 0 => {
+                if !expect_comma {
+                    return Err(StructureError::Domain(format!(
+                        "unexpected comma in subset family `{s}`"
+                    )));
+                }
+                expect_comma = false;
+            }
+            c if depth == 0 && c.is_whitespace() => {}
+            other if depth == 0 => {
+                return Err(StructureError::Domain(format!(
+                    "expected nested subset brackets in family `{s}`, found unexpected `{other}`"
+                )));
             }
             _ => {}
         }
     }
-    if depth != 0 {
+    if depth != 0 || (!masks.is_empty() && !expect_comma) {
         return Err(StructureError::Domain(format!(
-            "unbalanced brackets in subset family `{s}`"
+            "malformed subset family `{s}`"
         )));
     }
     Ok(masks)

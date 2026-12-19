@@ -15,6 +15,7 @@
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::ptr;
 use std::sync::Arc;
@@ -51,10 +52,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForMultipleObjects,
 };
 
-use super::{
-    LiveActionHandler, LiveGateHandle, LiveIpcError, process_live_bytes, read_len_prefixed,
-    write_len_prefixed,
-};
+use super::{LiveActionHandler, LiveGateHandle, LiveIpcError, process_live_bytes};
 
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 const CLIENT_IO_TIMEOUT_MS: u32 = 5_000;
@@ -559,15 +557,31 @@ pub(super) fn start_server(
 }
 
 pub(super) fn send_request(endpoint: &str, payload: &[u8]) -> Result<Vec<u8>, LiveIpcError> {
+    send_request_with_timeout(endpoint, payload, CLIENT_IO_TIMEOUT_MS)
+}
+
+pub(super) fn send_request_with_timeout(
+    endpoint: &str,
+    payload: &[u8],
+    timeout_ms: u32,
+) -> Result<Vec<u8>, LiveIpcError> {
     validate_pipe_endpoint(endpoint)?;
-    let deadline = Instant::now() + Duration::from_millis(1_000);
-    let mut pipe = loop {
-        match OpenOptions::new().read(true).write(true).open(endpoint) {
+    if payload.is_empty() || payload.len() > MAX_LIVE_MESSAGE_BYTES {
+        return Err(LiveIpcError::InvalidFrameLength(payload.len()));
+    }
+    let connect_deadline = Instant::now() + Duration::from_millis(1_000.min(u64::from(timeout_ms)));
+    let pipe = loop {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(endpoint)
+        {
             Ok(file) => break file,
             Err(err) => {
                 let raw = err.raw_os_error().map(|c| c as u32);
                 if (raw == Some(ERROR_PIPE_BUSY) || raw == Some(ERROR_BROKEN_PIPE))
-                    && Instant::now() < deadline
+                    && Instant::now() < connect_deadline
                 {
                     thread::sleep(Duration::from_millis(5));
                     continue;
@@ -577,16 +591,58 @@ pub(super) fn send_request(endpoint: &str, payload: &[u8]) -> Result<Vec<u8>, Li
         }
     };
 
+    let raw_handle = pipe.as_raw_handle() as HANDLE;
     // Defense-in-depth: confirm the opened OS object is strictly a Named Pipe (`FILE_TYPE_PIPE`)
     // before writing any request bytes or session token.
-    // SAFETY: `pipe.as_raw_handle()` returns a valid open Win32 handle owned by `pipe`.
-    let file_type = unsafe { GetFileType(pipe.as_raw_handle() as HANDLE) };
+    // SAFETY: `raw_handle` is a valid open Win32 handle owned by `pipe`.
+    let file_type = unsafe { GetFileType(raw_handle) };
     if file_type != FILE_TYPE_PIPE {
         return Err(LiveIpcError::Unavailable(format!(
             "refusing to write to non-pipe handle at `{endpoint}`"
         )));
     }
 
-    write_len_prefixed(&mut pipe, payload)?;
-    read_len_prefixed(&mut pipe)
+    // Overlapped client I/O bounded by `timeout_ms` + `CancelIoEx` so a stalled Live IPC server
+    // can NEVER hang an MCP client indefinitely.
+    let io_event = create_manual_reset_event()?;
+    let cancel_event = create_manual_reset_event()?;
+    let io_deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms.max(1)));
+
+    let req_len = (payload.len() as u32).to_le_bytes();
+    write_all_overlapped(
+        raw_handle,
+        io_event.raw(),
+        cancel_event.raw(),
+        &req_len,
+        io_deadline,
+    )?;
+    write_all_overlapped(
+        raw_handle,
+        io_event.raw(),
+        cancel_event.raw(),
+        payload,
+        io_deadline,
+    )?;
+
+    let mut resp_len_buf = [0u8; 4];
+    read_exact_overlapped(
+        raw_handle,
+        io_event.raw(),
+        cancel_event.raw(),
+        &mut resp_len_buf,
+        io_deadline,
+    )?;
+    let resp_len = u32::from_le_bytes(resp_len_buf) as usize;
+    if resp_len == 0 || resp_len > MAX_LIVE_MESSAGE_BYTES {
+        return Err(LiveIpcError::InvalidFrameLength(resp_len));
+    }
+    let mut resp_buf = vec![0u8; resp_len];
+    read_exact_overlapped(
+        raw_handle,
+        io_event.raw(),
+        cancel_event.raw(),
+        &mut resp_buf,
+        io_deadline,
+    )?;
+    Ok(resp_buf)
 }

@@ -163,8 +163,8 @@ fn lex_prop(src: &str) -> Result<Vec<Tok>, StructureError> {
                     "xor" => toks.push(Tok::Xor),
                     "implies" => toks.push(Tok::Implies),
                     "iff" => toks.push(Tok::Iff),
-                    "true" | "t" => toks.push(Tok::True),
-                    "false" | "f" => toks.push(Tok::False),
+                    "true" => toks.push(Tok::True),
+                    "false" => toks.push(Tok::False),
                     _ => toks.push(Tok::Ident(word)),
                 }
             }

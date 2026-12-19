@@ -521,11 +521,20 @@ fn f64_to_expr(arena: &mut Arena, v: f64) -> Result<ExprId, StatsError> {
             "non-finite statistical result".to_owned(),
         ));
     }
-    let cleaned = if v.abs() < 1e-13 { 0.0 } else { v };
-    if (cleaned - cleaned.round()).abs() < 1e-10 && cleaned.abs() < 1e15 {
-        return Ok(arena.int(cleaned.round() as i64)?);
+    if v == 0.0 {
+        return Ok(arena.int(0i64)?);
     }
-    let s = format!("{cleaned:.8}");
-    let rat = Rational::from_decimal_str(&s).unwrap_or_else(|_| Rational::zero());
+    if v.abs() >= 1e-10 && (v - v.round()).abs() < 1e-10 && v.abs() < 1e15 {
+        return Ok(arena.int(v.round() as i64)?);
+    }
+    // Preserve small non-zero probabilities (e.g. `normal_pdf(10, 0, 1) ≈ 7.69e-23`) cleanly
+    // in exact scientific rational form without rounding them to 0!
+    let s = if v.abs() < 1e-4 || v.abs() >= 1e12 {
+        format!("{v:.10e}")
+    } else {
+        format!("{v:.10}")
+    };
+    let rat = Rational::from_decimal_str(&s)
+        .map_err(|_| StatsError::Domain("failed encoding statistical value".to_owned()))?;
     Ok(arena.rat(rat)?)
 }

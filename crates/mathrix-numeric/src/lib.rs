@@ -271,6 +271,14 @@ fn eval_root_bisect(ctx: &mut RewriteCtx<'_>, args: &[ExprId]) -> Result<ExprId,
         100
     };
     let res = root_bisect(|x| eval_prog_1d(&prog, x), a, b, tol, max_iter)?;
+    if !res.converged {
+        return Err(NumericError::Diverged(format!(
+            "bisection did not converge within {} iterations (last x = {}, residual = {})",
+            res.iterations.len(),
+            res.root,
+            res.residual
+        )));
+    }
     f64_to_expr(ctx.arena, res.root)
 }
 
@@ -309,6 +317,14 @@ fn eval_root_newton(ctx: &mut RewriteCtx<'_>, args: &[ExprId]) -> Result<ExprId,
         tol,
         max_iter,
     )?;
+    if !res.converged {
+        return Err(NumericError::Diverged(format!(
+            "Newton method did not converge within {} iterations (last x = {}, residual = {})",
+            res.iterations.len(),
+            res.root,
+            res.residual
+        )));
+    }
     f64_to_expr(ctx.arena, res.root)
 }
 
@@ -332,6 +348,14 @@ fn eval_root_secant(ctx: &mut RewriteCtx<'_>, args: &[ExprId]) -> Result<ExprId,
         80
     };
     let res = root_secant(|x| eval_prog_1d(&prog, x), x0, x1, tol, max_iter)?;
+    if !res.converged {
+        return Err(NumericError::Diverged(format!(
+            "secant method did not converge within {} iterations (last x = {}, residual = {})",
+            res.iterations.len(),
+            res.root,
+            res.residual
+        )));
+    }
     f64_to_expr(ctx.arena, res.root)
 }
 
@@ -354,6 +378,14 @@ fn eval_fixed_point(ctx: &mut RewriteCtx<'_>, args: &[ExprId]) -> Result<ExprId,
         100
     };
     let res = fixed_point(|x| eval_prog_1d(&prog, x), x0, tol, max_iter)?;
+    if !res.converged {
+        return Err(NumericError::Diverged(format!(
+            "fixed-point iteration did not converge within {} iterations (last x = {}, residual = {})",
+            res.iterations.len(),
+            res.root,
+            res.residual
+        )));
+    }
     f64_to_expr(ctx.arena, res.root)
 }
 
@@ -460,7 +492,13 @@ fn eval_quad_gauss(ctx: &mut RewriteCtx<'_>, args: &[ExprId]) -> Result<ExprId, 
     let a = expr_to_f64(ctx.arena, ctx.syms, args[2])?;
     let b = expr_to_f64(ctx.arena, ctx.syms, args[3])?;
     let order = if args.len() == 5 {
-        expr_to_f64(ctx.arena, ctx.syms, args[4])?.max(2.0) as usize
+        let ord_f = expr_to_f64(ctx.arena, ctx.syms, args[4])?;
+        if !ord_f.is_finite() || ord_f <= 0.0 || (ord_f - ord_f.round()).abs() > 1e-9 {
+            return Err(NumericError::Domain(
+                "Gauss-Legendre order must be a positive integer (2, 3, 4, 5, or 8)".to_owned(),
+            ));
+        }
+        ord_f.round() as usize
     } else {
         5
     };
@@ -573,7 +611,13 @@ fn eval_amortize(ctx: &mut RewriteCtx<'_>, args: &[ExprId]) -> Result<ExprId, Nu
     }
     let p = expr_to_f64(ctx.arena, ctx.syms, args[0])?;
     let r = expr_to_f64(ctx.arena, ctx.syms, args[1])?;
-    let n = expr_to_f64(ctx.arena, ctx.syms, args[2])?.max(1.0) as usize;
+    let n_f = expr_to_f64(ctx.arena, ctx.syms, args[2])?;
+    if !n_f.is_finite() || n_f < 1.0 || n_f > 1200.0 || (n_f - n_f.round()).abs() > 1e-9 {
+        return Err(NumericError::Domain(
+            "periods must be an integer between 1 and 1200".to_owned(),
+        ));
+    }
+    let n = n_f.round() as usize;
     let sched = amortize(p, r, n)?;
     let pay = f64_to_expr(ctx.arena, sched.periodic_payment)?;
     let tot_int = f64_to_expr(ctx.arena, sched.total_interest)?;
@@ -712,5 +756,159 @@ mod tests {
         assert!(parity.abs() < 1e-8);
         assert!((bs.call - 10.450_583_572).abs() < 1e-4);
         assert!(bs.gamma > 0.0 && bs.vega > 0.0);
+    }
+
+    #[test]
+    fn adversarial_root_finders_reject_non_convergence_and_handle_initial_root() {
+        // x^2 + 1 has NO real roots: Newton MUST NOT mark converged!
+        let n_bad = root_newton(|x| x * x + 1.0, |x| 2.0 * x, 1.5, 1e-12, 50).unwrap();
+        assert!(!n_bad.converged);
+
+        // Fixed point oscillation g(x) = 1 - x starting at 0.2 oscillates 0.2 <-> 0.8: NOT converged!
+        let fp_bad = fixed_point(|x| 1.0 - x, 0.2, 1e-10, 50).unwrap();
+        assert!(!fp_bad.converged);
+
+        // Bisection with tiny max_iter=3 and tight tol=1e-12 MUST report converged=false!
+        let b_short = root_bisect(|x| x * x - 2.0, 1.0, 2.0, 1e-12, 3).unwrap();
+        assert!(!b_short.converged);
+
+        // CoreIR wrappers MUST return Err(Diverged) on non-converged solves!
+        let mut arena = Arena::default();
+        let mut syms = SymbolTable::new();
+        let x_sym = syms.intern("x");
+        let x_id = arena.sym(x_sym).unwrap();
+        let two = arena.int(2i64).unwrap();
+        let one = arena.int(1i64).unwrap();
+        let x2 = arena.pow(x_id, two).unwrap();
+        let x2_p1 = arena.add(vec![x2, one]).unwrap();
+        let x0 = arena.rat(Rational::from_i64_pair(3, 2).unwrap()).unwrap();
+        let call = arena
+            .apply_builtin(BuiltinFn::RootNewton, vec![x2_p1, x_id, x0])
+            .unwrap();
+        let ctx_ev = mathrix_ir::EvalContext::default();
+        let budget = mathrix_ir::Budget::default();
+        let cancel = mathrix_ir::CancelToken::new();
+        let mut noop = mathrix_steps::NoopSink;
+        let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx_ev, &budget, &cancel, &mut noop);
+        assert!(matches!(
+            eval_numeric_calls(&mut rcx, call),
+            Err(NumericError::Diverged(_))
+        ));
+
+        // Secant starting at symmetric roots (-1, 1) of x^2 - 1 MUST return root immediately (not divide by 0)!
+        let sec_hit = root_secant(|x| x * x - 1.0, -1.0, 1.0, 1e-12, 20).unwrap();
+        assert!(sec_hit.converged && (sec_hit.root.abs() - 1.0).abs() < 1e-12);
+
+        // Unsupported Gauss-Legendre order MUST error!
+        assert!(quad_gauss(|x| x, 0.0, 1.0, 6).is_err());
+        assert!(quad_gauss(|x| x, 0.0, 1.0, 1).is_err());
+    }
+
+    #[test]
+    fn adversarial_ilp_unbounded_infeasible_strip_and_eq_dual_shadow_prices() {
+        use mathrix_ir::CancelToken;
+        let r = |n: i64| Rational::from_i64_pair(n, 1).unwrap();
+        let cancel = CancelToken::new();
+
+        // `max x` s.t. `2x - 2y = 1` (`2x - 2y <= 1`, `-2x + 2y <= -1`), `x, y >= 0`:
+        // LP relaxation is UNBOUNDED, yet ILP is INFEASIBLE because 2(x - y) is always even!
+        let ilp_strip = ilp_solve(
+            &[r(1), r(0)],
+            &[vec![r(2), r(-2)], vec![r(-2), r(2)]],
+            &[r(1), r(-1)],
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(ilp_strip.status, LpStatus::Infeasible);
+
+        // `max x` s.t. `2x - 2y = 2` (`x - y = 1`): unbounded LP AND integer feasible `(1, 0)` -> Unbounded!
+        let ilp_unb = ilp_solve(
+            &[r(1), r(0)],
+            &[vec![r(2), r(-2)], vec![r(-2), r(2)]],
+            &[r(2), r(-2)],
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(ilp_unb.status, LpStatus::Unbounded);
+
+        // General LP with `Eq` constraints MUST return exact dual shadow prices satisfying strong duality!
+        let eq_sol = lp_solve_general(
+            &[r(3), r(5)],
+            &[vec![r(1), r(0)], vec![r(0), r(1)]],
+            &[ConstraintSense::Eq, ConstraintSense::Eq],
+            &[r(2), r(6)],
+        )
+        .unwrap();
+        assert_eq!(eq_sol.status, LpStatus::Optimal);
+        assert_eq!(eq_sol.objective, Some(r(36)));
+        assert_eq!(eq_sol.dual, vec![r(3), r(5)]);
+    }
+
+    #[test]
+    fn adversarial_finance_amortize_overflow_periods_validation_and_extreme_irr() {
+        // High rate + 1200 periods MUST NOT overflow to NaN!
+        let sched = amortize(1000.0, 1.0, 1200).unwrap();
+        assert!(sched.periodic_payment.is_finite());
+        assert!((sched.periodic_payment - 1000.0).abs() < 1e-9);
+        assert!(sched.total_paid.is_finite());
+
+        // `eval_amortize` MUST reject periods <= 0 and non-integer periods!
+        let mut arena = Arena::default();
+        let syms = SymbolTable::new();
+        let p = arena.int(1000i64).unwrap();
+        let rate = arena.rat(Rational::from_i64_pair(1, 100).unwrap()).unwrap();
+        let neg_n = arena.int(-5i64).unwrap();
+        let zero_n = arena.int(0i64).unwrap();
+        let frac_n = arena.rat(Rational::from_i64_pair(5, 2).unwrap()).unwrap();
+        let ctx_ev = mathrix_ir::EvalContext::default();
+        let budget = mathrix_ir::Budget::default();
+        let cancel = mathrix_ir::CancelToken::new();
+        let mut noop = mathrix_steps::NoopSink;
+        for bad_n in [neg_n, zero_n, frac_n] {
+            let call = arena
+                .apply_builtin(BuiltinFn::Amortize, vec![p, rate, bad_n])
+                .unwrap();
+            let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx_ev, &budget, &cancel, &mut noop);
+            assert!(eval_numeric_calls(&mut rcx, call).is_err());
+        }
+
+        // Extreme IRR cases: `[-1, 100] -> 99`, `[-100, 1] -> -0.99`!
+        let r_high = irr(&[-1.0, 100.0]).unwrap();
+        assert!((r_high - 99.0).abs() < 1e-8);
+        let r_low = irr(&[-100.0, 1.0]).unwrap();
+        assert!((r_low - (-0.99)).abs() < 1e-8);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_lp_strong_duality_exact(
+            c1 in 1i64..=10,
+            c2 in 1i64..=10,
+            b1 in 1i64..=20,
+            b2 in 1i64..=20,
+            b3 in 2i64..=30,
+        ) {
+            let r = |n: i64| Rational::from_i64_pair(n, 1).unwrap();
+            let c = vec![r(c1), r(c2)];
+            let a = vec![vec![r(1), r(0)], vec![r(0), r(1)], vec![r(1), r(1)]];
+            let b = vec![r(b1), r(b2), r(b3)];
+            let sol = lp_solve(&c, &a, &b).unwrap();
+            proptest::prop_assert_eq!(sol.status, LpStatus::Optimal);
+            let primal_obj = sol.objective.unwrap();
+            let dual_obj: Rational = sol.dual.iter().zip(&b).fold(Rational::zero(), |acc, (y, bi)| acc + y.clone() * bi.clone());
+            proptest::prop_assert_eq!(primal_obj, dual_obj);
+        }
+
+        #[test]
+        fn prop_amortize_finite_and_pays_off(
+            principal in 100.0f64..100_000.0,
+            rate in 0.0f64..1.5,
+            periods in 1usize..=600,
+        ) {
+            let s = amortize(principal, rate, periods).unwrap();
+            proptest::prop_assert!(s.periodic_payment.is_finite() && s.periodic_payment > 0.0);
+            proptest::prop_assert!(s.total_paid.is_finite());
+            proptest::prop_assert!(s.rows.last().unwrap().remaining_balance <= 1e-5);
+        }
     }
 }

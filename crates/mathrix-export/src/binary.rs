@@ -12,15 +12,15 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::{GzEncoder, ZlibEncoder};
 use mathrix_ir::{
-    Arena, BuiltinFn, Constant, DNode, EvalContext, ExprId, Func, Node, SId, SNodeKind, Sign,
-    SurfaceAst, SymbolId, SymbolTable, lower,
+    Arena, BuiltinFn, Constant, DNode, EvalContext, ExprId, Func, Node, RelOp, SId, SNodeKind,
+    Sign, SurfaceAst, SymbolId, SymbolTable, lower,
 };
 use mathrix_mathlayout::{
-    ColorRole, LayoutItem, MathBox, MathMetrics, RasterPalette, StixMathFont, layout_dnode,
-    layout_dnode_with_role, paint_math_box_onto_pixmap, render_math_box_png,
+    ColorRole, FontStyle, LayoutItem, MathBox, MathMetrics, RasterPalette, StixMathFont,
+    layout_dnode, layout_dnode_with_role, paint_math_box_onto_pixmap, render_math_box_png,
 };
 use mathrix_num::{DecimalRepr, Integer};
-use mathrix_proto::{CellKindDto, WorksheetDoc};
+use mathrix_proto::{CellKindDto, MAX_CELL_CACHE_BYTES, WorksheetDoc, hash_cell_input};
 use mathrix_syntax::{ParseConfig, parse};
 use tiny_skia::{Color, Pixmap};
 use ttf_parser::{GlyphId, OutlineBuilder};
@@ -310,6 +310,83 @@ pub fn export_expr_png(code: &str, font_size: f32, scale: f32) -> Result<Vec<u8>
     .ok_or_else(|| ExportError::Serialize("failed to rasterize expression PNG".to_owned()))
 }
 
+/// Word-wraps Markdown/plain note text into clean display lines of at most `max_chars` characters.
+fn wrap_note_lines(raw: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(16);
+    let mut lines = Vec::new();
+    for para in raw.replace("\r\n", "\n").split('\n') {
+        let trimmed = para.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_chars = 0usize;
+        for word in trimmed.split_whitespace() {
+            let w_chars = word.chars().count();
+            if cur_chars > 0 && cur_chars + 1 + w_chars > limit {
+                lines.push(std::mem::take(&mut cur));
+                cur_chars = 0;
+            }
+            if w_chars > limit && cur.is_empty() {
+                let mut chunk = String::new();
+                for ch in word.chars() {
+                    chunk.push(ch);
+                    if chunk.chars().count() >= limit {
+                        lines.push(std::mem::take(&mut chunk));
+                    }
+                }
+                if !chunk.is_empty() {
+                    cur_chars = chunk.chars().count();
+                    cur = chunk;
+                }
+                continue;
+            }
+            if cur_chars > 0 {
+                cur.push(' ');
+                cur_chars += 1;
+            }
+            cur.push_str(word);
+            cur_chars += w_chars;
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    lines
+}
+
+/// Lays out a single upright-Roman note line as a [`MathBox`] using real `STIX Two Math` advances.
+fn layout_note_line(line: &str, font_size: f32) -> MathBox {
+    let stix = StixMathFont::global();
+    let mut width = 0.0_f32;
+    for ch in line.chars() {
+        if let Some(gid) = stix.glyph_id_for_styled(ch, FontStyle::Roman) {
+            width += stix.glyph_advance_px(gid, font_size);
+        } else if ch == ' ' {
+            width += 0.28 * font_size;
+        } else {
+            width += 0.5 * font_size;
+        }
+    }
+    let ascent = font_size * 0.85;
+    let descent = font_size * 0.25;
+    MathBox {
+        width: width.max(1.0),
+        ascent,
+        descent,
+        items: vec![LayoutItem::GlyphRun {
+            x: 0.0,
+            y: ascent,
+            width: width.max(1.0),
+            font_size,
+            style: FontStyle::Roman,
+            role: ColorRole::Muted,
+            text: line.to_owned(),
+            span: None,
+        }],
+    }
+}
+
 /// Exports an entire [`WorksheetDoc`] as a crisp high-DPI white-page `STIX Two Math` **PNG** sheet.
 pub fn export_worksheet_png(doc: &WorksheetDoc) -> Result<Vec<u8>, ExportError> {
     let metrics = MathMetrics::stix_two_math();
@@ -324,7 +401,19 @@ pub fn export_worksheet_png(doc: &WorksheetDoc) -> Result<Vec<u8>, ExportError> 
     let mut max_w = 240.0_f32;
 
     for cell in &doc.cells {
-        if cell.kind != CellKindDto::Math {
+        if cell.kind == CellKindDto::Note {
+            let note = cell.note_markdown.as_deref().unwrap_or(&cell.input_code);
+            let lines = wrap_note_lines(note, 72);
+            if !lines.is_empty() {
+                for line in lines {
+                    let b = layout_note_line(&line, 15.0);
+                    max_w = max_w.max(b.width);
+                    let h = b.height();
+                    boxes.push((y_cur, b));
+                    y_cur += h + 5.0;
+                }
+                y_cur += row_gap * 0.6;
+            }
             continue;
         }
         let inp_trimmed = cell.input_code.trim();
@@ -363,10 +452,10 @@ pub fn export_worksheet_png(doc: &WorksheetDoc) -> Result<Vec<u8>, ExportError> 
         y_cur += margin;
     }
 
-    let logical_w = (max_w + margin * 2.0).clamp(160.0, 2000.0);
-    let logical_h = y_cur.clamp(80.0, 2000.0);
+    let logical_w = (max_w + margin * 2.0).clamp(160.0, 2048.0);
+    let logical_h = y_cur.clamp(80.0, 4096.0);
     let px_w = ((logical_w * scale).ceil() as u32).clamp(1, 4096);
-    let px_h = ((logical_h * scale).ceil() as u32).clamp(1, 4096);
+    let px_h = ((logical_h * scale).ceil() as u32).clamp(1, 8192);
 
     let mut pixmap = Pixmap::new(px_w, px_h)
         .ok_or_else(|| ExportError::Serialize("failed to allocate worksheet PNG".to_owned()))?;
@@ -755,17 +844,41 @@ pub fn export_worksheet_pdf(doc: &WorksheetDoc) -> Result<Vec<u8>, ExportError> 
     let mut cursor_top = PAGE_H - MARGIN;
 
     let mut push_box = |mbox: &MathBox, indent: f32, gap_after: f32| {
-        let h = mbox.height();
+        let avail_w = (PAGE_W - 2.0 * MARGIN - indent).max(40.0);
+        let fit_scale = if mbox.width > avail_w && mbox.width > 0.0 {
+            (avail_w / mbox.width).clamp(0.25, 1.0)
+        } else {
+            1.0
+        };
+        let h = mbox.height() * fit_scale;
         if cursor_top - h < MARGIN && !ops.is_empty() {
             pages.push((PAGE_W, PAGE_H, std::mem::take(&mut ops)));
             cursor_top = PAGE_H - MARGIN;
         }
-        emit_math_box_pdf_ops(&mut ops, mbox, MARGIN + indent, cursor_top);
+        let ox = MARGIN + indent;
+        if fit_scale < 0.9999 {
+            let _ = writeln!(
+                ops,
+                "q\n{fit_scale:.4} 0 0 {fit_scale:.4} {ox:.3} {cursor_top:.3} cm"
+            );
+            emit_math_box_pdf_ops(&mut ops, mbox, 0.0, 0.0);
+            ops.push_str("Q\n");
+        } else {
+            emit_math_box_pdf_ops(&mut ops, mbox, ox, cursor_top);
+        }
         cursor_top -= h + gap_after;
     };
 
     for cell in &doc.cells {
-        if cell.kind != CellKindDto::Math {
+        if cell.kind == CellKindDto::Note {
+            let note = cell.note_markdown.as_deref().unwrap_or(&cell.input_code);
+            let lines = wrap_note_lines(note, 72);
+            let total = lines.len();
+            for (idx, line) in lines.into_iter().enumerate() {
+                let b = layout_note_line(&line, 12.5);
+                let gap = if idx + 1 == total { 14.0 } else { 4.5 };
+                push_box(&b, 0.0, gap);
+            }
             continue;
         }
         if !cell.input_code.trim().is_empty()
@@ -840,7 +953,7 @@ fn sample_surface_mesh(code: &str, cfg: &SurfaceGridConfig) -> Result<SurfaceMes
         let y = cfg.y_min + (j as f64) * dy;
         for i in 0..=nx {
             let x = cfg.x_min + (i as f64) * dx;
-            if let Some(z) = eval_2d_f64(&arena, id, x_sym, x, y_sym, y, 0)
+            if let Some(z) = eval_2d_f64(&arena, &syms, id, x_sym, x, y_sym, y, 0)
                 && z.is_finite()
                 && z.abs() < 1e6
             {
@@ -879,9 +992,14 @@ fn sample_surface_mesh(code: &str, cfg: &SurfaceGridConfig) -> Result<SurfaceMes
 /// Exports a 3D surface `z = f(x, y)` as a valid **Wavefront OBJ** triangle mesh.
 pub fn export_surface_obj(code: &str, cfg: &SurfaceGridConfig) -> Result<String, ExportError> {
     let (verts, tris) = sample_surface_mesh(code, cfg)?;
+    let safe_comment: String = code
+        .trim()
+        .chars()
+        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+        .collect();
     let mut out = String::with_capacity(verts.len() * 32 + tris.len() * 24);
     let _ = writeln!(out, "# MathRix 3D Surface Mesh (Wavefront OBJ)");
-    let _ = writeln!(out, "# z = {}", code.trim());
+    let _ = writeln!(out, "# z = {safe_comment}");
     let _ = writeln!(out, "o mathrix_surface");
     for &[x, y, z] in &verts {
         let _ = writeln!(out, "v {x:.6} {y:.6} {z:.6}");
@@ -960,8 +1078,10 @@ fn tri_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_2d_f64(
     arena: &Arena,
+    syms: &SymbolTable,
     id: ExprId,
     x_sym: SymbolId,
     x: f64,
@@ -974,6 +1094,15 @@ fn eval_2d_f64(
     }
     let d = depth + 1;
     let v = match arena.get(id) {
+        Node::Rel(RelOp::Eq, lhs, rhs) => {
+            // Support explicit surface equations `z = f(x, y)` as well as `f(x, y) = z`.
+            let target = match (arena.get(*lhs), arena.get(*rhs)) {
+                (Node::Symbol(s), _) if syms.name(*s).eq_ignore_ascii_case("z") => *rhs,
+                (_, Node::Symbol(s)) if syms.name(*s).eq_ignore_ascii_case("z") => *lhs,
+                _ => *rhs,
+            };
+            return eval_2d_f64(arena, syms, target, x_sym, x, y_sym, y, d);
+        }
         Node::Integer(n) => mathrix_num::Rational::from_integer(n.clone()).to_f64_lossy(),
         Node::Rational(r) => r.to_f64_lossy(),
         Node::Constant(Constant::Pi) => std::f64::consts::PI,
@@ -983,20 +1112,20 @@ fn eval_2d_f64(
         Node::Add(xs) => {
             let mut acc = 0.0;
             for &c in xs {
-                acc += eval_2d_f64(arena, c, x_sym, x, y_sym, y, d)?;
+                acc += eval_2d_f64(arena, syms, c, x_sym, x, y_sym, y, d)?;
             }
             acc
         }
         Node::Mul(xs) => {
             let mut acc = 1.0;
             for &c in xs {
-                acc *= eval_2d_f64(arena, c, x_sym, x, y_sym, y, d)?;
+                acc *= eval_2d_f64(arena, syms, c, x_sym, x, y_sym, y, d)?;
             }
             acc
         }
         Node::Pow(b, e) => {
-            let bv = eval_2d_f64(arena, *b, x_sym, x, y_sym, y, d)?;
-            let ev = eval_2d_f64(arena, *e, x_sym, x, y_sym, y, d)?;
+            let bv = eval_2d_f64(arena, syms, *b, x_sym, x, y_sym, y, d)?;
+            let ev = eval_2d_f64(arena, syms, *e, x_sym, x, y_sym, y, d)?;
             if bv < 0.0 && (ev - ev.round()).abs() < 1e-12 {
                 bv.powi(ev.round() as i32)
             } else {
@@ -1004,21 +1133,51 @@ fn eval_2d_f64(
             }
         }
         Node::Apply(Func::Builtin(func), args) if !args.is_empty() => {
-            let a0 = eval_2d_f64(arena, args[0], x_sym, x, y_sym, y, d)?;
+            let a0 = eval_2d_f64(arena, syms, args[0], x_sym, x, y_sym, y, d)?;
             match func {
                 BuiltinFn::Abs => a0.abs(),
                 BuiltinFn::Sin => a0.sin(),
                 BuiltinFn::Cos => a0.cos(),
                 BuiltinFn::Tan => a0.tan(),
+                BuiltinFn::Cot => 1.0 / a0.tan(),
                 BuiltinFn::Sinh => a0.sinh(),
                 BuiltinFn::Cosh => a0.cosh(),
                 BuiltinFn::Tanh => a0.tanh(),
                 BuiltinFn::Exp => a0.exp(),
                 BuiltinFn::Ln => a0.ln(),
                 BuiltinFn::Log10 => a0.log10(),
+                BuiltinFn::LogBase if args.len() == 2 => {
+                    let a1 = eval_2d_f64(arena, syms, args[1], x_sym, x, y_sym, y, d)?;
+                    a1.ln() / a0.ln()
+                }
                 BuiltinFn::Atan => a0.atan(),
                 BuiltinFn::Asin => a0.asin(),
                 BuiltinFn::Acos => a0.acos(),
+                _ => return None,
+            }
+        }
+        Node::Apply(Func::User(sym), args) if !args.is_empty() => {
+            let a0 = eval_2d_f64(arena, syms, args[0], x_sym, x, y_sym, y, d)?;
+            match syms.name(*sym).to_ascii_lowercase().as_str() {
+                "floor" if args.len() == 1 => a0.floor(),
+                "ceil" if args.len() == 1 => a0.ceil(),
+                "round" if args.len() == 1 => a0.round(),
+                "sqrt" if args.len() == 1 => a0.sqrt(),
+                "cbrt" if args.len() == 1 => a0.cbrt(),
+                "sec" if args.len() == 1 => 1.0 / a0.cos(),
+                "csc" if args.len() == 1 => 1.0 / a0.sin(),
+                "min" if args.len() == 2 => {
+                    let a1 = eval_2d_f64(arena, syms, args[1], x_sym, x, y_sym, y, d)?;
+                    a0.min(a1)
+                }
+                "max" if args.len() == 2 => {
+                    let a1 = eval_2d_f64(arena, syms, args[1], x_sym, x, y_sym, y, d)?;
+                    a0.max(a1)
+                }
+                "atan2" if args.len() == 2 => {
+                    let a1 = eval_2d_f64(arena, syms, args[1], x_sym, x, y_sym, y, d)?;
+                    a0.atan2(a1)
+                }
                 _ => return None,
             }
         }
@@ -1030,16 +1189,19 @@ fn eval_2d_f64(
 /// Exports a [`WorksheetDoc`] into a compressed **`*.mathrixz`** (gzip-enveloped canonical UTF-8
 /// JSON) archive.
 pub fn export_mathrixz(doc: &WorksheetDoc) -> Result<Vec<u8>, ExportError> {
-    let json = serde_json::to_vec_pretty(doc).map_err(|e| ExportError::Serialize(e.to_string()))?;
+    let json = doc
+        .to_canonical_json()
+        .map_err(|e| ExportError::Serialize(e.to_string()))?;
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(&json)
+    enc.write_all(json.as_bytes())
         .map_err(|e| ExportError::Serialize(e.to_string()))?;
     enc.finish()
         .map_err(|e| ExportError::Serialize(e.to_string()))
 }
 
 /// Imports a compressed **`*.mathrixz`** archive back into a [`WorksheetDoc`] with a strict
-/// 64 `MiB` decompression ceiling.
+/// 64 `MiB` decompression ceiling, `format`/`format_version` validation, and untrusted cache
+/// sanitization (`ADR-0013`).
 pub fn import_mathrixz(bytes: &[u8]) -> Result<WorksheetDoc, ExportError> {
     let decoder = GzDecoder::new(bytes);
     let mut limited = decoder.take(MAX_MATHRIXZ_BYTES + 1);
@@ -1052,6 +1214,17 @@ pub fn import_mathrixz(bytes: &[u8]) -> Result<WorksheetDoc, ExportError> {
             ".mathrixz archive exceeds 64 MiB safety limit".to_owned(),
         ));
     }
-    serde_json::from_slice(&raw)
-        .map_err(|e| ExportError::Serialize(format!("invalid worksheet JSON in .mathrixz: {e}")))
+    let text = String::from_utf8(raw)
+        .map_err(|e| ExportError::Serialize(format!("invalid UTF-8 in .mathrixz: {e}")))?;
+    let mut parsed = WorksheetDoc::from_json_str(&text)
+        .map_err(|e| ExportError::Serialize(format!("invalid worksheet in .mathrixz: {e}")))?;
+    for cell in &mut parsed.doc.cells {
+        if let Some(cache) = &cell.cache
+            && (cache.display_bytes() > MAX_CELL_CACHE_BYTES
+                || cache.input_hash != hash_cell_input(&cell.input_code))
+        {
+            cell.cache = None;
+        }
+    }
+    Ok(parsed.doc)
 }

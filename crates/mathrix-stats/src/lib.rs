@@ -196,4 +196,157 @@ mod tests {
         let lap = pde_laplace_2d(10, 10, 100.0, 0.0, 0.0, 0.0, 5000).unwrap();
         assert!((lap.center_value - 25.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn adversarial_is_convex_tiny_negative_hessian_and_shifted_cubic() {
+        let mut arena = Arena::default();
+        let mut syms = SymbolTable::new();
+        let x = syms.intern("x");
+        let y = syms.intern("y");
+        let xe = arena.sym(x).unwrap();
+        let ye = arena.sym(y).unwrap();
+        let two = arena.int(2i64).unwrap();
+        let three = arena.int(3i64).unwrap();
+        let x2 = arena.pow(xe, two).unwrap();
+        let y2 = arena.pow(ye, two).unwrap();
+        let eps = arena
+            .rat(Rational::from_i64_pair(-1, 1_000_000_000_000).unwrap())
+            .unwrap();
+        let tiny_neg_y2 = arena.mul(vec![eps, y2]).unwrap();
+        let tiny_neg_x2 = arena.mul(vec![eps, x2]).unwrap();
+
+        // `x^2 - 10^-12 * y^2` MUST be NonConvex (zero epsilon cheat!).
+        let almost_psd = arena.add(vec![x2, tiny_neg_y2]).unwrap();
+        // `-10^-12 * x^2 - 10^-12 * y^2` MUST be NonConvex!
+        let tiny_concave = arena.add(vec![tiny_neg_x2, tiny_neg_y2]).unwrap();
+        // `(x + 100)^3` MUST be NonConvex with concrete witness (even though inflection is at -100)!
+        let hundred = arena.int(100i64).unwrap();
+        let x_plus_100 = arena.add(vec![xe, hundred]).unwrap();
+        let shifted_cubic = arena.pow(x_plus_100, three).unwrap();
+        // `(x - y)^2` is exact PSD (degenerate eigenvalue 0) -> MUST be Convex!
+        let x_minus_y = arena.sub(xe, ye).unwrap();
+        let psd_sq = arena.pow(x_minus_y, two).unwrap();
+
+        let ctx = EvalContext::default();
+        let budget = Budget::default();
+        let cancel = CancelToken::new();
+        let mut sink = NoopSink;
+        let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+
+        assert!(matches!(
+            is_convex(&mut rcx, almost_psd, &[x, y]).unwrap(),
+            ConvexVerdict::NonConvex { .. }
+        ));
+        assert!(matches!(
+            is_convex(&mut rcx, tiny_concave, &[x, y]).unwrap(),
+            ConvexVerdict::NonConvex { .. }
+        ));
+        assert!(matches!(
+            is_convex(&mut rcx, shifted_cubic, &[x]).unwrap(),
+            ConvexVerdict::NonConvex { .. }
+        ));
+        assert!(matches!(
+            is_convex(&mut rcx, psd_sq, &[x, y]).unwrap(),
+            ConvexVerdict::Convex { .. }
+        ));
+    }
+
+    #[test]
+    fn adversarial_constant_ulp_chi2_large_df_ztest_pde_cfl_and_tiny_pdf() {
+        // Constant float `[0.1, 0.1, 0.1]` MUST have exact variance 0.0 and error in corr/linreg/t_test!
+        let c = [0.1_f64, 0.1, 0.1];
+        assert_eq!(variance(&c).unwrap(), 0.0);
+        assert_eq!(stddev(&c).unwrap(), 0.0);
+        assert!(corr(&c, &[1.0, 2.0, 3.0]).is_err());
+        assert!(linreg(&c, &[1.0, 2.0, 3.0]).is_err());
+        assert!(t_test(&c, 0.1).is_err());
+
+        // Large-df chi2_cdf(199998, 200000) MUST be ≈ 0.499 (NOT prematurely truncated at 0.15)!
+        let c2 = chi2_cdf(199_998.0, 200_000.0).unwrap();
+        assert!(
+            (c2 - 0.498_99).abs() < 0.005,
+            "expected chi2_cdf(199998, 200000) ≈ 0.499, got {c2}"
+        );
+
+        // z_test MUST reject infinite sigma or infinite n!
+        assert!(z_test(105.0, 100.0, f64::INFINITY, 36.0).is_err());
+        assert!(z_test(105.0, 100.0, 15.0, f64::INFINITY).is_err());
+
+        // PDE NaN/Inf CFL bypass guard: `alpha = 1e300, dt = 1e100` overflows `r = alpha*dt/dx^2` -> MUST error!
+        assert!(pde_heat_1d(1e300, 1.0, 10, 1e100, 1, |_| 1.0).is_err());
+        assert!(pde_heat_1d(1e-300, 1e-300, 10, 1e-300, 1, |_| 1.0).is_err());
+        assert!(pde_wave_1d(1e300, 1.0, 10, 1e100, 1, |_| 1.0).is_err());
+
+        // Small non-zero `normal_pdf(10, 0, 1)` MUST NOT round to exact 0 in CoreIR!
+        let mut arena = Arena::default();
+        let syms = SymbolTable::new();
+        let ten = arena.int(10i64).unwrap();
+        let zero = arena.int(0i64).unwrap();
+        let one = arena.int(1i64).unwrap();
+        let call = arena
+            .apply_builtin(mathrix_ir::BuiltinFn::NormalPdf, vec![ten, zero, one])
+            .unwrap();
+        let ctx = EvalContext::default();
+        let budget = Budget::default();
+        let cancel = CancelToken::new();
+        let mut sink = NoopSink;
+        let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+        let out = eval_stats_calls(&mut rcx, call).unwrap();
+        assert!(
+            matches!(rcx.arena.get(out), mathrix_ir::Node::Rational(r) if r.is_positive()),
+            "normal_pdf(10, 0, 1) must remain strictly positive, got {:?}",
+            rcx.arena.get(out)
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_normal_cdf_inv_roundtrip(p in 1e-6f64..0.999_999, mu in -100.0f64..100.0, sigma in 0.1f64..50.0) {
+            let x = normal_inv(p, mu, sigma).unwrap();
+            let p2 = normal_cdf(x, mu, sigma).unwrap();
+            proptest::prop_assert!((p2 - p).abs() < 1e-7);
+        }
+
+        #[test]
+        fn prop_constant_dataset_exact_zero_variance(v in -1e6f64..1e6, len in 2usize..=20) {
+            let data = vec![v; len];
+            proptest::prop_assert_eq!(variance(&data).unwrap().to_bits(), 0.0_f64.to_bits());
+            proptest::prop_assert_eq!(stddev(&data).unwrap().to_bits(), 0.0_f64.to_bits());
+        }
+
+        #[test]
+        fn prop_quadratic_form_convexity_exact(a in -10i64..=10, b in -10i64..=10, c in -10i64..=10) {
+            // f(x, y) = a*x^2 + 2*b*x*y + c*y^2  ==>  H = [[2a, 2b], [2b, 2c]]
+            // PSD iff a >= 0 && c >= 0 && a*c - b*b >= 0!
+            let mut arena = Arena::default();
+            let mut syms = SymbolTable::new();
+            let xs = syms.intern("x");
+            let ys = syms.intern("y");
+            let x = arena.sym(xs).unwrap();
+            let y = arena.sym(ys).unwrap();
+            let two = arena.int(2i64).unwrap();
+            let x2 = arena.pow(x, two).unwrap();
+            let y2 = arena.pow(y, two).unwrap();
+            let a_id = arena.int(a).unwrap();
+            let b2_id = arena.int(2 * b).unwrap();
+            let c_id = arena.int(c).unwrap();
+            let ax2 = arena.mul(vec![a_id, x2]).unwrap();
+            let bxy = arena.mul(vec![b2_id, x, y]).unwrap();
+            let cy2 = arena.mul(vec![c_id, y2]).unwrap();
+            let f = arena.add(vec![ax2, bxy, cy2]).unwrap();
+
+            let ctx = EvalContext::default();
+            let budget = Budget::default();
+            let cancel = CancelToken::new();
+            let mut sink = NoopSink;
+            let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+            let verdict = is_convex(&mut rcx, f, &[xs, ys]).unwrap();
+            let is_psd = a >= 0 && c >= 0 && (a * c - b * b) >= 0;
+            if is_psd {
+                proptest::prop_assert!(matches!(verdict, ConvexVerdict::Convex { .. }), "expected Convex for ({a},{b},{c}), got {verdict:?}");
+            } else {
+                proptest::prop_assert!(matches!(verdict, ConvexVerdict::NonConvex { .. }), "expected NonConvex for ({a},{b},{c}), got {verdict:?}");
+            }
+        }
+    }
 }

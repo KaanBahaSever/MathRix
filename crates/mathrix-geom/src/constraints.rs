@@ -423,7 +423,9 @@ impl ConstraintSystem {
                         j[row * n + ib] -= dux + dvx;
                         j[row * n + ib + 1] -= duy + dvy;
                     } else {
-                        r[row] = -rad.cos();
+                        // Degenerate coincident ray: return strictly non-zero penalty so
+                        // coincident points NEVER masquerade as a 0-residual solution (e.g. `rad = pi/2`)!
+                        r[row] = 1.0 + rad.cos().abs();
                     }
                     row += 1;
                 }
@@ -553,19 +555,58 @@ impl ConstraintSystem {
             ));
         }
 
-        let mut x = self.initial.clone();
+        let sol = self.run_lm_from(&self.initial, opts);
+        if sol.converged || !self.has_coincident_points(&self.initial) {
+            return Ok(sol);
+        }
+
+        // Coincident starting points can sit on a zero-Jacobian saddle (e.g. `dist(0, 1, 5)` from
+        // `[[0, 0], [0, 0]]`); retry once from a tiny deterministic perturbation!
+        let mut perturbed = self.initial.clone();
+        for (k, v) in perturbed.iter_mut().enumerate() {
+            let phase = ((k + 1) as f64) * 1.618_033_988_749_895;
+            *v += 1e-3 * phase.sin() + 1e-4 * phase.cos();
+        }
+        let retry = self.run_lm_from(&perturbed, opts);
+        if retry.residual_norm < sol.residual_norm {
+            Ok(retry)
+        } else {
+            Ok(sol)
+        }
+    }
+
+    fn has_coincident_points(&self, coords: &[f64]) -> bool {
+        let d = self.dim;
+        for i in 0..self.num_points {
+            for j in (i + 1)..self.num_points {
+                let mut dist2 = 0.0;
+                for c in 0..d {
+                    let delta = coords[i * d + c] - coords[j * d + c];
+                    dist2 += delta * delta;
+                }
+                if dist2 < 1e-24 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn run_lm_from(&self, start: &[f64], opts: LmOptions) -> LmSolution {
+        let n = start.len();
+        let mut x = start.to_vec();
         let (mut r, mut j) = self.eval_residuals_and_jacobian(&x);
         let mut norm = l2_norm(&r);
         let mut lambda = opts.initial_lambda;
 
         if norm <= opts.tol {
-            return Ok(LmSolution {
+            return LmSolution {
                 dim: self.dim,
                 coords: x,
                 residual_norm: norm,
                 iterations: 0,
                 converged: true,
-            });
+            };
         }
 
         let mut iter = 0usize;
@@ -620,13 +661,13 @@ impl ConstraintSystem {
                     lambda = (lambda * 0.3).max(1e-14);
                     accepted = true;
                     if norm <= opts.tol || step_norm <= 1e-15 {
-                        return Ok(LmSolution {
+                        return LmSolution {
                             dim: self.dim,
                             coords: x,
                             residual_norm: norm,
                             iterations: iter,
                             converged: norm <= opts.tol.max(1e-10),
-                        });
+                        };
                     }
                     break;
                 }
@@ -637,13 +678,13 @@ impl ConstraintSystem {
             }
         }
 
-        Ok(LmSolution {
+        LmSolution {
             dim: self.dim,
             coords: x,
             residual_norm: norm,
             iterations: iter,
             converged: norm <= opts.tol.max(1e-10),
-        })
+        }
     }
 }
 

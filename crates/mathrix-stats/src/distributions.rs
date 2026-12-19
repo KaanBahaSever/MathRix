@@ -88,47 +88,64 @@ pub fn reg_lower_gamma(a: f64, x: f64) -> f64 {
         return 0.0;
     }
     if x < a + 1.0 {
-        // Series representation.
+        // Series representation with adaptive cap for large `a` (e.g. `df = 200_000`).
         let mut ap = a;
         let mut term = 1.0 / a;
         let mut sum = term;
-        for _ in 0..400 {
+        let mut converged = false;
+        for _ in 0..50_000 {
             ap += 1.0;
             term *= x / ap;
             sum += term;
             if term.abs() <= sum.abs() * 1e-15 {
+                converged = true;
                 break;
             }
         }
-        (sum * (-x + a * x.ln() - ln_gamma(a)).exp()).clamp(0.0, 1.0)
-    } else {
-        // Lentz continued fraction for `Q(a, x) = 1 - P(a, x)`.
-        let mut b = x + 1.0 - a;
-        let mut c = 1e300_f64;
-        let mut d = 1.0 / b;
-        let mut h = d;
-        for i in 1..=400 {
-            let fi = f64::from(i);
-            let an = -fi * (fi - a);
-            b += 2.0;
-            d = an * d + b;
-            if d.abs() < 1e-300 {
-                d = 1e-300;
-            }
-            c = b + an / c;
-            if c.abs() < 1e-300 {
-                c = 1e-300;
-            }
-            d = 1.0 / d;
-            let del = d * c;
-            h *= del;
-            if (del - 1.0).abs() < 1e-15 {
-                break;
-            }
+        if converged {
+            return (sum * (-x + a * x.ln() - ln_gamma(a)).exp()).clamp(0.0, 1.0);
         }
+        // Wilson–Hilferty cube-root normal fallback for astronomically large `a > 1e6`.
+        return wilson_hilferty_gamma_cdf(a, x);
+    }
+    // Lentz continued fraction for `Q(a, x) = 1 - P(a, x)`.
+    let mut b = x + 1.0 - a;
+    let mut c = 1e300_f64;
+    let mut d = 1.0 / b;
+    let mut h = d;
+    let mut converged = false;
+    for i in 1..=50_000 {
+        let fi = f64::from(i);
+        let an = -fi * (fi - a);
+        b += 2.0;
+        d = an * d + b;
+        if d.abs() < 1e-300 {
+            d = 1e-300;
+        }
+        c = b + an / c;
+        if c.abs() < 1e-300 {
+            c = 1e-300;
+        }
+        d = 1.0 / d;
+        let del = d * c;
+        h *= del;
+        if (del - 1.0).abs() < 1e-15 {
+            converged = true;
+            break;
+        }
+    }
+    if converged {
         let q = ((-x + a * x.ln() - ln_gamma(a)).exp() * h).clamp(0.0, 1.0);
         (1.0 - q).clamp(0.0, 1.0)
+    } else {
+        wilson_hilferty_gamma_cdf(a, x)
     }
+}
+
+fn wilson_hilferty_gamma_cdf(a: f64, x: f64) -> f64 {
+    let k = 1.0 / (9.0 * a);
+    let z = ((x / a).cbrt() - (1.0 - k)) / k.sqrt();
+    f64::midpoint(1.0, erf_f64(z / SQRT_2)).clamp(0.0, 1.0)
 }
 
 /// Regularized incomplete beta function `I_x(a, b)` via Lentz continued fraction.
@@ -409,9 +426,15 @@ pub fn student_t_cdf(t: f64, df: f64) -> Result<f64, StatsError> {
 
 /// One-sample two-sided Z test: returns `(z_stat, p_value)`.
 pub fn z_test(sample_mean: f64, mu0: f64, sigma: f64, n: f64) -> Result<(f64, f64), StatsError> {
-    if !(sigma > 0.0 && n > 0.0 && sample_mean.is_finite() && mu0.is_finite()) {
+    if !(sigma > 0.0
+        && sigma.is_finite()
+        && n > 0.0
+        && n.is_finite()
+        && sample_mean.is_finite()
+        && mu0.is_finite())
+    {
         return Err(StatsError::Domain(
-            "z_test requires sigma > 0 and n > 0".to_owned(),
+            "z_test requires finite sample_mean, mu0, sigma > 0, and n > 0".to_owned(),
         ));
     }
     let z = (sample_mean - mu0) / (sigma / n.sqrt());

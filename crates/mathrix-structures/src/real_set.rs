@@ -179,6 +179,12 @@ pub enum RealSet {
     Cantor,
     /// Smith–Volterra–Cantor fat Cantor set `C_α ⊂ [0, 1]` (`0 < α < 1`, exact `m(C_α) = 1 - α`).
     FatCantor(Rational),
+    /// Disjoint union of a bounded `[0, 1]` special set (`Cantor`, `FatCantor`, `Harmonic`)
+    /// with intervals lying strictly outside `[0, 1]`.
+    DisjointSpecialUnion {
+        special: Box<RealSet>,
+        intervals: Vec<Interval>,
+    },
 }
 
 impl RealSet {
@@ -248,6 +254,35 @@ impl RealSet {
             }
             (Self::Rationals, Self::Irrationals) | (Self::Irrationals, Self::Rationals) => {
                 Ok(Self::all_reals())
+            }
+            (
+                sp @ (Self::Cantor | Self::FatCantor(_) | Self::Harmonic),
+                Self::Intervals(ivs),
+            )
+            | (
+                Self::Intervals(ivs),
+                sp @ (Self::Cantor | Self::FatCantor(_) | Self::Harmonic),
+            ) if intervals_disjoint_from_unit(ivs) => Ok(Self::DisjointSpecialUnion {
+                special: Box::new(sp.clone()),
+                intervals: ivs.clone(),
+            }),
+            (
+                Self::DisjointSpecialUnion { special, intervals },
+                Self::Intervals(extra),
+            )
+            | (
+                Self::Intervals(extra),
+                Self::DisjointSpecialUnion { special, intervals },
+            ) if intervals_disjoint_from_unit(extra) => {
+                let mut all = intervals.clone();
+                all.extend(extra.iter().cloned());
+                let Self::Intervals(merged) = Self::from_intervals(all) else {
+                    unreachable!();
+                };
+                Ok(Self::DisjointSpecialUnion {
+                    special: special.clone(),
+                    intervals: merged,
+                })
             }
             (a, b) if a == b => Ok(a.clone()),
             _ => Err(StructureError::UnsupportedSetOp(
@@ -359,6 +394,14 @@ pub fn lebesgue_measure(set: &RealSet) -> MeasureValue {
         }
         RealSet::Irrationals => MeasureValue::Infinite,
         RealSet::FatCantor(alpha) => MeasureValue::Finite(Rational::one() - alpha.clone()),
+        RealSet::DisjointSpecialUnion { special, intervals } => {
+            let m1 = lebesgue_measure(special);
+            let m2 = lebesgue_measure(&RealSet::Intervals(intervals.clone()));
+            match (m1, m2) {
+                (MeasureValue::Finite(a), MeasureValue::Finite(b)) => MeasureValue::Finite(a + b),
+                _ => MeasureValue::Infinite,
+            }
+        }
     }
 }
 
@@ -456,6 +499,31 @@ pub fn set_classify(set: &RealSet) -> SetClassification {
             measure: measure.clone(),
             summary: format!("FatCantor({alpha}): closed, bounded, compact, nowhere_dense, borel, f_sigma, g_delta, m={measure}; NOT connected"),
         },
+        RealSet::DisjointSpecialUnion { special, intervals } => {
+            let cs = set_classify(special);
+            let ci = set_classify(&RealSet::Intervals(intervals.clone()));
+            let closed = cs.closed && ci.closed;
+            let bounded = cs.bounded && ci.bounded;
+            let compact = closed && bounded;
+            let nowhere_dense = cs.nowhere_dense && ci.nowhere_dense;
+            SetClassification {
+                open: false,
+                closed,
+                clopen: false,
+                bounded,
+                compact,
+                connected: false,
+                dense: false,
+                nowhere_dense,
+                borel: true,
+                f_sigma: cs.f_sigma && ci.f_sigma,
+                g_delta: cs.g_delta && ci.g_delta,
+                measure: measure.clone(),
+                summary: format!(
+                    "disjoint union (closed={closed}, bounded={bounded}, compact={compact}, m={measure})"
+                ),
+            }
+        }
         RealSet::Intervals(ivs) => {
             if ivs.is_empty() {
                 return SetClassification {
@@ -581,6 +649,24 @@ pub fn parse_real_set(raw: &str) -> Result<RealSet, StructureError> {
         _ => {}
     }
 
+    // Infix union (` U ` or `∪`) and intersection (` ∩ ` / `∩`) MUST be checked BEFORE prefix
+    // calls like `complement(...)` or `fat_cantor(...)` so `complement([0, 1]) U (2, 3)` and
+    // `fat_cantor(1/3) U (2, 3)` parse cleanly!
+    if let Some(parts) = split_infix_top_level(s, &[" U ", " ∪ ", "∪"]) {
+        let mut acc = parse_real_set(parts[0])?;
+        for p in &parts[1..] {
+            acc = acc.union(&parse_real_set(p)?)?;
+        }
+        return Ok(acc);
+    }
+    if let Some(parts) = split_infix_top_level(s, &[" ∩ ", "∩"]) {
+        let mut acc = parse_real_set(parts[0])?;
+        for p in &parts[1..] {
+            acc = acc.intersect(&parse_real_set(p)?)?;
+        }
+        return Ok(acc);
+    }
+
     // Parametric fat Cantor set `fat_cantor(alpha)`.
     if let Some(inner) = strip_call(s, "fat_cantor") {
         let alpha = parse_rational_exact(inner)?;
@@ -617,22 +703,6 @@ pub fn parse_real_set(raw: &str) -> Result<RealSet, StructureError> {
     }
     if let Some(inner) = strip_call(s, "complement") {
         return parse_real_set(inner)?.complement();
-    }
-
-    // Infix union (` U ` or `∪`) and intersection (` ∩ `).
-    if let Some(parts) = split_infix_top_level(s, &[" U ", " ∪ ", "∪"]) {
-        let mut acc = parse_real_set(parts[0])?;
-        for p in &parts[1..] {
-            acc = acc.union(&parse_real_set(p)?)?;
-        }
-        return Ok(acc);
-    }
-    if let Some(parts) = split_infix_top_level(s, &[" ∩ ", "∩"]) {
-        let mut acc = parse_real_set(parts[0])?;
-        for p in &parts[1..] {
-            acc = acc.intersect(&parse_real_set(p)?)?;
-        }
-        return Ok(acc);
     }
 
     // Finite point set `{a, b, c}`.
@@ -707,12 +777,37 @@ pub(crate) fn parse_rational_exact(raw: &str) -> Result<Rational, StructureError
         .map_err(|_| StructureError::InvalidSet(format!("invalid rational `{t}`")))
 }
 
+fn intervals_disjoint_from_unit(ivs: &[Interval]) -> bool {
+    let zero = Endpoint::Finite(Rational::zero());
+    let one = Endpoint::Finite(Rational::one());
+    ivs.iter().all(|iv| {
+        (iv.hi < zero || (iv.hi == zero && !iv.hi_closed))
+            || (iv.lo > one || (iv.lo == one && !iv.lo_closed))
+    })
+}
+
 fn strip_call<'a>(s: &'a str, name: &str) -> Option<&'a str> {
     let low = s.to_ascii_lowercase();
     if low.starts_with(name) && s.ends_with(')') {
         let rest = s[name.len()..].trim_start();
         if rest.starts_with('(') {
-            return Some(&rest[1..rest.len() - 1]);
+            // Verify that the opening `(` matches the VERY LAST `)` (never split `f(a) U (b)`!).
+            let mut depth = 0i32;
+            for (idx, ch) in rest.char_indices() {
+                match ch {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => {
+                        depth -= 1;
+                        if depth == 0 && idx + ch.len_utf8() < rest.len() {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if depth == 0 {
+                return Some(&rest[1..rest.len() - 1]);
+            }
         }
     }
     None
@@ -720,26 +815,38 @@ fn strip_call<'a>(s: &'a str, name: &str) -> Option<&'a str> {
 
 fn split_top_level(s: &str, sep: char) -> Result<Vec<&str>, StructureError> {
     let mut parts = Vec::new();
-    let mut depth_paren = 0i32;
-    let mut depth_brack = 0i32;
-    let mut depth_brace = 0i32;
+    // Unified grouping depth handles half-open intervals `[a, b)` and `(a, b]` cleanly!
+    let mut group_depth = 0i32;
+    let mut brace_depth = 0i32;
     let mut start = 0usize;
     for (i, ch) in s.char_indices() {
         match ch {
-            '(' => depth_paren += 1,
-            ')' => depth_paren -= 1,
-            '[' => depth_brack += 1,
-            ']' => depth_brack -= 1,
-            '{' => depth_brace += 1,
-            '}' => depth_brace -= 1,
-            c if c == sep && depth_paren == 0 && depth_brack == 0 && depth_brace == 0 => {
+            '(' | '[' => group_depth += 1,
+            ')' | ']' => {
+                group_depth -= 1;
+                if group_depth < 0 {
+                    return Err(StructureError::InvalidSet(format!(
+                        "unbalanced delimiters in `{s}`"
+                    )));
+                }
+            }
+            '{' => brace_depth += 1,
+            '}' => {
+                brace_depth -= 1;
+                if brace_depth < 0 {
+                    return Err(StructureError::InvalidSet(format!(
+                        "unbalanced braces in `{s}`"
+                    )));
+                }
+            }
+            c if c == sep && group_depth == 0 && brace_depth == 0 => {
                 parts.push(s[start..i].trim());
                 start = i + c.len_utf8();
             }
             _ => {}
         }
     }
-    if depth_paren != 0 || depth_brack != 0 || depth_brace != 0 {
+    if group_depth != 0 || brace_depth != 0 {
         return Err(StructureError::InvalidSet(format!(
             "unbalanced delimiters in `{s}`"
         )));

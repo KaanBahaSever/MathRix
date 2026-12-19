@@ -75,6 +75,36 @@ pub fn lp_solve_general(
         ));
     }
 
+    // Split each `Eq` row into a `(Le, Ge)` pair so every original row yields an exact
+    // unrestricted dual shadow price `y_eq = y_le + y_ge` directly from slack/surplus reduced costs!
+    let orig_m = m;
+    let mut exp_a = Vec::with_capacity(orig_m * 2);
+    let mut exp_b = Vec::with_capacity(orig_m * 2);
+    let mut exp_senses = Vec::with_capacity(orig_m * 2);
+    let mut exp_parent = Vec::with_capacity(orig_m * 2);
+    for i in 0..orig_m {
+        match senses[i] {
+            ConstraintSense::Eq => {
+                exp_a.push(a[i].clone());
+                exp_b.push(b[i].clone());
+                exp_senses.push(ConstraintSense::Le);
+                exp_parent.push(i);
+
+                exp_a.push(a[i].clone());
+                exp_b.push(b[i].clone());
+                exp_senses.push(ConstraintSense::Ge);
+                exp_parent.push(i);
+            }
+            other => {
+                exp_a.push(a[i].clone());
+                exp_b.push(b[i].clone());
+                exp_senses.push(other);
+                exp_parent.push(i);
+            }
+        }
+    }
+    let m = exp_a.len();
+
     // Normalize each row so RHS >= 0 by flipping sign & sense when b_i < 0.
     let mut norm_a = Vec::with_capacity(m);
     let mut norm_b = Vec::with_capacity(m);
@@ -82,19 +112,19 @@ pub fn lp_solve_general(
     let mut flipped = vec![false; m];
 
     for i in 0..m {
-        if b[i].is_negative() {
-            norm_a.push(a[i].iter().map(|v| -v.clone()).collect::<Vec<_>>());
-            norm_b.push(-b[i].clone());
-            norm_senses.push(match senses[i] {
+        if exp_b[i].is_negative() {
+            norm_a.push(exp_a[i].iter().map(|v| -v.clone()).collect::<Vec<_>>());
+            norm_b.push(-exp_b[i].clone());
+            norm_senses.push(match exp_senses[i] {
                 ConstraintSense::Le => ConstraintSense::Ge,
                 ConstraintSense::Ge => ConstraintSense::Le,
                 ConstraintSense::Eq => ConstraintSense::Eq,
             });
             flipped[i] = true;
         } else {
-            norm_a.push(a[i].clone());
-            norm_b.push(b[i].clone());
-            norm_senses.push(senses[i]);
+            norm_a.push(exp_a[i].clone());
+            norm_b.push(exp_b[i].clone());
+            norm_senses.push(exp_senses[i]);
         }
     }
 
@@ -242,8 +272,9 @@ pub fn lp_solve_general(
     }
     let objective = tab2[m][active_cols].clone();
 
-    // Extract exact dual shadow prices from reduced costs of slack columns.
-    let mut dual = vec![Rational::zero(); m];
+    // Extract exact dual shadow prices from reduced costs of slack/surplus columns
+    // (summing `y_le + y_ge` for split `Eq` rows so strong duality `y^T b = c^T x*` holds).
+    let mut dual = vec![Rational::zero(); orig_m];
     for i in 0..m {
         if let Some(sc) = slack_col[i] {
             let raw_y = match norm_senses[i] {
@@ -251,7 +282,9 @@ pub fn lp_solve_general(
                 ConstraintSense::Ge => -tab2[m][sc].clone(),
                 ConstraintSense::Eq => Rational::zero(),
             };
-            dual[i] = if flipped[i] { -raw_y } else { raw_y };
+            let signed_y = if flipped[i] { -raw_y } else { raw_y };
+            let p = exp_parent[i];
+            dual[p] = dual[p].clone() + signed_y;
         }
     }
 
@@ -349,11 +382,59 @@ pub fn ilp_solve(
     let n = c.len();
     let base_senses = vec![ConstraintSense::Le; a.len()];
     let root = lp_solve_general(c, a, &base_senses, b)?;
-    if root.status != LpStatus::Optimal {
+    if root.status == LpStatus::Infeasible {
         return Ok(root);
     }
 
-    let mut stack: Vec<BbNode> = vec![(a.to_vec(), base_senses, b.to_vec())];
+    // Check anti-parallel integer strip / Diophantine divisibility (catches e.g. `2x - 2y = 1`
+    // immediately even when the LP relaxation is unbounded!).
+    if has_empty_integer_strip(a, b) {
+        return Ok(LpSolution {
+            status: LpStatus::Infeasible,
+            primal: Vec::new(),
+            objective: None,
+            dual: Vec::new(),
+            pivots: root.pivots,
+        });
+    }
+
+    // By Meyer's theorem for rational polyhedra, an ILP whose LP relaxation is Unbounded is
+    // Unbounded iff it admits at least one integer feasible point; otherwise it is Infeasible!
+    if root.status == LpStatus::Unbounded {
+        let zero_c = vec![Rational::zero(); n];
+        let feas = ilp_branch_and_bound(&zero_c, a, &base_senses, b, true, cancel)?;
+        return Ok(match feas.status {
+            LpStatus::Optimal => LpSolution {
+                status: LpStatus::Unbounded,
+                primal: Vec::new(),
+                objective: None,
+                dual: Vec::new(),
+                pivots: root.pivots + feas.pivots,
+            },
+            LpStatus::Infeasible => LpSolution {
+                status: LpStatus::Infeasible,
+                primal: Vec::new(),
+                objective: None,
+                dual: Vec::new(),
+                pivots: root.pivots + feas.pivots,
+            },
+            LpStatus::Unbounded => unreachable!("zero-objective LP cannot be unbounded"),
+        });
+    }
+
+    ilp_branch_and_bound(c, a, &base_senses, b, false, cancel)
+}
+
+fn ilp_branch_and_bound(
+    c: &[Rational],
+    a: &[Vec<Rational>],
+    base_senses: &[ConstraintSense],
+    b: &[Rational],
+    stop_on_first_feasible: bool,
+    cancel: &CancelToken,
+) -> Result<LpSolution, NumericError> {
+    let n = c.len();
+    let mut stack: Vec<BbNode> = vec![(a.to_vec(), base_senses.to_vec(), b.to_vec())];
     let mut best: Option<LpSolution> = None;
     let mut nodes_visited = 0usize;
     let mut total_pivots = 0usize;
@@ -363,7 +444,9 @@ pub fn ilp_solve(
             return Err(NumericError::Cancelled);
         }
         if nodes_visited >= MAX_BB_NODES {
-            break;
+            return Err(NumericError::Diverged(format!(
+                "Branch-and-Bound node limit ({MAX_BB_NODES}) exceeded; integer optimality/feasibility undecided"
+            )));
         }
         nodes_visited += 1;
 
@@ -386,6 +469,11 @@ pub fn ilp_solve(
         let frac_idx = sol.primal.iter().position(|v| !v.denom().is_one());
 
         let Some(idx) = frac_idx else {
+            if stop_on_first_feasible {
+                let mut found = sol;
+                found.pivots = total_pivots;
+                return Ok(found);
+            }
             best = Some(sol);
             continue;
         };
@@ -428,6 +516,113 @@ pub fn ilp_solve(
             dual: Vec::new(),
             pivots: total_pivots,
         }),
+    }
+}
+
+/// Detects anti-parallel constraint strips `lo <= u · x <= hi` where `u ∈ ℤ^n` has
+/// `g = gcd(u) > 0` yet NO integer multiple of `g` lies in `[lo, hi]` (e.g. `2x - 2y = 1`).
+fn has_empty_integer_strip(a: &[Vec<Rational>], b: &[Rational]) -> bool {
+    let m = a.len();
+    for i in 0..m {
+        let Some(nz_col) = a[i].iter().position(|v| !v.is_zero()) else {
+            continue;
+        };
+        for j in (i + 1)..m {
+            if a[j][nz_col].is_zero() {
+                continue;
+            }
+            // Check if row j = -scale * row i for some scale > 0.
+            let Ok(ratio) = a[j][nz_col].checked_div(&a[i][nz_col]) else {
+                continue;
+            };
+            if !ratio.is_negative() {
+                continue;
+            }
+            let scale = -ratio;
+            let anti_parallel = a[i]
+                .iter()
+                .zip(&a[j])
+                .all(|(ai, aj)| *aj == -(scale.clone() * ai.clone()));
+            if !anti_parallel {
+                continue;
+            }
+            // Constraint i: `a_i · x <= b_i`.
+            // Constraint j: `-scale * (a_i · x) <= b_j`  ==>  `a_i · x >= -b_j / scale`.
+            let Ok(lo_raw) = (-b[j].clone()).checked_div(&scale) else {
+                continue;
+            };
+            let hi_raw = b[i].clone();
+
+            // Clear denominators of `a_i` via LCM so `u_k ∈ ℤ`.
+            let mut lcm_den = Integer::one();
+            for v in &a[i] {
+                lcm_den = integer_lcm(&lcm_den, &v.denom());
+            }
+            let lcm_r = Rational::from_integer(lcm_den);
+            let u: Vec<Integer> = a[i]
+                .iter()
+                .map(|v| (v.clone() * lcm_r.clone()).numer())
+                .collect();
+            let lo = lo_raw * lcm_r.clone();
+            let hi = hi_raw * lcm_r;
+
+            let mut g = Integer::zero();
+            for uk in &u {
+                g = integer_gcd(&g, &uk.abs());
+            }
+            if g.is_zero() {
+                continue;
+            }
+            let g_r = Rational::from_integer(g);
+            let Ok(lo_g) = lo.checked_div(&g_r) else {
+                continue;
+            };
+            let Ok(hi_g) = hi.checked_div(&g_r) else {
+                continue;
+            };
+            let min_k = rational_ceil(&lo_g);
+            let max_k = rational_floor(&hi_g);
+            if min_k > max_k {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn integer_gcd(a: &Integer, b: &Integer) -> Integer {
+    let mut x = a.abs();
+    let mut y = b.abs();
+    while !y.is_zero() {
+        let Ok((_, r)) = x.divrem_floor(&y) else {
+            break;
+        };
+        x = y;
+        y = r;
+    }
+    x
+}
+
+fn integer_lcm(a: &Integer, b: &Integer) -> Integer {
+    if a.is_zero() || b.is_zero() {
+        return Integer::zero();
+    }
+    let g = integer_gcd(a, b);
+    if g.is_zero() {
+        Integer::one()
+    } else {
+        a.abs()
+            .divrem_floor(&g)
+            .map_or_else(|_| a.clone() * b.clone(), |(q, _)| q * b.abs())
+    }
+}
+
+fn rational_ceil(r: &Rational) -> Integer {
+    let f = rational_floor(r);
+    if Rational::from_integer(f.clone()) == *r {
+        f
+    } else {
+        f + Integer::from(1u32)
     }
 }
 

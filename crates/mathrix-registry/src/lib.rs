@@ -797,7 +797,7 @@ pub const OP_SPECS: &[OpSpec] = &[
         signature: "lp_solve(c, A, b)",
         category: OpCategory::LinearAlgebra,
         status: OpStatus::Implemented,
-        course_slugs: &["linear-programming", "convex-optimization"],
+        course_slugs: &["linear-programming", "convex-analysis"],
         description_en: "Exact Q 2-Phase Simplex LP maximizing c^T x s.t. A x <= b, x >= 0 with dual shadow prices.",
         description_tr: "Sıfır kayan nokta hatalı tam Q 2-Fazlı Simplex LP çözücü ve dual gölge fiyatları.",
         properties: &[],
@@ -829,7 +829,7 @@ pub const OP_SPECS: &[OpSpec] = &[
         signature: "npv(rate, cashflows)",
         category: OpCategory::Algebra,
         status: OpStatus::Implemented,
-        course_slugs: &["financial-math"],
+        course_slugs: &["financial-mathematics"],
         description_en: "Computes discounted Net Present Value across discrete cashflow periods.",
         description_tr: "Nakit akış dizisinin iskonto edilmiş Net Bugünkü Değerini hesaplar.",
         properties: &[],
@@ -845,7 +845,7 @@ pub const OP_SPECS: &[OpSpec] = &[
         signature: "irr(cashflows)",
         category: OpCategory::Equations,
         status: OpStatus::Implemented,
-        course_slugs: &["financial-math"],
+        course_slugs: &["financial-mathematics"],
         description_en: "Solves NPV(r, cashflows) = 0 via safeguarded Newton–bisection.",
         description_tr: "NPV(r, nakit_akışları) = 0 denklemini çözerek İç Verim Oranını bulur.",
         properties: &[],
@@ -861,7 +861,7 @@ pub const OP_SPECS: &[OpSpec] = &[
         signature: "amortize(principal, rate, periods)",
         category: OpCategory::Algebra,
         status: OpStatus::Implemented,
-        course_slugs: &["financial-math"],
+        course_slugs: &["financial-mathematics"],
         description_en: "Computes fixed periodic payment, total interest, and total paid over an amortization schedule.",
         description_tr: "Sabit taksit, toplam faiz ve toplam geri ödeme tutarlarını hesaplar.",
         properties: &[],
@@ -877,7 +877,7 @@ pub const OP_SPECS: &[OpSpec] = &[
         signature: "black_scholes(S, K, r, sigma, T)",
         category: OpCategory::Elementary,
         status: OpStatus::Implemented,
-        course_slugs: &["financial-math", "stochastic-processes"],
+        course_slugs: &["financial-mathematics", "stochastic-processes"],
         description_en: "Computes European Call/Put prices and analytical Greeks (Delta, Gamma, Theta, Vega).",
         description_tr: "Avrupa alım/satım opsiyon fiyatlarını ve analitik Greek'leri (Δ, Γ, Θ, Vega) hesaplar.",
         properties: &[],
@@ -1435,20 +1435,44 @@ pub fn ops_for_course(course_slug: &str) -> Vec<&'static OpSpec> {
         .collect()
 }
 
-/// Case-insensitive substring search across operation IDs, EN/TR names, and descriptions.
+/// Turkish- and Unicode-aware case folding for bilingual EN/TR operation search.
+///
+/// Handles dotted/dotless `İ`/`I`/`ı`/`i`, combining dot `U+0307`, and Turkish letters
+/// `Ç`/`ç`, `Ğ`/`ğ`, `Ö`/`ö`, `Ş`/`ş`, `Ü`/`ü` cleanly so queries like `"İNT"`, `"TÜREV"`,
+/// `"ÜÇGEN"`, and `"ÇARPAN"` always match their Turkish operation titles and descriptions.
+fn fold_tr_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'İ' | 'I' | 'ı' | 'i' => out.push('i'),
+            '\u{0307}' => {}
+            _ => {
+                for lc in ch.to_lowercase() {
+                    if lc != '\u{0307}' {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Case-insensitive (Unicode + Turkish-aware) substring search across operation IDs, EN/TR names,
+/// and descriptions.
 pub fn search_ops(query: &str) -> Vec<&'static OpSpec> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = fold_tr_lower(query.trim());
     if q.is_empty() {
         return OP_SPECS.iter().collect();
     }
     OP_SPECS
         .iter()
         .filter(|spec| {
-            spec.id.to_ascii_lowercase().contains(&q)
-                || spec.name_en.to_ascii_lowercase().contains(&q)
-                || spec.name_tr.to_ascii_lowercase().contains(&q)
-                || spec.description_en.to_ascii_lowercase().contains(&q)
-                || spec.description_tr.to_ascii_lowercase().contains(&q)
+            fold_tr_lower(spec.id).contains(&q)
+                || fold_tr_lower(spec.name_en).contains(&q)
+                || fold_tr_lower(spec.name_tr).contains(&q)
+                || fold_tr_lower(spec.description_en).contains(&q)
+                || fold_tr_lower(spec.description_tr).contains(&q)
         })
         .collect()
 }
@@ -1495,5 +1519,46 @@ mod tests {
         assert!(!ops_by_category(OpCategory::LinearAlgebra).is_empty());
         assert!(ops_for_course("ode").iter().any(|op| op.id == "dsolve"));
         assert!(search_ops("determinant").iter().any(|op| op.id == "det"));
+    }
+
+    #[test]
+    fn audit_course_slugs_canonical_and_turkish_unicode_search() {
+        // Canonical course slugs match curriculum map (zero stale `financial-math` / `convex-optimization`).
+        assert!(
+            ops_for_course("financial-mathematics").len() >= 4,
+            "expected >= 4 financial-mathematics ops"
+        );
+        assert!(
+            ops_for_course("convex-analysis").len() >= 2,
+            "expected convex-analysis to cover both is_convex and lp_solve"
+        );
+        assert!(ops_for_course("financial-math").is_empty());
+        assert!(ops_for_course("convex-optimization").is_empty());
+
+        // Turkish Unicode case-insensitive search (İ/I/ı/i, Ü/ü, Ç/ç, Ö/ö, Ş/ş, Ğ/ğ).
+        assert!(
+            search_ops("İNT").iter().any(|op| op.id == "integrate"),
+            "query `İNT` must match Turkish integral ops"
+        );
+        assert!(
+            search_ops("TÜREV").iter().any(|op| op.id == "diff"),
+            "query `TÜREV` must match Turkish derivative ops"
+        );
+        assert!(
+            search_ops("üçgen")
+                .iter()
+                .any(|op| op.id == "triangle_solve"),
+            "query `üçgen` must match triangle_solve"
+        );
+        assert!(
+            search_ops("ÜÇGEN")
+                .iter()
+                .any(|op| op.id == "triangle_solve"),
+            "uppercase `ÜÇGEN` must match triangle_solve"
+        );
+        assert!(
+            search_ops("ÇARPAN").iter().any(|op| op.id == "factor"),
+            "uppercase `ÇARPAN` must match factor"
+        );
     }
 }

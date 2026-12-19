@@ -1249,8 +1249,17 @@ fn eval_nt_builtin(
                         .collect::<Result<_, _>>()?;
                     let dec_cols = u16::try_from(dec_ids.len()).unwrap_or(0);
                     let dec_vec = rcx.arena.matrix(1, dec_cols, dec_ids)?;
-                    let err_pos = errs.first().copied().unwrap_or(0);
-                    let err_id = rcx.arena.int(Integer::from(err_pos as u64))?;
+                    let err_id = if errs.len() <= 1 {
+                        let err_pos = errs.first().copied().unwrap_or(0);
+                        rcx.arena.int(Integer::from(err_pos as u64))?
+                    } else {
+                        let err_ids: Vec<ExprId> = errs
+                            .into_iter()
+                            .map(|e| rcx.arena.int(Integer::from(e as u64)))
+                            .collect::<Result<_, _>>()?;
+                        let err_cols = u16::try_from(err_ids.len()).unwrap_or(0);
+                        rcx.arena.matrix(1, err_cols, err_ids)?
+                    };
                     rcx.arena
                         .apply_builtin(BuiltinFn::List, vec![dec_vec, err_id])
                 }
@@ -1545,5 +1554,10 @@ mod tests {
         // Hamming(7,4) generator matrix has exact minimum distance d_min = 3
         let g = "[[1,0,0,0,1,1,0],[0,1,0,0,1,0,1],[0,0,1,0,0,1,1],[0,0,0,1,1,1,1]]";
         assert_eq!(eval_nt_str(&format!("linear_code_weight({g})")), "3");
+
+        // Multi-block Hamming decode MUST report ALL global 1-based error positions (not drop block 2+)!
+        // Block 1 has bit #5 flipped (`pos=5`); Block 2 has bit #3 flipped (`pos=7+3=10`).
+        let multi = eval_nt_str("hamming_decode([0,1,1,0,1,1,1, 0,1,0,0,0,1,1])");
+        assert_eq!(multi, "list([1, 0, 1, 1, 1, 0, 1, 1], [5, 10])");
     }
 }

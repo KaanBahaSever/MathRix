@@ -81,14 +81,23 @@ pub fn irr(cashflows: &[f64]) -> Result<f64, NumericError> {
         ));
     }
 
-    // Scan brackets from -0.95 up to +10.0 for a sign change.
+    // Scan wide geometric brackets from -0.99999 up to +100_000.0 for a sign change.
     let grid = [
-        -0.95, -0.75, -0.5, -0.25, -0.1, 0.0, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0,
+        -0.999_99, -0.999_9, -0.999, -0.995, -0.99, -0.98, -0.95, -0.9, -0.75, -0.5, -0.25, -0.1,
+        0.0, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0, 1_000.0, 10_000.0,
+        100_000.0,
     ];
     let mut bracket: Option<(f64, f64)> = None;
     for w in grid.windows(2) {
-        let fa = npv(w[0], cashflows)?;
-        let fb = npv(w[1], cashflows)?;
+        let Ok(fa) = npv(w[0], cashflows) else {
+            continue;
+        };
+        let Ok(fb) = npv(w[1], cashflows) else {
+            continue;
+        };
+        if !fa.is_finite() || !fb.is_finite() {
+            continue;
+        }
         if fa.abs() < 1e-12 {
             return Ok(w[0]);
         }
@@ -101,7 +110,7 @@ pub fn irr(cashflows: &[f64]) -> Result<f64, NumericError> {
         }
     }
     let (mut lo, mut hi) = bracket.ok_or_else(|| {
-        NumericError::Diverged("no real IRR root found in (-0.95, 50.0)".to_owned())
+        NumericError::Diverged("no real IRR root found in (-0.99999, 100000.0)".to_owned())
     })?;
     let mut flo = npv(lo, cashflows)?;
 
@@ -161,8 +170,9 @@ pub fn amortize(
     let payment = if periodic_rate == 0.0 {
         principal / (periods as f64)
     } else {
-        let factor = (1.0 + periodic_rate).powi(periods as i32);
-        principal * (periodic_rate * factor) / (factor - 1.0)
+        // Overflow-safe, cancellation-free formula: `P * r / (1 - (1 + r)^(-n))`.
+        let denom = -(-(periods as f64) * periodic_rate.ln_1p()).exp_m1();
+        principal * periodic_rate / denom
     };
 
     let mut balance = principal;

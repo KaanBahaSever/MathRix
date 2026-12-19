@@ -10,6 +10,9 @@
 #include <flint/mag.h>
 #include <flint/qqbar.h>
 
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -152,6 +155,27 @@ int32_t mathrix_flint_arb_exp(
     return eval_arb_unary(x_dec, prec_bits, arb_exp, out_mid, mid_cap, out_rad, rad_cap);
 }
 
+static int parse_strict_i64(const char *s, const char **end_out, long long *val_out) {
+    while (*s == ' ' || *s == '\t') {
+        s++;
+    }
+    if (*s == '\0') {
+        return 0;
+    }
+    errno = 0;
+    char *endptr = NULL;
+    long long v = strtoll(s, &endptr, 10);
+    if (errno == ERANGE || endptr == s) {
+        return 0;
+    }
+    while (*endptr == ' ' || *endptr == '\t') {
+        endptr++;
+    }
+    *end_out = endptr;
+    *val_out = v;
+    return 1;
+}
+
 int32_t mathrix_flint_qqbar_minpoly(
     const char *expr_utf8,
     char *out_poly,
@@ -159,16 +183,38 @@ int32_t mathrix_flint_qqbar_minpoly(
     if (!expr_utf8 || !out_poly || cap == 0) {
         return MATHRIX_FLINT_ERR_NULL_ARG;
     }
-    /* Accepts exact algebraic sqrt(n) for integer n or rational p/q. */
+    /* Accepts exact algebraic sqrt(n) for integer n or exact integer n (strict parsing). */
+    const char *p = expr_utf8;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
     qqbar_t alpha;
     qqbar_init(alpha);
 
-    if (strncmp(expr_utf8, "sqrt(", 5) == 0) {
-        long long n = strtoll(expr_utf8 + 5, NULL, 10);
+    if (strncmp(p, "sqrt(", 5) == 0) {
+        const char *after = NULL;
+        long long n = 0;
+        if (!parse_strict_i64(p + 5, &after, &n) || *after != ')') {
+            qqbar_clear(alpha);
+            return MATHRIX_FLINT_ERR_PARSE;
+        }
+        after++;
+        while (*after == ' ' || *after == '\t') {
+            after++;
+        }
+        if (*after != '\0') {
+            qqbar_clear(alpha);
+            return MATHRIX_FLINT_ERR_PARSE;
+        }
         qqbar_set_si(alpha, (slong)n);
         qqbar_sqrt(alpha, alpha);
     } else {
-        long long n = strtoll(expr_utf8, NULL, 10);
+        const char *after = NULL;
+        long long n = 0;
+        if (!parse_strict_i64(p, &after, &n) || *after != '\0') {
+            qqbar_clear(alpha);
+            return MATHRIX_FLINT_ERR_PARSE;
+        }
         qqbar_set_si(alpha, (slong)n);
     }
 
@@ -197,15 +243,34 @@ int32_t mathrix_flint_fmpz_mpoly_factor(
     if (!vars_copy) {
         return MATHRIX_FLINT_ERR_INTERNAL;
     }
+    /* Thread-safe manual comma splitter (zero strtok global state). */
     const char *vars[16];
     slong nvars = 0;
-    char *tok = strtok(vars_copy, ",");
-    while (tok && nvars < 16) {
-        while (*tok == ' ') {
+    char *cursor = vars_copy;
+    while (*cursor != '\0') {
+        char *comma = strchr(cursor, ',');
+        if (comma) {
+            *comma = '\0';
+        }
+        char *tok = cursor;
+        while (*tok == ' ' || *tok == '\t') {
             tok++;
         }
-        vars[nvars++] = tok;
-        tok = strtok(NULL, ",");
+        size_t tlen = strlen(tok);
+        while (tlen > 0 && (tok[tlen - 1] == ' ' || tok[tlen - 1] == '\t')) {
+            tok[--tlen] = '\0';
+        }
+        if (tlen > 0) {
+            if (nvars >= 16) {
+                free(vars_copy);
+                return MATHRIX_FLINT_ERR_PARSE;
+            }
+            vars[nvars++] = tok;
+        }
+        if (!comma) {
+            break;
+        }
+        cursor = comma + 1;
     }
     if (nvars == 0) {
         free(vars_copy);
@@ -228,7 +293,16 @@ int32_t mathrix_flint_fmpz_mpoly_factor(
     fmpz_mpoly_factor_init(fac, ctx);
     int ok = fmpz_mpoly_factor(fac, poly, ctx);
     if (!ok) {
+        if (pos == 0) {
+        int32_t rc_one = copy_cstr("1", out_factors, cap);
         fmpz_mpoly_factor_clear(fac, ctx);
+        fmpz_mpoly_clear(poly, ctx);
+        fmpz_mpoly_ctx_clear(ctx);
+        free(vars_copy);
+        return rc_one;
+    }
+
+    fmpz_mpoly_factor_clear(fac, ctx);
         fmpz_mpoly_clear(poly, ctx);
         fmpz_mpoly_ctx_clear(ctx);
         free(vars_copy);
@@ -247,7 +321,16 @@ int32_t mathrix_flint_fmpz_mpoly_factor(
             flint_free(c_str);
             if (w < 0 || (size_t)w >= cap - pos) {
                 fmpz_clear(content);
-                fmpz_mpoly_factor_clear(fac, ctx);
+                if (pos == 0) {
+        int32_t rc_one = copy_cstr("1", out_factors, cap);
+        fmpz_mpoly_factor_clear(fac, ctx);
+        fmpz_mpoly_clear(poly, ctx);
+        fmpz_mpoly_ctx_clear(ctx);
+        free(vars_copy);
+        return rc_one;
+    }
+
+    fmpz_mpoly_factor_clear(fac, ctx);
                 fmpz_mpoly_clear(poly, ctx);
                 fmpz_mpoly_ctx_clear(ctx);
                 free(vars_copy);
@@ -274,13 +357,31 @@ int32_t mathrix_flint_fmpz_mpoly_factor(
             : snprintf(out_factors + pos, cap - pos, "%s(%s)", pos > 0 ? "*" : "", b_str);
         flint_free(b_str);
         if (w < 0 || (size_t)w >= cap - pos) {
-            fmpz_mpoly_factor_clear(fac, ctx);
+            if (pos == 0) {
+        int32_t rc_one = copy_cstr("1", out_factors, cap);
+        fmpz_mpoly_factor_clear(fac, ctx);
+        fmpz_mpoly_clear(poly, ctx);
+        fmpz_mpoly_ctx_clear(ctx);
+        free(vars_copy);
+        return rc_one;
+    }
+
+    fmpz_mpoly_factor_clear(fac, ctx);
             fmpz_mpoly_clear(poly, ctx);
             fmpz_mpoly_ctx_clear(ctx);
             free(vars_copy);
             return MATHRIX_FLINT_ERR_BUFFER_TOO_SMALL;
         }
         pos += (size_t)w;
+    }
+
+    if (pos == 0) {
+        int32_t rc_one = copy_cstr("1", out_factors, cap);
+        fmpz_mpoly_factor_clear(fac, ctx);
+        fmpz_mpoly_clear(poly, ctx);
+        fmpz_mpoly_ctx_clear(ctx);
+        free(vars_copy);
+        return rc_one;
     }
 
     fmpz_mpoly_factor_clear(fac, ctx);

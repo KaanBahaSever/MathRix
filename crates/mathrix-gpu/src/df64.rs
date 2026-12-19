@@ -101,20 +101,57 @@ pub fn df64_gemm_verified(
     n: usize,
     tol: f64,
 ) -> Result<GemmReport, crate::GpuError> {
-    if a.len() != m.saturating_mul(k) || b.len() != k.saturating_mul(n) {
+    let expected_a = m.checked_mul(k).ok_or(crate::GpuError::DimensionMismatch {
+        expected: usize::MAX,
+        actual: a.len(),
+    })?;
+    if a.len() != expected_a {
         return Err(crate::GpuError::DimensionMismatch {
-            expected: m.saturating_mul(k),
+            expected: expected_a,
             actual: a.len(),
         });
     }
+    let expected_b = k.checked_mul(n).ok_or(crate::GpuError::DimensionMismatch {
+        expected: usize::MAX,
+        actual: b.len(),
+    })?;
+    if b.len() != expected_b {
+        return Err(crate::GpuError::DimensionMismatch {
+            expected: expected_b,
+            actual: b.len(),
+        });
+    }
+    let out_len = m.checked_mul(n).ok_or(crate::GpuError::DimensionMismatch {
+        expected: usize::MAX,
+        actual: 0,
+    })?;
     if m == 0 || k == 0 || n == 0 {
         return Ok(GemmReport {
-            data: vec![0.0; m.saturating_mul(n)],
+            data: vec![0.0; out_len],
             rows: m,
             cols: n,
             backend: ComputeBackend::CpuDeterministic,
             freivalds_residual: 0.0,
             fallback_triggered: false,
+        });
+    }
+
+    // Guard Dekker `TwoProd` `f32` overflow (`4097 * |a|` / `a * b` exceeds `f32::MAX` beyond `~1e18`)
+    // and non-finite inputs: bypass `df64` directly to exact IEEE-754 CPU `f64` fallback!
+    let unsafe_for_df64 = a
+        .iter()
+        .chain(b.iter())
+        .any(|v| !v.is_finite() || v.abs() > 1e18);
+    if unsafe_for_df64 {
+        let exact = cpu_f64_gemm(a, b, m, k, n);
+        let exact_res = freivalds_max_residual(a, b, &exact, m, k, n, 3, 0xF4E1_7A1D_2026_0001);
+        return Ok(GemmReport {
+            data: exact,
+            rows: m,
+            cols: n,
+            backend: ComputeBackend::CpuF64Fallback,
+            freivalds_residual: exact_res,
+            fallback_triggered: true,
         });
     }
 
@@ -150,7 +187,7 @@ pub fn df64_gemm_verified(
 
     // 2. Deterministic Freivalds check over 3 seeded Rademacher vectors r ∈ {-1, +1}^n.
     let residual = freivalds_max_residual(a, b, &candidate, m, k, n, 3, 0xF4E1_7A1D_2026_0001);
-    if residual <= eff_tol && candidate.iter().all(|v| v.is_finite()) {
+    if residual.is_finite() && residual <= eff_tol && candidate.iter().all(|v| v.is_finite()) {
         return Ok(GemmReport {
             data: candidate,
             rows: m,
@@ -223,7 +260,13 @@ pub fn freivalds_max_residual(
 ) -> f64 {
     let norm_a = matrix_inf_norm(a, m, k);
     let norm_b = matrix_inf_norm(b, k, n);
+    if !norm_a.is_finite() || !norm_b.is_finite() {
+        return f64::INFINITY;
+    }
     let denom = (norm_a * norm_b).max(1.0);
+    if !denom.is_finite() {
+        return f64::INFINITY;
+    }
 
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let mut r = vec![0.0_f64; n];
@@ -273,7 +316,14 @@ fn matrix_inf_norm(mat: &[f64], rows: usize, cols: usize) -> f64 {
     for r in 0..rows {
         let mut s = 0.0_f64;
         for c in 0..cols {
-            s += mat[r * cols + c].abs();
+            let v = mat[r * cols + c];
+            if v.is_nan() {
+                return f64::NAN;
+            }
+            s += v.abs();
+        }
+        if s.is_nan() {
+            return f64::NAN;
         }
         max_row = max_row.max(s);
     }

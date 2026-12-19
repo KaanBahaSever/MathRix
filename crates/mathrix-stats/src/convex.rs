@@ -61,8 +61,21 @@ fn check_convex_1d(
     let d2 = simplify(rcx, d2_raw, SimplifyGoal::Expand)?;
     let var_name = rcx.syms.name(var).to_owned();
 
-    // 1. Constant `f''(x)`.
-    if let Some(c) = extract_const_f64(rcx.arena, d2) {
+    // 1. Constant `f''(x)` (exact rational check first, then float constant).
+    if let Some(c_rat) = extract_const_rational(rcx.arena, d2) {
+        return if c_rat.is_negative() {
+            Ok(ConvexVerdict::NonConvex {
+                counterexample: format!("{var_name} = 0 (f''(0) = {c_rat} < 0)"),
+            })
+        } else {
+            Ok(ConvexVerdict::Convex {
+                certificate: format!("f''({var_name}) = {c_rat} >= 0 everywhere"),
+            })
+        };
+    }
+    if let Some(c) = extract_const_f64(rcx.arena, d2)
+        && c.is_finite()
+    {
         return if c >= 0.0 {
             Ok(ConvexVerdict::Convex {
                 certificate: format!("f''({var_name}) = {c} >= 0 everywhere"),
@@ -126,7 +139,9 @@ fn check_convex_nd(
         grad.push(diff(rcx, expr, v)?);
     }
     let mut hess = vec![vec![expr; n]; n];
-    let mut all_const = true;
+    let mut all_const_rat = true;
+    let mut all_const_f64 = true;
+    let mut rat_h = vec![vec![Rational::zero(); n]; n];
     let mut const_h = vec![0.0_f64; n * n];
     for i in 0..n {
         for j in i..n {
@@ -134,32 +149,69 @@ fn check_convex_nd(
             let hij = simplify(rcx, hij_raw, SimplifyGoal::Expand)?;
             hess[i][j] = hij;
             hess[j][i] = hij;
-            if let Some(v) = extract_const_f64(rcx.arena, hij) {
+            if let Some(r) = extract_const_rational(rcx.arena, hij) {
+                rat_h[i][j] = r.clone();
+                rat_h[j][i] = r;
+            } else {
+                all_const_rat = false;
+            }
+            if let Some(v) = extract_const_f64(rcx.arena, hij)
+                && v.is_finite()
+            {
                 const_h[i * n + j] = v;
                 const_h[j * n + i] = v;
             } else {
-                all_const = false;
+                all_const_f64 = false;
             }
         }
     }
 
-    // Case 1: Constant symmetric Hessian (exact quadratic form!) — eigenvalues prove or refute globally!
-    if all_const {
+    // Case 1a: Exact rational constant symmetric Hessian (exact Sylvester/Schur congruence over ℚ —
+    // ZERO floating-point tolerance, catches arbitrarily small negative eigenvalues like `-10^-12`!).
+    if all_const_rat {
+        return match exact_symmetric_psd(&rat_h) {
+            Ok(()) => Ok(ConvexVerdict::Convex {
+                certificate: "constant exact rational symmetric Hessian is PSD".to_owned(),
+            }),
+            Err(reason) => Ok(ConvexVerdict::NonConvex {
+                counterexample: format!("Hessian is not PSD ({reason})"),
+            }),
+        };
+    }
+
+    // Case 1b: Non-rational constant symmetric Hessian (e.g. involving π or e): guard NaN strictly
+    // and never use a negative tolerance to falsely certify convexity!
+    if all_const_f64 {
         let h_mat =
             Matrix::from_vec(n, n, const_h).map_err(|e| StatsError::Domain(e.to_string()))?;
         let eigs = eig_numeric(&h_mat)
             .map_err(|e| StatsError::Domain(format!("Hessian eigenvalue failure: {e}")))?;
+        if eigs
+            .iter()
+            .any(|&(re, im)| !re.is_finite() || !im.is_finite())
+        {
+            return Ok(ConvexVerdict::Unknown {
+                reason: "constant Hessian produced non-finite eigenvalues".to_owned(),
+            });
+        }
         let min_eig = eigs.iter().map(|&(re, _)| re).fold(f64::INFINITY, f64::min);
-        if min_eig >= -1e-11 {
+        if min_eig > 1e-12 {
             return Ok(ConvexVerdict::Convex {
                 certificate: format!(
-                    "constant symmetric Hessian is PSD (min eigenvalue ≈ {min_eig:.6})"
+                    "constant symmetric Hessian is strictly PD (min eigenvalue ≈ {min_eig:.6})"
                 ),
             });
         }
-        return Ok(ConvexVerdict::NonConvex {
-            counterexample: format!(
-                "Hessian has negative eigenvalue λ_min ≈ {min_eig:.6} < 0 at origin"
+        if min_eig < -1e-12 {
+            return Ok(ConvexVerdict::NonConvex {
+                counterexample: format!(
+                    "Hessian has negative eigenvalue λ_min ≈ {min_eig:.6} < 0 at origin"
+                ),
+            });
+        }
+        return Ok(ConvexVerdict::Unknown {
+            reason: format!(
+                "non-rational constant Hessian eigenvalue λ_min ≈ {min_eig:.3e} is within numerical uncertainty of 0"
             ),
         });
     }
@@ -274,6 +326,89 @@ fn is_obviously_nonneg_1d(arena: &Arena, id: ExprId) -> bool {
     }
 }
 
+fn extract_const_rational(arena: &Arena, id: ExprId) -> Option<Rational> {
+    match arena.get(id) {
+        Node::Integer(i) => Some(Rational::from_integer(i.clone())),
+        Node::Rational(r) => Some(r.clone()),
+        Node::Add(xs) => {
+            let mut s = Rational::zero();
+            for &x in xs {
+                s = s + extract_const_rational(arena, x)?;
+            }
+            Some(s)
+        }
+        Node::Mul(xs) => {
+            let mut p = Rational::one();
+            for &x in xs {
+                p = p * extract_const_rational(arena, x)?;
+            }
+            Some(p)
+        }
+        Node::Pow(b, e) => {
+            let base = extract_const_rational(arena, *b)?;
+            let Node::Integer(k) = arena.get(*e) else {
+                return None;
+            };
+            let exp = i32::try_from(k.to_i64()?).ok()?;
+            if exp.abs() > 64 {
+                return None;
+            }
+            base.pow_i32(exp).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Exact rational symmetric PSD decision via pivoted Schur-complement congruence over `ℚ`.
+///
+/// Zero floating-point error: returns `Ok(())` iff `x^T H x >= 0` for ALL `x ∈ ℝ^n`.
+fn exact_symmetric_psd(h: &[Vec<Rational>]) -> Result<(), String> {
+    let n = h.len();
+    let mut m: Vec<Vec<Rational>> = h.to_vec();
+    for k in 0..n {
+        for (i, row) in m.iter().enumerate().skip(k) {
+            if row[i].is_negative() {
+                return Err(format!("negative diagonal Schur pivot {}", row[i]));
+            }
+        }
+        if let Some(p) = (k..n).find(|&i| m[i][i].is_positive()) {
+            if p != k {
+                m.swap(k, p);
+                for row in &mut m {
+                    row.swap(k, p);
+                }
+            }
+            let piv = m[k][k].clone();
+            for i in (k + 1)..n {
+                let mik = m[i][k].clone();
+                if mik.is_zero() {
+                    continue;
+                }
+                let Ok(ratio) = mik.checked_div(&piv) else {
+                    return Err("zero Schur pivot".to_owned());
+                };
+                for j in (k + 1)..n {
+                    let delta = ratio.clone() * m[k][j].clone();
+                    m[i][j] = m[i][j].clone() - delta;
+                }
+            }
+        } else {
+            // All remaining diagonal entries are 0; any nonzero off-diagonal makes H indefinite!
+            for (i, row) in m.iter().enumerate().skip(k) {
+                for (j, entry) in row.iter().enumerate().skip(i + 1) {
+                    if !entry.is_zero() {
+                        return Err(format!(
+                            "indefinite zero-diagonal coupling H[{i},{j}] = {entry}"
+                        ));
+                    }
+                }
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn extract_const_f64(arena: &Arena, id: ExprId) -> Option<f64> {
     match arena.get(id) {
         Node::Integer(i) => i.to_i64().map(|v| v as f64),
@@ -382,6 +517,37 @@ fn check_poly_nonneg_1d(var_name: &str, coeffs: &[Rational]) -> Option<ConvexVer
             }
         });
     }
+    // Odd-degree polynomial `f''(x)` is unbounded below -> always NonConvex with concrete witness!
+    if d % 2 == 1 {
+        let dir = if coeffs[d].is_positive() { -1i64 } else { 1i64 };
+        let mut mag = 1i64;
+        for _ in 0..40 {
+            let x = Rational::from(dir * mag);
+            let val = eval_poly_rat(coeffs, &x);
+            if val.is_negative() {
+                return Some(ConvexVerdict::NonConvex {
+                    counterexample: format!("{var_name} = {x} (f''({x}) = {val} < 0)"),
+                });
+            }
+            mag = mag.saturating_mul(2);
+        }
+    }
+    // Even-degree polynomial with negative leading coefficient -> always NonConvex!
+    if d % 2 == 0 && coeffs[d].is_negative() {
+        let mut mag = 0i64;
+        for _ in 0..40 {
+            for sign in [-1i64, 1i64] {
+                let x = Rational::from(sign * mag);
+                let val = eval_poly_rat(coeffs, &x);
+                if val.is_negative() {
+                    return Some(ConvexVerdict::NonConvex {
+                        counterexample: format!("{var_name} = {x} (f''({x}) = {val} < 0)"),
+                    });
+                }
+            }
+            mag = if mag == 0 { 1 } else { mag.saturating_mul(2) };
+        }
+    }
     if d == 2 {
         let c = &coeffs[0];
         let b = &coeffs[1];
@@ -404,4 +570,12 @@ fn check_poly_nonneg_1d(var_name: &str, coeffs: &[Rational]) -> Option<ConvexVer
         }
     }
     None
+}
+
+fn eval_poly_rat(coeffs: &[Rational], x: &Rational) -> Rational {
+    let mut acc = Rational::zero();
+    for c in coeffs.iter().rev() {
+        acc = acc * x.clone() + c.clone();
+    }
+    acc
 }

@@ -262,4 +262,77 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn adversarial_angle2_coincident_extreme_triangles_and_coincident_lm_start() {
+        // 1. Coincident points with `Angle2(rad = pi/2)` MUST NOT produce 0 residual!
+        let mut deg_sys = ConstraintSystem::new_2d(&[
+            Point2::new(0.0, 0.0),
+            Point2::new(0.0, 0.0),
+            Point2::new(0.0, 0.0),
+        ]);
+        deg_sys
+            .add_constraint(Constraint::Angle2 {
+                a: 0,
+                b: 1,
+                c: 2,
+                rad: PI / 2.0,
+            })
+            .unwrap();
+        let (r_deg, _) = deg_sys.eval_residuals_and_jacobian(&[0.0; 6]);
+        assert!(
+            r_deg[0].abs() >= 1.0,
+            "coincident Angle2(pi/2) must return non-zero penalty residual, got {}",
+            r_deg[0]
+        );
+
+        // 2. Micro-scale (`1e-8`) AND astronomical-scale (`1e100`) triangles MUST succeed with exact ratios!
+        let tiny = solve_triangle(TriangleKind::Sss, 1e-8, 1e-8, 1e-8, false).unwrap();
+        assert!((tiny[0].angle_a - PI / 3.0).abs() < 1e-12);
+        assert!(tiny[0].area > 0.0 && tiny[0].area.is_finite());
+        assert!((tiny[0].inradius / 1e-8 - (3.0_f64.sqrt() / 6.0)).abs() < 1e-10);
+
+        let huge = solve_triangle(TriangleKind::Sss, 1e100, 1e100, 1e100, false).unwrap();
+        assert!((huge[0].angle_a - PI / 3.0).abs() < 1e-12);
+        assert!(huge[0].area.is_finite() && huge[0].circumradius.is_finite());
+
+        // Overflow beyond f64 area (`1e200`) MUST cleanly return Err (never NaN/Inf silently turned to 0)!
+        assert!(solve_triangle(TriangleKind::Sss, 1e200, 1e200, 1e200, false).is_err());
+
+        // 3. Coincident LM start `[[0,0],[0,0]]` with `fixed(0,0,0)` + `dist(0,1,5)` MUST converge!
+        let mut coinc = ConstraintSystem::new_2d(&[Point2::new(0.0, 0.0), Point2::new(0.0, 0.0)]);
+        coinc
+            .add_constraint(Constraint::Fixed2 {
+                p: 0,
+                x: 0.0,
+                y: 0.0,
+            })
+            .unwrap();
+        coinc
+            .add_constraint(Constraint::Distance2 {
+                a: 0,
+                b: 1,
+                dist: 5.0,
+            })
+            .unwrap();
+        let sol = coinc.solve_lm(LmOptions::default()).unwrap();
+        assert!(sol.converged && sol.residual_norm < 1e-10);
+        let pts = sol.points2();
+        let d = (pts[1].x - pts[0].x).hypot(pts[1].y - pts[0].y);
+        assert!((d - 5.0).abs() < 1e-10);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_equilateral_triangle_scale_invariance(exp in -80i32..=80) {
+            let side = 10.0_f64.powi(exp);
+            let sols = solve_triangle(TriangleKind::Sss, side, side, side, false).unwrap();
+            let t = sols[0];
+            proptest::prop_assert!((t.angle_a - PI / 3.0).abs() < 1e-10);
+            proptest::prop_assert!((t.angle_b - PI / 3.0).abs() < 1e-10);
+            proptest::prop_assert!((t.angle_c - PI / 3.0).abs() < 1e-10);
+            proptest::prop_assert!((t.perimeter / side - 3.0).abs() < 1e-10);
+            proptest::prop_assert!(t.area.is_finite() && t.inradius.is_finite() && t.circumradius.is_finite());
+        }
+    }
 }

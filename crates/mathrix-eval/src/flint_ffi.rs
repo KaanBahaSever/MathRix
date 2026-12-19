@@ -100,6 +100,7 @@ impl LoadedFlintLib {
     }
 
     pub(crate) fn arb_pi(&self, prec_bits: u32) -> Result<(String, String), EvalBackendError> {
+        let prec_bits = prec_bits.clamp(64, 65_536);
         let mut mid = vec![0u8; (prec_bits as usize / 2).max(256)];
         let mut rad = vec![0u8; 128];
         // SAFETY: `mathrix_flint_arb_pi` writes bounded NUL-terminated ASCII midpoint/radius
@@ -131,6 +132,7 @@ impl LoadedFlintLib {
         x_dec: &str,
         prec_bits: u32,
     ) -> Result<(String, String), EvalBackendError> {
+        let prec_bits = prec_bits.clamp(64, 65_536);
         let c_x = CString::new(x_dec).map_err(|_| EvalBackendError::InvalidInput)?;
         let mut mid = vec![0u8; (prec_bits as usize / 2).max(256)];
         let mut rad = vec![0u8; 128];

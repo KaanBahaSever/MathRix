@@ -286,3 +286,62 @@ fn f64_to_exact_decimal_ir(arena: &mut Arena, value: f64) -> Result<ExprId, OdeE
         .str_lit(s.as_str())
         .map_err(|e| OdeError::Arena(e.to_string()))
 }
+
+#[cfg(test)]
+mod adversarial_tests {
+    use mathrix_ir::{
+        Arena, CancelToken, DisplayOptions, EvalContext, SymbolTable, lower, to_display,
+    };
+    use mathrix_syntax::{ParseConfig, parse, print_code};
+
+    use super::*;
+
+    fn eval_dsolve(src: &str) -> Result<String, OdeError> {
+        let parsed = parse(src, &ParseConfig::default());
+        assert!(!parsed.ast.has_errors(), "parse failed for `{src}`");
+        let mut arena = Arena::default();
+        let mut syms = SymbolTable::new();
+        let ctx = EvalContext::default();
+        let id = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+        let cancel = CancelToken::new();
+        let out = eval_ode_calls(&mut arena, &mut syms, id, &cancel)?;
+        let disp = to_display(&arena, &syms, out, &DisplayOptions::default());
+        Ok(print_code(&disp))
+    }
+
+    #[test]
+    fn equilibrium_ivps_singular_ivp_and_partial_second_order_ics() {
+        // Equilibrium IVPs: `y' = y^2, y(0) = 0` and `y' = y*(1 - y), y(0) = 0` -> exact `y = 0`!
+        assert_eq!(
+            eval_dsolve("dsolve(y' = y^2, y, x, y(0) = 0)").unwrap(),
+            "y = 0"
+        );
+        assert_eq!(
+            eval_dsolve("dsolve(y' = y*(1 - y), y, x, y(0) = 0)").unwrap(),
+            "y = 0"
+        );
+        assert_eq!(
+            eval_dsolve("dsolve(y' = y*(1 - y), y, x, y(0) = 1)").unwrap(),
+            "y = 1"
+        );
+
+        // Singular 1st-order linear IVP `x*y' = y, y(0) = 0` has non-unique family `y = C1*x`
+        // (must NOT collapse to `y = 0` via 0/0!), while `y(0) = 1` is incompatible -> Err!
+        let non_uniq = eval_dsolve("dsolve(x*y' = y, y, x, y(0) = 0)").unwrap();
+        assert!(
+            non_uniq.contains("C1"),
+            "x*y'=y, y(0)=0 must retain free parameter C1, got: {non_uniq}"
+        );
+        assert!(eval_dsolve("dsolve(x*y' = y, y, x, y(0) = 1)").is_err());
+
+        // Incompatible IC order (`y'(0) = 1` on 1st-order ODE) MUST error, never silently drop!
+        assert!(eval_dsolve("dsolve(y' = y, y, x, y'(0) = 1)").is_err());
+
+        // Partial 2nd-order IC (`y'' + y = 0, y(0) = 2`) MUST eliminate C1 leaving ONLY C2!
+        let partial = eval_dsolve("dsolve(y'' + y = 0, y, x, y(0) = 2)").unwrap();
+        assert!(
+            !partial.contains("C1") && partial.contains("C2") && partial.contains("2*cos(x)"),
+            "partial 2nd-order IC must apply y(0)=2 without dropping it, got: {partial}"
+        );
+    }
+}

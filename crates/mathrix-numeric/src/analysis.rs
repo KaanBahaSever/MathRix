@@ -188,7 +188,8 @@ where
         x = next_x;
         fx = f(x);
         rows.push(IterRow { iter, x, fx, delta });
-        if fx.is_finite() && (fx.abs() <= eff_tol || delta <= eff_tol) {
+        let resid_tol = eff_tol * (1.0 + dfx.abs()).max(1e3);
+        if fx.is_finite() && (fx.abs() <= eff_tol || (delta <= eff_tol && fx.abs() <= resid_tol)) {
             converged = true;
             break;
         }
@@ -224,6 +225,34 @@ where
     let mut f0 = f(x0);
     let mut f1 = f(x1);
     let mut rows = Vec::with_capacity(limit.min(64));
+    if f0.is_finite() && f0.abs() <= eff_tol {
+        return Ok(RootIterResult {
+            method: "secant",
+            root: x0,
+            residual: f0.abs(),
+            converged: true,
+            iterations: vec![IterRow {
+                iter: 0,
+                x: x0,
+                fx: f0,
+                delta: 0.0,
+            }],
+        });
+    }
+    if f1.is_finite() && f1.abs() <= eff_tol {
+        return Ok(RootIterResult {
+            method: "secant",
+            root: x1,
+            residual: f1.abs(),
+            converged: true,
+            iterations: vec![IterRow {
+                iter: 0,
+                x: x1,
+                fx: f1,
+                delta: 0.0,
+            }],
+        });
+    }
     let mut converged = false;
 
     for iter in 1..=limit {
@@ -233,6 +262,7 @@ where
                 "zero secant denominator at iteration {iter}"
             )));
         }
+        let slope = (denom / (x1 - x0)).abs();
         let x2 = x1 - f1 * (x1 - x0) / denom;
         if !x2.is_finite() {
             return Err(NumericError::Diverged("secant iterate diverged".to_owned()));
@@ -249,7 +279,8 @@ where
         f0 = f1;
         x1 = x2;
         f1 = f2;
-        if f1.is_finite() && (f1.abs() <= eff_tol || delta <= eff_tol) {
+        let resid_tol = eff_tol * (1.0 + slope).max(1e3);
+        if f1.is_finite() && (f1.abs() <= eff_tol || (delta <= eff_tol && f1.abs() <= resid_tol)) {
             converged = true;
             break;
         }
@@ -479,7 +510,7 @@ where
                 0.236_926_885_056_189_08,
             ],
         ),
-        _ => (
+        8 => (
             &[
                 -0.960_289_856_497_536_3,
                 -0.796_666_477_413_626_7,
@@ -501,6 +532,11 @@ where
                 0.101_228_536_290_376_26,
             ],
         ),
+        _ => {
+            return Err(NumericError::Domain(format!(
+                "unsupported Gauss-Legendre order {order}; supported orders are 2, 3, 4, 5, 8"
+            )));
+        }
     };
 
     let mid = f64::midpoint(a, b);

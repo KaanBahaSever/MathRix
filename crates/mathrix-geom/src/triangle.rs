@@ -65,22 +65,37 @@ impl TriangleSolution {
                 "triangle sides must be finite and strictly positive".to_owned(),
             ));
         }
-        if a + b <= c + 1e-12 || a + c <= b + 1e-12 || b + c <= a + 1e-12 {
+        // Scale sides by `max(a, b, c)` so Heron's formula, triangle inequality, and circumradius
+        // NEVER underflow (`1e-8`) or overflow (`1e100`)!
+        let scale = a.max(b).max(c);
+        let (sa, sb, sc) = (a / scale, b / scale, c / scale);
+        if sa + sb <= sc + 1e-12 || sa + sc <= sb + 1e-12 || sb + sc <= sa + 1e-12 {
             return Err(GeomError::InvalidTriangle(format!(
                 "triangle inequality violated for sides ({a}, {b}, {c})"
             )));
         }
-        let perimeter = a + b + c;
-        let s = 0.5 * perimeter;
-        let area_sq = (s * (s - a) * (s - b) * (s - c)).max(0.0);
-        let area = area_sq.sqrt();
-        if area <= 1e-14 {
+        let s_scaled = 0.5 * (sa + sb + sc);
+        let area_sq_scaled =
+            (s_scaled * (s_scaled - sa) * (s_scaled - sb) * (s_scaled - sc)).max(0.0);
+        let area_scaled = area_sq_scaled.sqrt();
+        if area_scaled <= 1e-14 {
             return Err(GeomError::InvalidTriangle(
                 "degenerate zero-area triangle".to_owned(),
             ));
         }
-        let inradius = area / s;
-        let circumradius = (a * b * c) / (4.0 * area);
+        let perimeter = scale * (sa + sb + sc);
+        let area = (area_scaled * scale) * scale;
+        let inradius = scale * (area_scaled / s_scaled);
+        let circumradius = scale * ((sa * sb * sc) / (4.0 * area_scaled));
+        if !perimeter.is_finite()
+            || !area.is_finite()
+            || !inradius.is_finite()
+            || !circumradius.is_finite()
+        {
+            return Err(GeomError::InvalidTriangle(
+                "triangle metrics overflowed f64 range".to_owned(),
+            ));
+        }
         Ok(Self {
             a,
             b,
@@ -124,13 +139,20 @@ pub fn solve_triangle(
     match kind {
         TriangleKind::Sss => {
             let (a, b, c) = (p1, p2, p3);
-            if a <= 0.0 || b <= 0.0 || c <= 0.0 || a + b <= c || a + c <= b || b + c <= a {
+            if a <= 0.0 || b <= 0.0 || c <= 0.0 {
                 return Err(GeomError::InvalidTriangle(format!(
-                    "SSS sides ({a}, {b}, {c}) violate positivity or triangle inequality"
+                    "SSS sides ({a}, {b}, {c}) must be strictly positive"
                 )));
             }
-            let cos_a = ((b * b + c * c - a * a) / (2.0 * b * c)).clamp(-1.0, 1.0);
-            let cos_b = ((a * a + c * c - b * b) / (2.0 * a * c)).clamp(-1.0, 1.0);
+            let scale = a.max(b).max(c);
+            let (sa, sb, sc) = (a / scale, b / scale, c / scale);
+            if sa + sb <= sc || sa + sc <= sb || sb + sc <= sa {
+                return Err(GeomError::InvalidTriangle(format!(
+                    "SSS sides ({a}, {b}, {c}) violate triangle inequality"
+                )));
+            }
+            let cos_a = ((sb * sb + sc * sc - sa * sa) / (2.0 * sb * sc)).clamp(-1.0, 1.0);
+            let cos_b = ((sa * sa + sc * sc - sb * sb) / (2.0 * sa * sc)).clamp(-1.0, 1.0);
             let angle_a = cos_a.acos();
             let angle_b = cos_b.acos();
             let angle_c = PI - angle_a - angle_b;
@@ -147,14 +169,17 @@ pub fn solve_triangle(
                     "SAS requires positive sides and included angle in (0, pi)".to_owned(),
                 ));
             }
-            let c2 = a * a + b * b - 2.0 * a * b * angle_c.cos();
-            if c2 <= 0.0 {
+            let scale = a.max(b);
+            let (sa, sb) = (a / scale, b / scale);
+            let sc2 = sa * sa + sb * sb - 2.0 * sa * sb * angle_c.cos();
+            if sc2 <= 0.0 {
                 return Err(GeomError::InvalidTriangle(
                     "SAS produces degenerate opposite side".to_owned(),
                 ));
             }
-            let c = c2.sqrt();
-            let cos_a = ((b * b + c * c - a * a) / (2.0 * b * c)).clamp(-1.0, 1.0);
+            let sc = sc2.sqrt();
+            let c = sc * scale;
+            let cos_a = ((sb * sb + sc * sc - sa * sa) / (2.0 * sb * sc)).clamp(-1.0, 1.0);
             let angle_a = cos_a.acos();
             let angle_b = PI - angle_a - angle_c;
             Ok(vec![TriangleSolution::from_sides_and_angles(

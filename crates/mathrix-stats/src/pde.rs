@@ -56,7 +56,7 @@ where
     }
     let dx = length / (nx as f64);
     let r = alpha * dt / (dx * dx);
-    if r > 0.5 + 1e-12 {
+    if !r.is_finite() || r > 0.5 + 1e-12 {
         return Err(StatsError::Domain(format!(
             "CFL stability violated for 1D heat equation: r = alpha*dt/dx^2 = {r:.6} > 0.5 (reduce dt <= {:.6})",
             0.5 * dx * dx / alpha
@@ -130,7 +130,7 @@ where
     }
     let dx = length / (nx as f64);
     let courant = c * dt / dx;
-    if courant > 1.0 + 1e-12 {
+    if !courant.is_finite() || courant > 1.0 + 1e-12 {
         return Err(StatsError::Domain(format!(
             "CFL stability violated for 1D wave equation: C = c*dt/dx = {courant:.6} > 1.0 (reduce dt <= {:.6})",
             dx / c

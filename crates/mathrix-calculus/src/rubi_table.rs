@@ -664,7 +664,7 @@ fn rule_quadratic_radical(
             let x_srd = rcx.arena.mul(vec![var_e, sr_d])?;
             let root = rcx.arena.sqrt(base)?;
             let arg = rcx.arena.add(vec![x_srd, root])?;
-            let ln_arg = rcx.arena.apply_builtin(BuiltinFn::Ln, vec![arg])?;
+            let ln_arg = make_log_abs(rcx.arena, arg, rcx.ctx.domain)?;
             return Ok(Some(rcx.arena.div(ln_arg, sr_d)?));
         }
         return Ok(None);
@@ -694,7 +694,7 @@ fn rule_quadratic_radical(
         }
 
         // Case `sqrt(d*x^2 + c)` (`d > 0`, any non-zero `c`):
-        // `(x/2) * sqrt(base) + (c / (2 * sr_d)) * ln(x * sr_d + sqrt(base))`
+        // `(x/2) * sqrt(base) + (c / (2 * sr_d)) * ln|x * sr_d + sqrt(base)|`
         if let Some(sr_d) = symbolic_pos_sqrt(rcx, d)? {
             let half_x = rcx.arena.div(var_e, two)?;
             let t1 = rcx.arena.mul(vec![half_x, expr])?;
@@ -702,7 +702,7 @@ fn rule_quadratic_radical(
             let coeff = rcx.arena.div(c, two_sr)?;
             let x_sr = rcx.arena.mul(vec![var_e, sr_d])?;
             let arg = rcx.arena.add(vec![x_sr, expr])?;
-            let ln_arg = rcx.arena.apply_builtin(BuiltinFn::Ln, vec![arg])?;
+            let ln_arg = make_log_abs(rcx.arena, arg, rcx.ctx.domain)?;
             let t2 = rcx.arena.mul(vec![coeff, ln_arg])?;
             return Ok(Some(rcx.arena.add(vec![t1, t2])?));
         }
@@ -808,6 +808,86 @@ mod tests {
             assert!(
                 diff_b.contains_zero() || diff_b.sub(&tol, prec).is_strictly_negative(),
                 "diff(integrate(`{src}`)) != `{src}` at x={xq}: orig={orig:?}, deriv={deriv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_rubi_negative_branch_and_negative_symbolic_parameter() {
+        let prec = Precision::clamped(192);
+        let tol = Ball::from_rational(&Rational::from_i64_pair(1, 1_000_000_000).unwrap(), prec);
+
+        // 1. Negative branch `x = -5/2 < -1` for `1/sqrt(x^2 - 1)` and `sqrt(x^2 - 1)` MUST evaluate
+        // cleanly in Real domain (via `ln|x + sqrt(x^2 - 1)|`) and differentiate back to f(x)!
+        for src in ["1 / sqrt(x^2 - 1)", "sqrt(x^2 - 1)"] {
+            let mut arena = Arena::default();
+            let mut syms = SymbolTable::new();
+            let ctx = EvalContext::default();
+            let parsed = parse(src, &ParseConfig::default());
+            let f_id = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+            let x_sym = syms.intern("x");
+            let budget = Budget::default();
+            let cancel = CancelToken::new();
+            let mut sink = NoopSink;
+
+            let anti = {
+                let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+                integrate(&mut rcx, f_id, x_sym).unwrap().unwrap()
+            };
+            let d_anti = {
+                let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+                diff(&mut rcx, anti, x_sym).unwrap()
+            };
+
+            let xq = Rational::from_i64_pair(-5, 2).unwrap();
+            let mut env = FxHashMap::default();
+            env.insert(x_sym, Ball::from_rational(&xq, prec));
+            let anti_val = eval_ball(&arena, anti, &env, prec)
+                .unwrap_or_else(|| panic!("antiderivative of `{src}` undefined at x=-5/2!"));
+            assert!(anti_val.is_finite());
+            let orig = eval_ball(&arena, f_id, &env, prec).unwrap();
+            let deriv = eval_ball(&arena, d_anti, &env, prec).unwrap();
+            let diff_b = orig.sub(&deriv, prec).abs();
+            assert!(
+                diff_b.contains_zero() || diff_b.sub(&tol, prec).is_strictly_negative(),
+                "diff(integrate(`{src}`)) != `{src}` at x=-5/2: orig={orig:?}, deriv={deriv:?}"
+            );
+        }
+
+        // 2. Symbolic parameter `a = -3` (NEGATIVE!) in `sqrt(a^2 - x^2)` MUST differentiate back!
+        {
+            let mut arena = Arena::default();
+            let mut syms = SymbolTable::new();
+            let ctx = EvalContext::default();
+            let parsed = parse("sqrt(a^2 - x^2)", &ParseConfig::default());
+            let f_id = lower(&parsed.ast, &mut arena, &mut syms, &ctx).unwrap();
+            let x_sym = syms.intern("x");
+            let a_sym = syms.intern("a");
+            let budget = Budget::default();
+            let cancel = CancelToken::new();
+            let mut sink = NoopSink;
+
+            let anti = {
+                let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+                integrate(&mut rcx, f_id, x_sym).unwrap().unwrap()
+            };
+            let d_anti = {
+                let mut rcx = RewriteCtx::new(&mut arena, &syms, &ctx, &budget, &cancel, &mut sink);
+                diff(&mut rcx, anti, x_sym).unwrap()
+            };
+
+            let mut env = FxHashMap::default();
+            env.insert(a_sym, Ball::from_rational(&Rational::from(-3i64), prec));
+            env.insert(
+                x_sym,
+                Ball::from_rational(&Rational::from_i64_pair(3, 2).unwrap(), prec),
+            );
+            let orig = eval_ball(&arena, f_id, &env, prec).unwrap();
+            let deriv = eval_ball(&arena, d_anti, &env, prec).unwrap();
+            let diff_b = orig.sub(&deriv, prec).abs();
+            assert!(
+                diff_b.contains_zero() || diff_b.sub(&tol, prec).is_strictly_negative(),
+                "diff(integrate(sqrt(a^2-x^2))) failed for a=-3: orig={orig:?}, deriv={deriv:?}"
             );
         }
     }

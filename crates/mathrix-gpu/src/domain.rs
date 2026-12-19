@@ -62,16 +62,33 @@ impl Complex64 {
         )
     }
 
+    /// Overflow-safe complex division via Smith's scaling formula.
     #[inline]
     pub fn c_div(self, o: Self) -> Self {
-        let denom = o.re * o.re + o.im * o.im;
-        if denom == 0.0 {
+        if o.re == 0.0 && o.im == 0.0 {
             return Self::new(f64::INFINITY, f64::INFINITY);
         }
-        Self::new(
-            (self.re * o.re + self.im * o.im) / denom,
-            (self.im * o.re - self.re * o.im) / denom,
-        )
+        if o.re.abs() >= o.im.abs() {
+            let r = o.im / o.re;
+            let denom = o.re + o.im * r;
+            if denom == 0.0 {
+                return Self::new(f64::INFINITY, f64::INFINITY);
+            }
+            Self::new(
+                (self.re + self.im * r) / denom,
+                (self.im - self.re * r) / denom,
+            )
+        } else {
+            let r = o.re / o.im;
+            let denom = o.im + o.re * r;
+            if denom == 0.0 {
+                return Self::new(f64::INFINITY, f64::INFINITY);
+            }
+            Self::new(
+                (self.re * r + self.im) / denom,
+                (self.im * r - self.re) / denom,
+            )
+        }
     }
 
     #[inline]
@@ -101,7 +118,17 @@ impl Complex64 {
             }
         }
         if self.re == 0.0 && self.im == 0.0 {
-            return Self::new(0.0, 0.0);
+            if exp.re > 0.0 {
+                return Self::new(0.0, 0.0);
+            }
+            if exp.re < 0.0 {
+                return Self::new(f64::INFINITY, f64::INFINITY);
+            }
+            return if exp.im == 0.0 {
+                Self::new(1.0, 0.0)
+            } else {
+                Self::new(f64::NAN, f64::NAN)
+            };
         }
         exp.c_mul(self.ln()).exp()
     }
@@ -269,6 +296,10 @@ pub fn render_domain_coloring_rgba(
 /// Maps a complex value `w = r * e^{i theta}` to an HSV domain-coloring RGBA8 pixel.
 #[inline]
 pub fn complex_to_rgba(w: Complex64, contours: bool) -> [u8; 4] {
+    if w.re.is_nan() || w.im.is_nan() {
+        // Undefined / NaN renders distinct neutral slate gray (never confused with a white pole!).
+        return [96, 100, 110, 255];
+    }
     if !w.is_finite() {
         // Pole / infinity renders crisp luminous white.
         return [252, 252, 255, 255];

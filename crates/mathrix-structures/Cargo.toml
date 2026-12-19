@@ -19,3 +19,6 @@ mathrix-ir.workspace = true
 mathrix-num.workspace = true
 rustc-hash.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

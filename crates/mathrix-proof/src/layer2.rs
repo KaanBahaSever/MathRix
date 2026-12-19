@@ -11,7 +11,13 @@ use mathrix_syntax::{ParseConfig, parse};
 use rustc_hash::FxHashMap;
 
 use crate::Verdict;
-use crate::layer1::{decide, decide_algebraic_relation};
+use crate::layer1::{collect_free_syms, decide, decide_algebraic_relation};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainDir {
+    Ge,
+    Le,
+}
 
 /// Result of verifying a single proof step.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,25 +60,59 @@ pub fn proof_check(steps: &[String], ctx: EvalContext, cancel: &CancelToken) -> 
 
     let mut step_verdicts = Vec::with_capacity(steps.len());
     let mut prev_expr: Option<String> = None;
+    let mut chain_dir: Option<ChainDir> = None;
+    let mut saw_base = false;
+    let mut saw_step = false;
     let mut first_failure: Option<(usize, Verdict)> = None;
 
     for (idx, raw_step) in steps.iter().enumerate() {
         let step_no = idx + 1;
         let trimmed = raw_step.trim();
         let verdict = if let Some(rest) = trimmed.strip_prefix("eps_delta:") {
+            prev_expr = None;
+            chain_dir = None;
             check_eps_delta(rest.trim(), ctx, cancel)
         } else if let Some(rest) = trimmed.strip_prefix("base:") {
-            decide(rest.trim(), ctx, cancel)
+            prev_expr = None;
+            chain_dir = None;
+            saw_base = true;
+            check_induction_base(rest.trim(), ctx, cancel)
         } else if let Some(rest) = trimmed
             .strip_prefix("step:")
             .or_else(|| trimmed.strip_prefix("inductive:"))
         {
-            decide(rest.trim(), ctx, cancel)
-        } else if let Some((op_str, rhs)) = strip_leading_rel(trimmed) {
+            prev_expr = None;
+            chain_dir = None;
+            saw_step = true;
+            check_induction_step(rest.trim(), ctx, cancel)
+        } else if let Some((op_str, op, rhs)) = strip_leading_rel(trimmed) {
             if let Some(prev) = &prev_expr {
-                let claim = format!("({prev}) {op_str} ({rhs})");
-                prev_expr = Some(rhs.to_owned());
-                decide_algebraic_relation(&claim, ctx, cancel)
+                let dir_err = match (chain_dir, op) {
+                    (Some(ChainDir::Ge), RelOp::Le | RelOp::Lt) => Some(
+                        "inequality chain direction reversed (cannot follow >=/> with <=/<)"
+                            .to_owned(),
+                    ),
+                    (Some(ChainDir::Le), RelOp::Ge | RelOp::Gt) => Some(
+                        "inequality chain direction reversed (cannot follow <=/< with >=/>)"
+                            .to_owned(),
+                    ),
+                    (_, RelOp::Ne) => {
+                        Some("`!=` is not transitive in an equational/inequality chain".to_owned())
+                    }
+                    _ => None,
+                };
+                if let Some(reason) = dir_err {
+                    Verdict::Unknown { reason }
+                } else {
+                    match op {
+                        RelOp::Ge | RelOp::Gt => chain_dir = Some(ChainDir::Ge),
+                        RelOp::Le | RelOp::Lt => chain_dir = Some(ChainDir::Le),
+                        RelOp::Eq | RelOp::Ne => {}
+                    }
+                    let claim = format!("({prev}) {op_str} ({rhs})");
+                    prev_expr = Some(rhs.to_owned());
+                    decide_algebraic_relation(&claim, ctx, cancel)
+                }
             } else {
                 Verdict::Unknown {
                     reason: format!(
@@ -81,22 +121,52 @@ pub fn proof_check(steps: &[String], ctx: EvalContext, cancel: &CancelToken) -> 
                 }
             }
         } else if has_top_level_relation(trimmed) {
-            // Standalone equality/inequality step; record RHS as chain anchor if needed.
-            if let Some((_, rhs)) = split_top_level_rel(trimmed) {
-                prev_expr = Some(rhs.to_owned());
+            // Standalone equality/inequality step; record RHS & direction as chain anchor.
+            if let Some((op, rhs)) = split_top_level_rel(trimmed) {
+                match op {
+                    RelOp::Ge | RelOp::Gt => {
+                        prev_expr = Some(rhs.to_owned());
+                        chain_dir = Some(ChainDir::Ge);
+                    }
+                    RelOp::Le | RelOp::Lt => {
+                        prev_expr = Some(rhs.to_owned());
+                        chain_dir = Some(ChainDir::Le);
+                    }
+                    RelOp::Eq => {
+                        prev_expr = Some(rhs.to_owned());
+                        chain_dir = None;
+                    }
+                    RelOp::Ne => {
+                        prev_expr = None;
+                        chain_dir = None;
+                    }
+                }
             }
             decide(trimmed, ctx, cancel)
         } else if let Some(prev) = &prev_expr {
-            // Implicit equational chain: `prev = trimmed`.
+            // Implicit equational chain: `prev = trimmed` (preserves `chain_dir`).
             let claim = format!("({prev}) = ({trimmed})");
             prev_expr = Some(trimmed.to_owned());
             decide_algebraic_relation(&claim, ctx, cancel)
+        } else if steps.len() == 1 {
+            // Single bare step (e.g. `is_closed(harmonic)` or `p & !p`) MUST be decided, NEVER
+            // rubber-stamped as `chain_anchor` Proven!
+            decide(trimmed, ctx, cancel)
         } else {
-            // First bare expression establishes the chain starting point.
-            prev_expr = Some(trimmed.to_owned());
-            Verdict::Proven {
-                method: "chain_anchor".to_owned(),
-                certificate: Some("starting expression".to_owned()),
+            // First bare expression of a multi-step chain: must parse cleanly as an algebraic
+            // expression (never a failing predicate or garbage syntax).
+            let parsed = parse(trimmed, &ParseConfig::default());
+            if trimmed.is_empty() || parsed.ast.has_errors() {
+                Verdict::Unknown {
+                    reason: format!("invalid starting expression `{trimmed}`"),
+                }
+            } else {
+                prev_expr = Some(trimmed.to_owned());
+                chain_dir = None;
+                Verdict::Proven {
+                    method: "chain_anchor".to_owned(),
+                    certificate: Some("starting expression".to_owned()),
+                }
             }
         };
 
@@ -109,6 +179,17 @@ pub fn proof_check(steps: &[String], ctx: EvalContext, cancel: &CancelToken) -> 
             step_text: trimmed.to_owned(),
             verdict,
         });
+    }
+
+    // Structural induction soundness: require BOTH `base:` and `step:` when either is present.
+    if first_failure.is_none() && (saw_base ^ saw_step) {
+        let missing = if saw_base { "step:" } else { "base:" };
+        first_failure = Some((
+            steps.len(),
+            Verdict::Unknown {
+                reason: format!("incomplete induction proof: missing `{missing}` clause"),
+            },
+        ));
     }
 
     match first_failure {
@@ -232,22 +313,62 @@ fn check_eps_delta(spec: &str, ctx: EvalContext, cancel: &CancelToken) -> Verdic
         (e, d)
     };
 
+    // Validate `delta(eps) > 0` FIRST (even for constant functions `f(x) = L`!).
+    let delta_linear = extract_signed_linear_coeff(&arena, delta_simp, eps_sym);
+    let delta_const = extract_const_rational(&arena, delta_simp);
+    let delta_proven_pos = if let Some(k) = &delta_linear {
+        if !k.is_positive() {
+            return Verdict::Refuted {
+                method: "eps_delta_nonpositive".to_owned(),
+                counterexample: format!("delta coefficient {k} <= 0"),
+            };
+        }
+        true
+    } else if let Some(d) = &delta_const {
+        if !d.is_positive() {
+            return Verdict::Refuted {
+                method: "eps_delta_nonpositive".to_owned(),
+                counterexample: format!("constant delta = {d} <= 0"),
+            };
+        }
+        true
+    } else {
+        // Probe positivity on `eps = 1, 1/10, 1/100`.
+        let prec = Precision::clamped(128);
+        for &(en, ed) in &[(1i64, 1i64), (1, 10), (1, 100)] {
+            let eps_q = Rational::from_i64_pair(en, ed).expect("non-zero denom");
+            let mut env = FxHashMap::default();
+            env.insert(eps_sym, Ball::from_rational(&eps_q, prec));
+            if let Some(d_ball) = eval_ball_in_domain(&arena, delta_simp, &env, prec, ctx.domain)
+                && d_ball.is_finite()
+                && (d_ball.is_exact_zero() || d_ball.is_strictly_negative())
+            {
+                return Verdict::Refuted {
+                    method: "eps_delta_nonpositive".to_owned(),
+                    counterexample: format!("at eps = {eps_q}, delta <= 0"),
+                };
+            }
+        }
+        false
+    };
+
     // Case 1: Exact affine error `f(x0 + h) - L = c * h` (`|c| * delta <= eps`).
-    if let Some(c_abs) = extract_linear_coeff(&arena, err_simp, h_sym) {
+    if let Some(c_signed) = extract_signed_linear_coeff(&arena, err_simp, h_sym) {
+        let c_abs = c_signed.abs();
         if c_abs.is_zero() {
-            return Verdict::Proven {
-                method: "eps_delta_constant".to_owned(),
-                certificate: Some("|f(x) - L| = 0 < eps for all delta > 0".to_owned()),
+            return if delta_proven_pos {
+                Verdict::Proven {
+                    method: "eps_delta_constant".to_owned(),
+                    certificate: Some("|f(x) - L| = 0 < eps for verified delta > 0".to_owned()),
+                }
+            } else {
+                Verdict::Unknown {
+                    reason: "cannot symbolically verify delta > 0 for all eps > 0".to_owned(),
+                }
             };
         }
         // Check `delta(eps)` = `k * eps` with `k > 0`.
-        if let Some(k_rat) = extract_linear_coeff(&arena, delta_simp, eps_sym) {
-            if !k_rat.is_positive() {
-                return Verdict::Refuted {
-                    method: "eps_delta_nonpositive".to_owned(),
-                    counterexample: format!("delta coefficient {k_rat} <= 0"),
-                };
-            }
+        if let Some(k_rat) = delta_linear {
             let product = c_abs.clone() * k_rat.clone();
             if product <= Rational::one() {
                 return Verdict::Proven {
@@ -257,13 +378,32 @@ fn check_eps_delta(spec: &str, ctx: EvalContext, cancel: &CancelToken) -> Verdic
                     )),
                 };
             }
-            // Concrete counterexample at `eps = 1`, `h = (3/4) * delta(1)`!
-            let h_val = Rational::from_i64_pair(3, 4).unwrap() * k_rat;
+            // Exact midpoint `h = (k + 1/|c|) / 2`: guarantees BOTH `0 < h < delta(1) = k`
+            // AND `|c| * h = (|c| * k + 1) / 2 > 1 = eps` for ALL `|c| * k > 1`!
+            let inv_c = Rational::one()
+                .checked_div(&c_abs)
+                .expect("c_abs is non-zero");
+            let half = Rational::from_i64_pair(1, 2).expect("non-zero denom");
+            let h_val = (k_rat + inv_c) * half;
             let err_val = c_abs * h_val.clone();
             return Verdict::Refuted {
                 method: "eps_delta_counterexample".to_owned(),
                 counterexample: format!(
                     "at eps = 1, |{var_name} - ({x0_src})| = {h_val} < delta = {delta_src}, yet |f({var_name}) - ({limit_src})| = {err_val} > 1"
+                ),
+            };
+        }
+        // Constant positive `delta = d > 0` fails whenever `eps < |c| * d / 2`!
+        if let Some(d_rat) = delta_const {
+            let half = Rational::from_i64_pair(1, 2).expect("non-zero denom");
+            let quarter = Rational::from_i64_pair(1, 4).expect("non-zero denom");
+            let h_val = d_rat.clone() * half;
+            let err_val = c_abs.clone() * h_val.clone();
+            let eps_bad = c_abs * d_rat.clone() * quarter;
+            return Verdict::Refuted {
+                method: "eps_delta_counterexample".to_owned(),
+                counterexample: format!(
+                    "at eps = {eps_bad}, |{var_name} - ({x0_src})| = {h_val} < delta = {d_rat}, yet |f({var_name}) - ({limit_src})| = {err_val} > {eps_bad}"
                 ),
             };
         }
@@ -321,8 +461,8 @@ fn check_eps_delta(spec: &str, ctx: EvalContext, cancel: &CancelToken) -> Verdic
     }
 }
 
-/// Extracts `|c|` if `expr` is strictly of the form `c * sym` (or `0`) for rational `c`.
-fn extract_linear_coeff(
+/// Extracts exact signed `c` if `expr` is strictly of the form `c * sym` (or `0`) for rational `c`.
+fn extract_signed_linear_coeff(
     arena: &Arena,
     id: mathrix_ir::ExprId,
     sym: mathrix_ir::SymbolId,
@@ -336,12 +476,12 @@ fn extract_linear_coeff(
                 (Node::Integer(i), Node::Symbol(s)) | (Node::Symbol(s), Node::Integer(i))
                     if *s == sym =>
                 {
-                    Some(Rational::from_integer(i.abs()))
+                    Some(Rational::from_integer(i.clone()))
                 }
                 (Node::Rational(r), Node::Symbol(s)) | (Node::Symbol(s), Node::Rational(r))
                     if *s == sym =>
                 {
-                    Some(r.abs())
+                    Some(r.clone())
                 }
                 _ => None,
             }
@@ -350,18 +490,107 @@ fn extract_linear_coeff(
     }
 }
 
-fn strip_leading_rel(s: &str) -> Option<(&'static str, &str)> {
-    for &(tok, norm) in &[
-        (">=", ">="),
-        ("<=", "<="),
-        ("==", "="),
-        ("!=", "!="),
-        (">", ">"),
-        ("<", "<"),
-        ("=", "="),
+fn extract_const_rational(arena: &Arena, id: mathrix_ir::ExprId) -> Option<Rational> {
+    match arena.get(id) {
+        Node::Integer(i) => Some(Rational::from_integer(i.clone())),
+        Node::Rational(r) => Some(r.clone()),
+        _ => None,
+    }
+}
+
+fn check_induction_base(claim: &str, ctx: EvalContext, cancel: &CancelToken) -> Verdict {
+    let normalized = claim.replace("==", "=");
+    let parsed = parse(&normalized, &ParseConfig::default());
+    if parsed.ast.has_errors() {
+        return Verdict::Unknown {
+            reason: format!("invalid induction base case `{claim}`"),
+        };
+    }
+    let mut arena = Arena::default();
+    let mut syms = SymbolTable::new();
+    let Ok(expr) = lower(&parsed.ast, &mut arena, &mut syms, &ctx) else {
+        return Verdict::Unknown {
+            reason: format!("failed lowering induction base case `{claim}`"),
+        };
+    };
+    if !collect_free_syms(&arena, expr).is_empty() {
+        return Verdict::Unknown {
+            reason: "induction base case must be a ground claim with no free variables".to_owned(),
+        };
+    }
+    decide(claim, ctx, cancel)
+}
+
+fn check_induction_step(claim: &str, ctx: EvalContext, cancel: &CancelToken) -> Verdict {
+    let normalized = claim.replace("==", "=");
+    let parsed = parse(&normalized, &ParseConfig::default());
+    if parsed.ast.has_errors() {
+        return Verdict::Unknown {
+            reason: format!("invalid induction step `{claim}`"),
+        };
+    }
+    let mut arena = Arena::default();
+    let mut syms = SymbolTable::new();
+    let Ok(expr) = lower(&parsed.ast, &mut arena, &mut syms, &ctx) else {
+        return Verdict::Unknown {
+            reason: format!("failed lowering induction step `{claim}`"),
+        };
+    };
+    if !contains_shifted_induction_var(&arena, expr) {
+        return Verdict::Unknown {
+            reason: "induction step must involve a shifted induction variable (e.g. n + 1)"
+                .to_owned(),
+        };
+    }
+    decide(claim, ctx, cancel)
+}
+
+fn contains_shifted_induction_var(arena: &Arena, root: mathrix_ir::ExprId) -> bool {
+    let mut stack = vec![root];
+    let mut visited = rustc_hash::FxHashSet::default();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match arena.get(id) {
+            Node::Add(xs) => {
+                let has_sym = xs.iter().any(|&x| matches!(arena.get(x), Node::Symbol(_)));
+                let has_pos_int = xs
+                    .iter()
+                    .any(|&x| matches!(arena.get(x), Node::Integer(k) if k.is_positive()));
+                if has_sym && has_pos_int {
+                    return true;
+                }
+                stack.extend_from_slice(xs);
+            }
+            Node::Mul(xs) | Node::Apply(_, xs) => stack.extend_from_slice(xs),
+            Node::Matrix { entries, .. } => stack.extend_from_slice(entries),
+            Node::Pow(a, b) | Node::Rel(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Constant(_)
+            | Node::Str(_) => {}
+        }
+    }
+    false
+}
+
+fn strip_leading_rel(s: &str) -> Option<(&'static str, RelOp, &str)> {
+    for &(tok, norm, op) in &[
+        (">=", ">=", RelOp::Ge),
+        ("<=", "<=", RelOp::Le),
+        ("==", "=", RelOp::Eq),
+        ("!=", "!=", RelOp::Ne),
+        (">", ">", RelOp::Gt),
+        ("<", "<", RelOp::Lt),
+        ("=", "=", RelOp::Eq),
     ] {
         if let Some(rest) = s.strip_prefix(tok) {
-            return Some((norm, rest.trim()));
+            return Some((norm, op, rest.trim()));
         }
     }
     None

@@ -94,7 +94,9 @@ pub struct FlintBackend {
 }
 
 impl FlintBackend {
-    /// Returns the ordered list of candidate filesystem locations probed for the bridge library.
+    /// Returns the ordered list of trusted candidate filesystem locations probed for the bridge
+    /// library: explicit `MATHRIX_FLINT_BRIDGE` override and the current executable directory ONLY
+    /// (never relative CWD paths to prevent DLL hijacking).
     pub fn candidate_paths() -> Vec<PathBuf> {
         let mut out = Vec::new();
         if let Ok(env_path) = std::env::var(FLINT_BRIDGE_ENV) {
@@ -108,18 +110,6 @@ impl FlintBackend {
         {
             out.push(dir.join(BRIDGE_LIB_FILENAME));
         }
-        out.push(
-            PathBuf::from("target")
-                .join("flint-bridge-build")
-                .join("Release")
-                .join(BRIDGE_LIB_FILENAME),
-        );
-        out.push(
-            PathBuf::from("target")
-                .join("flint-win64")
-                .join("bin")
-                .join(BRIDGE_LIB_FILENAME),
-        );
         out
     }
 
@@ -249,16 +239,16 @@ pub fn flint_status() -> FlintStatus {
     }
 }
 
-/// Evaluates `π` to `digits` guaranteed decimal digits using FLINT Arb if available, otherwise
-/// falling back seamlessly to pure-Rust [`Ball::pi`].
+/// Evaluates `π` to `digits` guaranteed decimal digits (clamped to `15..=1_000` for OOM/DoS safety)
+/// using FLINT Arb if available, otherwise falling back seamlessly to pure-Rust [`Ball::pi`].
 pub fn eval_pi_guaranteed(digits: u32) -> (String, &'static str) {
-    let prec_bits = (digits.saturating_mul(4)).max(96);
+    let eff_digits = digits.clamp(15, 1_000);
+    let prec_bits = (eff_digits.saturating_mul(4)).clamp(96, 8_192);
     if let Ok(backend) = FlintBackend::probe()
         && let Ok((mid, _rad)) = backend.arb_pi(prec_bits)
     {
         return (mid, "flint-arb");
     }
-    let eff_digits = digits.max(15);
     let prec = Precision::max_for_digits(eff_digits);
     let ball = Ball::pi(prec);
     let formatted = ball.to_decimal(eff_digits).map_or_else(
@@ -300,5 +290,19 @@ mod tests {
             pi_str.starts_with("3.14159265358979323846"),
             "unexpected pi fallback output: {pi_str} ({backend})"
         );
+    }
+
+    #[test]
+    fn adversarial_candidate_paths_have_no_relative_cwd_and_pi_clamps_digits() {
+        for p in FlintBackend::candidate_paths() {
+            assert!(
+                p.is_absolute(),
+                "FLINT candidate path MUST be absolute (no CWD hijacking): {}",
+                p.display()
+            );
+        }
+        // Extreme digit request MUST clamp safely without OOM!
+        let (pi_clamped, _) = eval_pi_guaranteed(1_000_000_000);
+        assert!(pi_clamped.starts_with("3.1415926535"));
     }
 }

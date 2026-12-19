@@ -229,4 +229,115 @@ mod tests {
         let s2 = sat("p & !q").unwrap();
         assert!(s2.satisfiable && s2.model.as_deref() == Some("p = true, q = false"));
     }
+
+    #[test]
+    fn adversarial_real_set_half_open_and_special_unions() {
+        // Half-open intervals inside `union(...)` and infix `U` MUST parse cleanly!
+        let u1 = parse_real_set("union([0, 1), [1, 2])").unwrap();
+        assert_eq!(
+            lebesgue_measure(&u1),
+            MeasureValue::Finite(Rational::from(2i64))
+        );
+        let c1 = set_classify(&u1);
+        assert!(c1.closed && c1.compact && c1.connected);
+
+        let u2 = parse_real_set("[0, 1) U [1, 2)").unwrap();
+        assert_eq!(
+            lebesgue_measure(&u2),
+            MeasureValue::Finite(Rational::from(2i64))
+        );
+
+        // Special set + disjoint interval union: `fat_cantor(1/3) U (2, 3)` -> exact m = 5/3!
+        let fc_u = parse_real_set("fat_cantor(1/3) U (2, 3)").unwrap();
+        assert_eq!(
+            lebesgue_measure(&fc_u),
+            MeasureValue::Finite(Rational::from_i64_pair(5, 3).unwrap())
+        );
+
+        // `cantor U (2, 5)` -> m = 0 + 3 = 3!
+        let c_u = parse_real_set("cantor U (2, 5)").unwrap();
+        assert_eq!(
+            lebesgue_measure(&c_u),
+            MeasureValue::Finite(Rational::from(3i64))
+        );
+    }
+
+    #[test]
+    fn adversarial_logic_t_f_variables_and_group_order_over_24() {
+        // `t -> f` MUST treat `t` and `f` as variables, NOT boolean literals `true -> false`!
+        let tf = tautology("t -> f").unwrap();
+        assert!(!tf.is_tautology);
+        let s_tf = sat("t -> f").unwrap();
+        assert!(s_tf.satisfiable);
+        assert_eq!(
+            truth_table("t -> f").unwrap().vars,
+            vec!["f".to_owned(), "t".to_owned()]
+        );
+
+        // True boolean literals `true` / `false` still work!
+        let lit = tautology("false -> p").unwrap();
+        assert!(lit.is_tautology);
+        let lit_false = sat("true & false").unwrap();
+        assert!(!lit_false.satisfiable);
+
+        // Cyclic group Z/25Z (order > 24): subgroups_enumerated MUST be false (never misleading `0`)!
+        let n = 25usize;
+        let z25: Vec<Vec<usize>> = (0..n)
+            .map(|i| (0..n).map(|j| (i + j) % n).collect())
+            .collect();
+        let g25 = group_check(&z25).unwrap();
+        assert!(g25.valid && g25.abelian);
+        assert!(!g25.subgroups_enumerated);
+    }
+
+    #[test]
+    fn adversarial_malformed_topology_family_rejected() {
+        let mut arena = mathrix_ir::Arena::default();
+        let syms = mathrix_ir::SymbolTable::new();
+        let cancel = mathrix_ir::CancelToken::new();
+        let two = arena.int(2i64).unwrap();
+        let bad_str = arena.str_lit("[0, 1]").unwrap();
+        let call = arena
+            .intern(mathrix_ir::Node::Apply(
+                mathrix_ir::Func::Builtin(mathrix_ir::BuiltinFn::TopologyCheck),
+                vec![two, bad_str].into_boxed_slice(),
+            ))
+            .unwrap();
+        assert!(eval_structure_calls(&mut arena, &syms, call, &cancel).is_err());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_interval_union_measure_subadditive(
+            a1 in -50i64..=50,
+            len1 in 0i64..=30,
+            a2 in -50i64..=50,
+            len2 in 0i64..=30,
+        ) {
+            let b1 = a1 + len1;
+            let b2 = a2 + len2;
+            let s1 = parse_real_set(&format!("[{a1}, {b1}]")).unwrap();
+            let s2 = parse_real_set(&format!("[{a2}, {b2}]")).unwrap();
+            let su = parse_real_set(&format!("[{a1}, {b1}] U [{a2}, {b2}]")).unwrap();
+            let si = parse_real_set(&format!("[{a1}, {b1}] ∩ [{a2}, {b2}]")).unwrap();
+            let (MeasureValue::Finite(m1), MeasureValue::Finite(m2), MeasureValue::Finite(mu), MeasureValue::Finite(mi)) = (
+                lebesgue_measure(&s1),
+                lebesgue_measure(&s2),
+                lebesgue_measure(&su),
+                lebesgue_measure(&si),
+            ) else {
+                panic!("finite intervals must have finite measure");
+            };
+            // Inclusion-exclusion law: m(A U B) + m(A ∩ B) == m(A) + m(B)!
+            proptest::prop_assert_eq!(mu + mi, m1 + m2);
+        }
+
+        #[test]
+        fn prop_real_set_complement_involution(a in -20i64..=20, len in 1i64..=15) {
+            let b = a + len;
+            let orig = parse_real_set(&format!("[{a}, {b})")).unwrap();
+            let dbl = parse_real_set(&format!("complement(complement([{a}, {b})))")).unwrap();
+            proptest::prop_assert_eq!(orig, dbl);
+        }
+    }
 }

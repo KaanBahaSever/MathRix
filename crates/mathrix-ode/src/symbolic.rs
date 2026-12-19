@@ -173,6 +173,11 @@ fn mul_ir(arena: &mut Arena, a: ExprId, b: ExprId) -> Result<ExprId, OdeError> {
 }
 
 fn div_ir(arena: &mut Arena, a: ExprId, b: ExprId) -> Result<ExprId, OdeError> {
+    if is_zero(arena, b) {
+        return Err(OdeError::InvalidArgs(
+            "division by zero in ODE evaluation".to_owned(),
+        ));
+    }
     if is_zero(arena, a) {
         return arena.int(0i64).map_err(ar_err);
     }
@@ -487,29 +492,55 @@ fn solve_second_order_const(
         ));
     };
 
+    let ic0_count = ics.iter().filter(|ic| ic.order == 0).count();
+    let ic1_count = ics.iter().filter(|ic| ic.order == 1).count();
+    if ics.len() > 2 || ic0_count > 1 || ic1_count > 1 || ics.iter().any(|ic| ic.order > 1) {
+        return Err(OdeError::InvalidArgs(
+            "2nd-order ODE accepts at most one y(x0) and one y'(x0) initial condition".to_owned(),
+        ));
+    }
     let ic0 = ics.iter().find(|ic| ic.order == 0);
     let ic1 = ics.iter().find(|ic| ic.order == 1);
-    let (x0_rat, ivp_pair) = if let (Some(i0), Some(i1)) = (ic0, ic1) {
-        let x0a = as_rat(arena, i0.x0).ok_or_else(|| {
-            OdeError::InvalidArgs("IVP point x0 must be a rational number".to_owned())
-        })?;
-        let x0b = as_rat(arena, i1.x0).ok_or_else(|| {
-            OdeError::InvalidArgs("IVP point x0 must be a rational number".to_owned())
-        })?;
-        if x0a != x0b {
-            return Err(OdeError::Unsupported(
-                "2nd-order IVP requires y(x0) and y'(x0) at the same point x0".to_owned(),
-            ));
+    let (x0_rat, ivp_pair, partial_y0, partial_v0) = match (ic0, ic1) {
+        (Some(i0), Some(i1)) => {
+            let x0a = as_rat(arena, i0.x0).ok_or_else(|| {
+                OdeError::InvalidArgs("IVP point x0 must be a rational number".to_owned())
+            })?;
+            let x0b = as_rat(arena, i1.x0).ok_or_else(|| {
+                OdeError::InvalidArgs("IVP point x0 must be a rational number".to_owned())
+            })?;
+            if x0a != x0b {
+                return Err(OdeError::Unsupported(
+                    "2nd-order IVP requires y(x0) and y'(x0) at the same point x0".to_owned(),
+                ));
+            }
+            let y0 = as_rat(arena, i0.value).ok_or_else(|| {
+                OdeError::InvalidArgs("IVP value y(x0) must be a rational number".to_owned())
+            })?;
+            let v0 = as_rat(arena, i1.value).ok_or_else(|| {
+                OdeError::InvalidArgs("IVP value y'(x0) must be a rational number".to_owned())
+            })?;
+            (x0a, Some((y0 - yp_rat.clone(), v0)), None, None)
         }
-        let y0 = as_rat(arena, i0.value).ok_or_else(|| {
-            OdeError::InvalidArgs("IVP value y(x0) must be a rational number".to_owned())
-        })?;
-        let v0 = as_rat(arena, i1.value).ok_or_else(|| {
-            OdeError::InvalidArgs("IVP value y'(x0) must be a rational number".to_owned())
-        })?;
-        (x0a, Some((y0 - yp_rat.clone(), v0)))
-    } else {
-        (Rational::zero(), None)
+        (Some(i0), None) => {
+            let x0a = as_rat(arena, i0.x0).ok_or_else(|| {
+                OdeError::InvalidArgs("IVP point x0 must be a rational number".to_owned())
+            })?;
+            let y0 = as_rat(arena, i0.value).ok_or_else(|| {
+                OdeError::InvalidArgs("IVP value y(x0) must be a rational number".to_owned())
+            })?;
+            (x0a, None, Some(y0 - yp_rat.clone()), None)
+        }
+        (None, Some(i1)) => {
+            let x0b = as_rat(arena, i1.x0).ok_or_else(|| {
+                OdeError::InvalidArgs("IVP point x0 must be a rational number".to_owned())
+            })?;
+            let v0 = as_rat(arena, i1.value).ok_or_else(|| {
+                OdeError::InvalidArgs("IVP value y'(x0) must be a rational number".to_owned())
+            })?;
+            (x0b, None, None, Some(v0))
+        }
+        (None, None) => (Rational::zero(), None, None, None),
     };
 
     let x_var = arena.sym(x_sym).map_err(ar_err)?;
@@ -536,6 +567,13 @@ fn solve_second_order_const(
             let k1_ir = rat_ir(arena, y0h.clone())?;
             let k2_ir = rat_ir(arena, v0 - r.clone() * y0h)?;
             (k1_ir, k2_ir)
+        } else if let Some(y0h) = partial_y0 {
+            (rat_ir(arena, y0h)?, c2_var)
+        } else if let Some(v0) = partial_v0 {
+            let v0_ir = rat_ir(arena, v0)?;
+            let r_ir = rat_ir(arena, r.clone())?;
+            let r_c1 = mul_ir(arena, r_ir, c1_var)?;
+            (c1_var, sub_ir(arena, v0_ir, r_c1)?)
         } else {
             (c1_var, c2_var)
         };
@@ -562,6 +600,22 @@ fn solve_second_order_const(
                 let k1_val = rat_div(&(v0.clone() - r2.clone() * y0h.clone()), &diff)?;
                 let k2_val = rat_div(&(r1.clone() * y0h - v0), &diff)?;
                 (rat_ir(arena, k1_val)?, rat_ir(arena, k2_val)?)
+            } else if let Some(y0h) = partial_y0 {
+                let y0_ir = rat_ir(arena, y0h)?;
+                (sub_ir(arena, y0_ir, c2_var)?, c2_var)
+            } else if let Some(v0) = partial_v0 {
+                if r1.is_zero() {
+                    let v0_ir = rat_ir(arena, v0)?;
+                    let r2_ir = rat_ir(arena, r2.clone())?;
+                    (c1_var, div_ir(arena, v0_ir, r2_ir)?)
+                } else {
+                    let v0_ir = rat_ir(arena, v0)?;
+                    let r1_ir = rat_ir(arena, r1.clone())?;
+                    let r2_ir = rat_ir(arena, r2.clone())?;
+                    let r2_c2 = mul_ir(arena, r2_ir, c2_var)?;
+                    let num = sub_ir(arena, v0_ir, r2_c2)?;
+                    (div_ir(arena, num, r1_ir)?, c2_var)
+                }
             } else {
                 (c1_var, c2_var)
             };
@@ -586,6 +640,14 @@ fn solve_second_order_const(
                 let k1_num = sub_ir(arena, v0_ir, r2y0)?;
                 let k2_num = sub_ir(arena, r1y0, v0_ir)?;
                 (div_ir(arena, k1_num, diff)?, div_ir(arena, k2_num, diff)?)
+            } else if let Some(y0h) = partial_y0 {
+                let y0_ir = rat_ir(arena, y0h)?;
+                (sub_ir(arena, y0_ir, c2_var)?, c2_var)
+            } else if let Some(v0) = partial_v0 {
+                let v0_ir = rat_ir(arena, v0)?;
+                let r2_c2 = mul_ir(arena, r2_ir, c2_var)?;
+                let num = sub_ir(arena, v0_ir, r2_c2)?;
+                (div_ir(arena, num, r1_ir)?, c2_var)
             } else {
                 (c1_var, c2_var)
             };
@@ -616,6 +678,14 @@ fn solve_second_order_const(
             let k2_num = rat_ir(arena, v0 - alpha.clone() * y0h)?;
             let k2_ir = div_ir(arena, k2_num, beta_ir)?;
             (k1_ir, k2_ir)
+        } else if let Some(y0h) = partial_y0 {
+            (rat_ir(arena, y0h)?, c2_var)
+        } else if let Some(v0) = partial_v0 {
+            let v0_ir = rat_ir(arena, v0)?;
+            let a_ir = rat_ir(arena, alpha.clone())?;
+            let a_c1 = mul_ir(arena, a_ir, c1_var)?;
+            let num = sub_ir(arena, v0_ir, a_c1)?;
+            (c1_var, div_ir(arena, num, beta_ir)?)
         } else {
             (c1_var, c2_var)
         };
@@ -678,6 +748,11 @@ fn solve_first_order_linear(
     x_sym: SymbolId,
     ics: &[InitialCondition],
 ) -> Result<ExprId, OdeError> {
+    if ics.len() > 1 || ics.iter().any(|ic| ic.order != 0) {
+        return Err(OdeError::InvalidArgs(
+            "1st-order ODE accepts at most one y(x0) = y0 initial condition".to_owned(),
+        ));
+    }
     let p_expr = match c0 {
         Some(c0_id) => div_ir(arena, c0_id, c1)?,
         None => arena.int(0i64).map_err(ar_err)?,
@@ -689,7 +764,7 @@ fn solve_first_order_linear(
 
     if is_zero(arena, p_expr) {
         let antideriv = integrate_elementary(arena, q_expr, x_sym)?;
-        if let Some(ic) = ics.iter().find(|i| i.order == 0) {
+        if let Some(ic) = ics.first() {
             let f_x0 = subst_sym(arena, antideriv, x_sym, ic.x0)?;
             let k = sub_ir(arena, ic.value, f_x0)?;
             return add_ir(arena, antideriv, k);
@@ -701,8 +776,18 @@ fn solve_first_order_linear(
         let neg_p = neg_ir(arena, p_expr)?;
         let int_neg_p = integrate_elementary(arena, neg_p, x_sym)?;
         let hom_basis = simplify_exp_of(arena, int_neg_p)?;
-        if let Some(ic) = ics.iter().find(|i| i.order == 0) {
+        if let Some(ic) = ics.first() {
             let basis_x0 = subst_sym(arena, hom_basis, x_sym, ic.x0)?;
+            if is_zero(arena, basis_x0) {
+                // Singular IVP point (e.g. `x*y' = y, y(0) = 0` has non-unique family `C1 * x`,
+                // whereas `y(0) = 1` has no solution!).
+                if is_zero(arena, ic.value) {
+                    return mul_ir(arena, c1_var, hom_basis);
+                }
+                return Err(OdeError::InvalidArgs(
+                    "initial condition incompatible at singular point of ODE".to_owned(),
+                ));
+            }
             let k = div_ir(arena, ic.value, basis_x0)?;
             return mul_ir(arena, k, hom_basis);
         }
@@ -718,10 +803,19 @@ fn solve_first_order_linear(
     let int_mu_q = integrate_mu_q(arena, mu_q, x_sym)?;
     let yp = simplify_inv_mu_times(arena, inv_mu, int_mu_q, int_p)?;
 
-    if let Some(ic) = ics.iter().find(|i| i.order == 0) {
+    if let Some(ic) = ics.first() {
         let yp_x0 = subst_sym(arena, yp, x_sym, ic.x0)?;
         let basis_x0 = subst_sym(arena, inv_mu, x_sym, ic.x0)?;
         let diff = sub_ir(arena, ic.value, yp_x0)?;
+        if is_zero(arena, basis_x0) {
+            if is_zero(arena, diff) {
+                let hom = mul_ir(arena, c1_var, inv_mu)?;
+                return add_ir(arena, yp, hom);
+            }
+            return Err(OdeError::InvalidArgs(
+                "initial condition incompatible at singular point of ODE".to_owned(),
+            ));
+        }
         let k = div_ir(arena, diff, basis_x0)?;
         let hom = mul_ir(arena, k, inv_mu)?;
         return add_ir(arena, yp, hom);
@@ -792,6 +886,20 @@ fn try_solve_separable(
     } else {
         arena.mul(gy_factors).map_err(ar_err)?
     };
+
+    if ics.len() > 1 || ics.iter().any(|ic| ic.order != 0) {
+        return Err(OdeError::InvalidArgs(
+            "1st-order separable ODE accepts at most one y(x0) = y0 initial condition".to_owned(),
+        ));
+    }
+    // Check constant equilibrium IVP (`g(y0) == 0` -> exact constant solution `y(x) = y0`!).
+    // Handles e.g. `y' = y^2, y(0) = 0` and `y' = y*(1 - y), y(0) = 0` cleanly without dividing by 0!
+    if let Some(ic) = ics.first() {
+        let gy0 = subst_sym(arena, gy, y_sym, ic.value)?;
+        if is_zero(arena, gy0) {
+            return Ok(Some(ic.value));
+        }
+    }
 
     let big_f = integrate_elementary(arena, fx, x_sym)?;
     let c1_sym = syms.intern("C1");

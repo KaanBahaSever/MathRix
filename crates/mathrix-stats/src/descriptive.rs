@@ -24,6 +24,13 @@ fn validate_nonempty(data: &[f64], fn_name: &str) -> Result<(), StatsError> {
     Ok(())
 }
 
+/// Returns `true` iff every element in a non-empty finite slice equals the first element exactly.
+#[allow(clippy::float_cmp)]
+fn all_identical(xs: &[f64]) -> bool {
+    let first = xs[0];
+    xs.iter().all(|&x| x == first)
+}
+
 /// Arithmetic mean `x̄ = (1/n) ∑ x_i`.
 pub fn mean(data: &[f64]) -> Result<f64, StatsError> {
     validate_nonempty(data, "mean")?;
@@ -37,6 +44,9 @@ pub fn variance(data: &[f64]) -> Result<f64, StatsError> {
         return Err(StatsError::Domain(
             "sample variance requires at least 2 observations".to_owned(),
         ));
+    }
+    if all_identical(data) {
+        return Ok(0.0);
     }
     let m = mean(data)?;
     let ss: f64 = data.iter().map(|&x| (x - m) * (x - m)).sum();
@@ -82,6 +92,9 @@ pub fn cov(xs: &[f64], ys: &[f64]) -> Result<f64, StatsError> {
             "cov requires two equal-length vectors of length >= 2".to_owned(),
         ));
     }
+    if all_identical(xs) || all_identical(ys) {
+        return Ok(0.0);
+    }
     let mx = mean(xs)?;
     let my = mean(ys)?;
     let sum: f64 = xs
@@ -112,6 +125,18 @@ pub fn linreg(xs: &[f64], ys: &[f64]) -> Result<LinRegResult, StatsError> {
         return Err(StatsError::Domain(
             "linreg requires equal-length x and y vectors with n >= 2".to_owned(),
         ));
+    }
+    if all_identical(xs) {
+        return Err(StatsError::Domain(
+            "linreg requires non-constant x values".to_owned(),
+        ));
+    }
+    if all_identical(ys) {
+        return Ok(LinRegResult {
+            slope: 0.0,
+            intercept: ys[0],
+            r_squared: 1.0,
+        });
     }
     let mx = mean(xs)?;
     let my = mean(ys)?;

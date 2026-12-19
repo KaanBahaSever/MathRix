@@ -17,6 +17,8 @@ pub struct GroupCheckResult {
     pub element_orders: Vec<usize>,
     pub subgroups: Vec<Vec<usize>>,
     pub normal_subgroups: Vec<Vec<usize>>,
+    /// `true` when subgroups were exhaustively enumerated (`order <= 24`); `false` when skipped.
+    pub subgroups_enumerated: bool,
 }
 
 /// Result of checking finite ring / field addition & multiplication Cayley tables.
@@ -128,10 +130,11 @@ pub fn group_check(table: &[Vec<usize>]) -> Result<GroupCheckResult, StructureEr
     }
 
     // 7. Subgroups & normal subgroups (exact BFS closure for n <= 24).
-    let (subgroups, normal_subgroups) = if n <= 24 {
-        enumerate_subgroups(table, e, &inv)
+    let (subgroups, normal_subgroups, subgroups_enumerated) = if n <= 24 {
+        let (sg, nsg) = enumerate_subgroups(table, e, &inv);
+        (sg, nsg, true)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), false)
     };
 
     Ok(GroupCheckResult {
@@ -144,6 +147,7 @@ pub fn group_check(table: &[Vec<usize>]) -> Result<GroupCheckResult, StructureEr
         element_orders,
         subgroups,
         normal_subgroups,
+        subgroups_enumerated,
     })
 }
 
@@ -158,6 +162,7 @@ fn invalid_group(n: usize, ce: String) -> GroupCheckResult {
         element_orders: Vec::new(),
         subgroups: Vec::new(),
         normal_subgroups: Vec::new(),
+        subgroups_enumerated: false,
     }
 }
 

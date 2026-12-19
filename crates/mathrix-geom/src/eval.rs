@@ -86,10 +86,17 @@ pub fn eval_geom_calls(
                 sys.add_constraint(c)?;
             }
             let sol = sys.solve_lm(LmOptions::default())?;
+            let coord_scale = sol
+                .points2()
+                .iter()
+                .fold(0.0_f64, |m, p| m.max(p.x.abs()).max(p.y.abs()));
+            let zero_tol = coord_scale * 1e-11;
             let mut pt_exprs = Vec::with_capacity(sol.points2().len());
             for pt in sol.points2() {
-                let x = f64_to_expr(arena, pt.x)?;
-                let y = f64_to_expr(arena, pt.y)?;
+                let px = if pt.x.abs() < zero_tol { 0.0 } else { pt.x };
+                let py = if pt.y.abs() < zero_tol { 0.0 } else { pt.y };
+                let x = f64_to_expr(arena, px)?;
+                let y = f64_to_expr(arena, py)?;
                 pt_exprs.push(arena.matrix(1, 2, vec![x, y])?);
             }
             let pts_list = arena.apply_builtin(BuiltinFn::List, pt_exprs)?;
@@ -324,11 +331,24 @@ fn eval_const_f64(arena: &Arena, id: ExprId) -> Result<f64, GeomError> {
 }
 
 fn f64_to_expr(arena: &mut Arena, v: f64) -> Result<ExprId, GeomError> {
-    let cleaned = if v.abs() < 1e-12 { 0.0 } else { v };
-    if (cleaned - cleaned.round()).abs() < 1e-9 && cleaned.abs() < 1e15 {
-        return Ok(arena.int(cleaned.round() as i64)?);
+    if !v.is_finite() {
+        return Err(GeomError::InvalidTriangle(
+            "non-finite geometric result".to_owned(),
+        ));
     }
-    let s = format!("{cleaned:.10}");
-    let rat = Rational::from_decimal_str(&s).unwrap_or_else(|_| Rational::zero());
+    if v == 0.0 {
+        return Ok(arena.int(0i64)?);
+    }
+    if v.abs() >= 1e-9 && (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+        return Ok(arena.int(v.round() as i64)?);
+    }
+    let s = if v.abs() < 1e-4 || v.abs() >= 1e12 {
+        format!("{v:.10e}")
+    } else {
+        format!("{v:.10}")
+    };
+    let rat = Rational::from_decimal_str(&s).map_err(|_| {
+        GeomError::InvalidTriangle(format!("failed encoding geometric value `{s}`"))
+    })?;
     Ok(arena.rat(rat)?)
 }

@@ -2949,6 +2949,7 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "mathrix-ir",
  "mathrix-num",
+ "proptest",
  "thiserror",
 ]
 
@@ -3066,6 +3067,7 @@ dependencies = [
  "mathrix-rules",
  "mathrix-simplify",
  "mathrix-steps",
+ "proptest",
  "thiserror",
 ]
 
@@ -3076,6 +3078,7 @@ dependencies = [
  "mathrix-ir",
  "mathrix-num",
  "mathrix-syntax",
+ "proptest",
  "thiserror",
 ]
 
@@ -3107,6 +3110,7 @@ dependencies = [
  "mathrix-steps",
  "mathrix-structures",
  "mathrix-syntax",
+ "proptest",
  "rustc-hash 2.1.5",
  "thiserror",
 ]
@@ -3196,6 +3200,7 @@ dependencies = [
  "mathrix-rules",
  "mathrix-simplify",
  "mathrix-steps",
+ "proptest",
  "rustc-hash 2.1.5",
  "thiserror",
 ]
@@ -3216,6 +3221,7 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "mathrix-ir",
  "mathrix-num",
+ "proptest",
  "rustc-hash 2.1.5",
  "thiserror",
 ]

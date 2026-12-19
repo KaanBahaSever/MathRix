@@ -297,13 +297,14 @@ pub fn compute_frenet(
     let speed_cubed = simp(ctx, speed_cubed_raw)?;
     let curvature = expr_div(ctx, cross_norm, speed_cubed)?;
 
-    let zero = ctx
+    let undef = ctx
         .arena
-        .int(0i64)
+        .constant(Constant::Undefined)
         .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
     let (binormal, normal, torsion) = if matches!(ctx.arena.get(cross_sq), Node::Integer(n) if n.is_zero())
     {
-        ([zero, zero, zero], [zero, zero, zero], zero)
+        // Straight line (`κ = 0`): principal normal N, binormal B, and torsion τ are geometrically undefined.
+        ([undef, undef, undef], [undef, undef, undef], undef)
     } else {
         let b_vec = vec_scale_div(ctx, cross12, cross_norm)?;
         let n_vec = vec_cross(ctx, b_vec, tangent)?;
@@ -383,25 +384,58 @@ pub fn compute_surface_curvature(
         .int(-2i64)
         .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
 
-    let eg = ctx.arena.mul(vec![e_form, g_form]).unwrap();
-    let f2 = ctx.arena.mul(vec![neg1, f_form, f_form]).unwrap();
-    let denom_raw = ctx.arena.add(vec![eg, f2]).unwrap();
+    let eg = ctx
+        .arena
+        .mul(vec![e_form, g_form])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+    let f2 = ctx
+        .arena
+        .mul(vec![neg1, f_form, f_form])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+    let denom_raw = ctx
+        .arena
+        .add(vec![eg, f2])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
     let denom_exp = simplify(ctx, denom_raw, SimplifyGoal::Expand)
         .map_err(|_| SceneError::Domain("simplification interrupted".to_owned()))?;
     let denom_i = simp(ctx, denom_exp)?;
 
-    let ln = ctx.arena.mul(vec![l_form, n_form]).unwrap();
-    let m2 = ctx.arena.mul(vec![neg1, m_form, m_form]).unwrap();
-    let num_k_raw = ctx.arena.add(vec![ln, m2]).unwrap();
+    let ln = ctx
+        .arena
+        .mul(vec![l_form, n_form])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+    let m2 = ctx
+        .arena
+        .mul(vec![neg1, m_form, m_form])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+    let num_k_raw = ctx
+        .arena
+        .add(vec![ln, m2])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
     let num_k = simp(ctx, num_k_raw)?;
     let gaussian_k = expr_div(ctx, num_k, denom_i)?;
 
-    let en = ctx.arena.mul(vec![e_form, n_form]).unwrap();
-    let neg_2fm = ctx.arena.mul(vec![neg2, f_form, m_form]).unwrap();
-    let gl = ctx.arena.mul(vec![g_form, l_form]).unwrap();
-    let num_h_raw = ctx.arena.add(vec![en, neg_2fm, gl]).unwrap();
+    let en = ctx
+        .arena
+        .mul(vec![e_form, n_form])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+    let neg_2fm = ctx
+        .arena
+        .mul(vec![neg2, f_form, m_form])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+    let gl = ctx
+        .arena
+        .mul(vec![g_form, l_form])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+    let num_h_raw = ctx
+        .arena
+        .add(vec![en, neg_2fm, gl])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
     let num_h = simp(ctx, num_h_raw)?;
-    let two_denom_raw = ctx.arena.mul(vec![two, denom_i]).unwrap();
+    let two_denom_raw = ctx
+        .arena
+        .mul(vec![two, denom_i])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
     let two_denom_i = simp(ctx, two_denom_raw)?;
     let mean_h = expr_div(ctx, num_h, two_denom_i)?;
 
@@ -469,13 +503,26 @@ pub fn conic_classify(
         "parabola"
     } else if disc.is_positive() {
         "hyperbola"
-    } else if b.is_zero() && a == c {
-        "circle"
     } else {
-        "ellipse"
+        // When `disc < 0` and `det != 0`, the conic is empty over `ℝ²` iff `(A + C) * det > 0`
+        // (e.g. `x^2 + y^2 + 1 = 0` has `A+C=2, det=1 -> +2 > 0`).
+        let real_sign = (a.clone() + c.clone()) * det.clone();
+        if real_sign.is_positive() {
+            if b.is_zero() && a == c {
+                "imaginary_circle"
+            } else {
+                "imaginary_ellipse"
+            }
+        } else if b.is_zero() && a == c {
+            "circle"
+        } else {
+            "ellipse"
+        }
     };
 
-    let eccentricity = if kind == "parabola" {
+    let eccentricity = if matches!(kind, "imaginary_circle" | "imaginary_ellipse") {
+        None
+    } else if kind == "parabola" {
         Some(1.0)
     } else if kind == "circle" {
         Some(0.0)
@@ -523,8 +570,14 @@ pub fn apply_isometry_2d(
                     "translate isometry expects [dx, dy]".to_owned(),
                 ));
             }
-            let x2_raw = ctx.arena.add(vec![px, params[0]]).unwrap();
-            let y2_raw = ctx.arena.add(vec![py, params[1]]).unwrap();
+            let x2_raw = ctx
+                .arena
+                .add(vec![px, params[0]])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let y2_raw = ctx
+                .arena
+                .add(vec![py, params[1]])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
             let x2 = simp(ctx, x2_raw)?;
             let y2 = simp(ctx, y2_raw)?;
             Ok((x2, y2))
@@ -539,17 +592,35 @@ pub fn apply_isometry_2d(
             let cos_t = ctx
                 .arena
                 .apply_builtin(BuiltinFn::Cos, vec![theta])
-                .unwrap();
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
             let sin_t = ctx
                 .arena
                 .apply_builtin(BuiltinFn::Sin, vec![theta])
-                .unwrap();
-            let x_cos = ctx.arena.mul(vec![px, cos_t]).unwrap();
-            let neg_y_sin = ctx.arena.mul(vec![neg1, py, sin_t]).unwrap();
-            let x_sin = ctx.arena.mul(vec![px, sin_t]).unwrap();
-            let y_cos = ctx.arena.mul(vec![py, cos_t]).unwrap();
-            let x2_raw = ctx.arena.add(vec![x_cos, neg_y_sin]).unwrap();
-            let y2_raw = ctx.arena.add(vec![x_sin, y_cos]).unwrap();
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let x_cos = ctx
+                .arena
+                .mul(vec![px, cos_t])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let neg_y_sin = ctx
+                .arena
+                .mul(vec![neg1, py, sin_t])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let x_sin = ctx
+                .arena
+                .mul(vec![px, sin_t])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let y_cos = ctx
+                .arena
+                .mul(vec![py, cos_t])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let x2_raw = ctx
+                .arena
+                .add(vec![x_cos, neg_y_sin])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let y2_raw = ctx
+                .arena
+                .add(vec![x_sin, y_cos])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
             let x2 = simp(ctx, x2_raw)?;
             let y2 = simp(ctx, y2_raw)?;
             Ok((x2, y2))
@@ -561,23 +632,47 @@ pub fn apply_isometry_2d(
                         .to_owned(),
                 ));
             }
-            let two = ctx.arena.int(2i64).unwrap();
-            let two_t_raw = ctx.arena.mul(vec![two, params[0]]).unwrap();
+            let two = ctx
+                .arena
+                .int(2i64)
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let two_t_raw = ctx
+                .arena
+                .mul(vec![two, params[0]])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
             let two_t = simp(ctx, two_t_raw)?;
             let cos_2t = ctx
                 .arena
                 .apply_builtin(BuiltinFn::Cos, vec![two_t])
-                .unwrap();
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
             let sin_2t = ctx
                 .arena
                 .apply_builtin(BuiltinFn::Sin, vec![two_t])
-                .unwrap();
-            let x_cos = ctx.arena.mul(vec![px, cos_2t]).unwrap();
-            let y_sin = ctx.arena.mul(vec![py, sin_2t]).unwrap();
-            let x_sin = ctx.arena.mul(vec![px, sin_2t]).unwrap();
-            let neg_y_cos = ctx.arena.mul(vec![neg1, py, cos_2t]).unwrap();
-            let x2_raw = ctx.arena.add(vec![x_cos, y_sin]).unwrap();
-            let y2_raw = ctx.arena.add(vec![x_sin, neg_y_cos]).unwrap();
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let x_cos = ctx
+                .arena
+                .mul(vec![px, cos_2t])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let y_sin = ctx
+                .arena
+                .mul(vec![py, sin_2t])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let x_sin = ctx
+                .arena
+                .mul(vec![px, sin_2t])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let neg_y_cos = ctx
+                .arena
+                .mul(vec![neg1, py, cos_2t])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let x2_raw = ctx
+                .arena
+                .add(vec![x_cos, y_sin])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+            let y2_raw = ctx
+                .arena
+                .add(vec![x_sin, neg_y_cos])
+                .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
             let x2 = simp(ctx, x2_raw)?;
             let y2 = simp(ctx, y2_raw)?;
             Ok((x2, y2))
@@ -597,17 +692,33 @@ pub fn compute_residue(
     var: SymbolId,
     z0: ExprId,
 ) -> Result<ExprId, SceneError> {
+    // Rewrite `tan(u) -> sin(u)/cos(u)` and `cot(u) -> cos(u)/sin(u)` so denominator poles of
+    // `tan`/`cot` are explicit for both simple-pole factoring and L'Hôpital higher-order limits!
+    let expr_norm = rewrite_tan_cot(ctx.arena, expr)?;
+    let expr = simp(ctx, expr_norm)?;
+
     let z_node = ctx
         .arena
         .sym(var)
         .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
-    let neg1 = ctx.arena.int(-1i64).unwrap();
-    let neg_z0 = ctx.arena.mul(vec![neg1, z0]).unwrap();
-    let z_minus_z0_raw = ctx.arena.add(vec![z_node, neg_z0]).unwrap();
+    let neg1 = ctx
+        .arena
+        .int(-1i64)
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+    let neg_z0 = ctx
+        .arena
+        .mul(vec![neg1, z0])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+    let z_minus_z0_raw = ctx
+        .arena
+        .add(vec![z_node, neg_z0])
+        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
     let z_minus_z0 = simp(ctx, z_minus_z0_raw)?;
 
-    // Fast path for rational/meromorphic functions P(z)/Q(z) with simple pole at complex/real z0:
-    // If Q(z0) == 0 and Q'(z0) != 0, then Res(P/Q, z0) = P(z0) / Q'(z0)!
+    // Fast path for rational/meromorphic functions P(z)/Q(z) with a genuine simple pole at z0:
+    // ONLY valid when Q(z0) == 0, Q'(z0) != 0, AND P(z0) is finite/analytic at z0!
+    // If P(z0) itself is singular (e.g. `tan(z)/(z - pi/2)` or `cot(z)/z`), fall through to the
+    // general higher-order-pole path!
     if let Some((num, den)) = split_fraction(ctx.arena, expr) {
         let mut sub_map = FxHashMap::default();
         sub_map.insert(var, z0);
@@ -619,8 +730,11 @@ pub fn compute_residue(
             && let Ok(qp_at_z0) = substitute_symbols(ctx.arena, q_prime, &sub_map)
                 .and_then(|e| simplify(ctx, e, SimplifyGoal::Auto))
             && !is_zero_node(ctx.arena, qp_at_z0)
+            && !is_inf_or_undef(ctx.arena, qp_at_z0)
             && let Ok(p_at_z0) = substitute_symbols(ctx.arena, num, &sub_map)
                 .and_then(|e| simplify(ctx, e, SimplifyGoal::Auto))
+            && !is_inf_or_undef(ctx.arena, p_at_z0)
+            && !has_unreduced_pole(ctx.arena, p_at_z0)
         {
             return expr_div(ctx, p_at_z0, qp_at_z0);
         }
@@ -628,13 +742,22 @@ pub fn compute_residue(
 
     // General pole order search m = 1..=6 via limit((z - z0)^m * f(z), z, z0)
     for m in 1u32..=6 {
-        let m_id = ctx.arena.int(Integer::from(m)).unwrap();
-        let factor = ctx.arena.pow(z_minus_z0, m_id).unwrap();
-        let phi_raw = ctx.arena.mul(vec![factor, expr]).unwrap();
+        let m_id = ctx
+            .arena
+            .int(Integer::from(m))
+            .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+        let factor = ctx
+            .arena
+            .pow(z_minus_z0, m_id)
+            .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+        let phi_raw = ctx
+            .arena
+            .mul(vec![factor, expr])
+            .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
         let phi = simp(ctx, phi_raw)?;
         if let Ok(lim_val) = limit(ctx, phi, var, z0, LimitDir::Both) {
             let lim_s = simp(ctx, lim_val)?;
-            if !is_inf_or_undef(ctx.arena, lim_s) {
+            if !is_inf_or_undef(ctx.arena, lim_s) && !has_unreduced_pole(ctx.arena, lim_s) {
                 if m == 1 {
                     return Ok(lim_s);
                 }
@@ -644,7 +767,10 @@ pub fn compute_residue(
                 let deriv_lim = limit(ctx, deriv, var, z0, LimitDir::Both)
                     .map_err(|_| SceneError::Domain("residue limit failed".to_owned()))?;
                 let fact: u64 = (1..=u64::from(m - 1)).product();
-                let fact_id = ctx.arena.int(Integer::from(fact)).unwrap();
+                let fact_id = ctx
+                    .arena
+                    .int(Integer::from(fact))
+                    .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
                 return expr_div(ctx, deriv_lim, fact_id);
             }
         }
@@ -653,6 +779,53 @@ pub fn compute_residue(
     Err(SceneError::Domain(
         "could not determine finite pole order (m <= 6) for residue".to_owned(),
     ))
+}
+
+fn rewrite_tan_cot(arena: &mut Arena, id: ExprId) -> Result<ExprId, SceneError> {
+    let ar = |_| SceneError::Domain("arena budget exceeded".to_owned());
+    match arena.get(id).clone() {
+        Node::Add(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs {
+                out.push(rewrite_tan_cot(arena, x)?);
+            }
+            arena.add(out).map_err(ar)
+        }
+        Node::Mul(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs {
+                out.push(rewrite_tan_cot(arena, x)?);
+            }
+            arena.mul(out).map_err(ar)
+        }
+        Node::Pow(b, e) => {
+            let nb = rewrite_tan_cot(arena, b)?;
+            let ne = rewrite_tan_cot(arena, e)?;
+            arena.pow(nb, ne).map_err(ar)
+        }
+        Node::Apply(Func::Builtin(BuiltinFn::Tan), args) if args.len() == 1 => {
+            let u = rewrite_tan_cot(arena, args[0])?;
+            let s = arena.apply_builtin(BuiltinFn::Sin, vec![u]).map_err(ar)?;
+            let c = arena.apply_builtin(BuiltinFn::Cos, vec![u]).map_err(ar)?;
+            arena.div(s, c).map_err(ar)
+        }
+        Node::Apply(Func::Builtin(BuiltinFn::Cot), args) if args.len() == 1 => {
+            let u = rewrite_tan_cot(arena, args[0])?;
+            let c = arena.apply_builtin(BuiltinFn::Cos, vec![u]).map_err(ar)?;
+            let s = arena.apply_builtin(BuiltinFn::Sin, vec![u]).map_err(ar)?;
+            arena.div(c, s).map_err(ar)
+        }
+        Node::Apply(f, args) => {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                out.push(rewrite_tan_cot(arena, a)?);
+            }
+            arena
+                .intern(Node::Apply(f, out.into_boxed_slice()))
+                .map_err(ar)
+        }
+        _ => Ok(id),
+    }
 }
 
 fn split_fraction(arena: &mut Arena, expr: ExprId) -> Option<(ExprId, ExprId)> {
@@ -704,12 +877,35 @@ fn is_zero_node(arena: &Arena, id: ExprId) -> bool {
 fn is_inf_or_undef(arena: &Arena, id: ExprId) -> bool {
     match arena.get(id) {
         Node::Constant(Constant::Infinity | Constant::Undefined) => true,
-        Node::Mul(xs) => xs.iter().any(|&x| {
-            matches!(
-                arena.get(x),
-                Node::Constant(Constant::Infinity | Constant::Undefined)
-            )
-        }),
+        Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => {
+            xs.iter().any(|&x| is_inf_or_undef(arena, x))
+        }
+        Node::Pow(a, b) => is_inf_or_undef(arena, *a) || is_inf_or_undef(arena, *b),
+        _ => false,
+    }
+}
+
+/// Detects unevaluated pole expressions like `cot(0)` or `tan(pi/2)` or `0^(-k)` inside a
+/// substituted numerator so the simple-pole fast path never treats a double pole as simple!
+fn has_unreduced_pole(arena: &Arena, id: ExprId) -> bool {
+    match arena.get(id) {
+        Node::Apply(Func::Builtin(BuiltinFn::Cot), args) if args.len() == 1 => {
+            is_zero_node(arena, args[0]) || has_unreduced_pole(arena, args[0])
+        }
+        Node::Apply(Func::Builtin(BuiltinFn::Tan), args) if args.len() == 1 => {
+            let is_half_pi = matches!(arena.get(args[0]), Node::Mul(xs) if xs.len() == 2
+                && xs.iter().any(|&x| matches!(arena.get(x), Node::Constant(Constant::Pi)))
+                && xs.iter().any(|&x| matches!(arena.get(x), Node::Rational(r) if r.denom() == 2i64)));
+            is_half_pi || has_unreduced_pole(arena, args[0])
+        }
+        Node::Pow(b, e) => {
+            let zero_neg = is_zero_node(arena, *b)
+                && matches!(arena.get(*e), Node::Integer(k) if k.is_negative());
+            zero_neg || has_unreduced_pole(arena, *b) || has_unreduced_pole(arena, *e)
+        }
+        Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => {
+            xs.iter().any(|&x| has_unreduced_pole(arena, x))
+        }
         _ => false,
     }
 }
@@ -756,9 +952,18 @@ pub fn eval_scene_calls(ctx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId
                 let r = extract_vec3(ctx.arena, args[0])?;
                 let var = extract_sym(ctx.arena, args[1])?;
                 let res = compute_frenet(ctx, r, var)?;
-                let t_vec = ctx.arena.matrix(1, 3, res.tangent.to_vec()).unwrap();
-                let n_vec = ctx.arena.matrix(1, 3, res.normal.to_vec()).unwrap();
-                let b_vec = ctx.arena.matrix(1, 3, res.binormal.to_vec()).unwrap();
+                let t_vec = ctx
+                    .arena
+                    .matrix(1, 3, res.tangent.to_vec())
+                    .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+                let n_vec = ctx
+                    .arena
+                    .matrix(1, 3, res.normal.to_vec())
+                    .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+                let b_vec = ctx
+                    .arena
+                    .matrix(1, 3, res.binormal.to_vec())
+                    .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
                 ctx.arena
                     .apply_builtin(
                         BuiltinFn::List,
@@ -779,11 +984,11 @@ pub fn eval_scene_calls(ctx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId
                 let ff1 = ctx
                     .arena
                     .matrix(1, 3, vec![res.e_form, res.f_form, res.g_form])
-                    .unwrap();
+                    .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
                 let ff2 = ctx
                     .arena
                     .matrix(1, 3, vec![res.l_form, res.m_form, res.n_form])
-                    .unwrap();
+                    .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
                 ctx.arena
                     .apply_builtin(BuiltinFn::List, vec![res.gaussian_k, res.mean_h, ff1, ff2])
                     .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))
@@ -801,13 +1006,29 @@ pub fn eval_scene_calls(ctx: &mut RewriteCtx<'_>, expr: ExprId) -> Result<ExprId
                 let e = extract_rat(ctx.arena, args[4])?;
                 let f = extract_rat(ctx.arena, args[5])?;
                 let cls = conic_classify(&a, &b, &c, &d, &e, &f);
-                let kind_id = ctx.arena.str_lit(cls.kind).unwrap();
-                let disc_id = ctx.arena.rat(cls.discriminant).unwrap();
+                let kind_id = ctx
+                    .arena
+                    .str_lit(cls.kind)
+                    .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+                let disc_id = ctx
+                    .arena
+                    .rat(cls.discriminant)
+                    .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
                 let mut out = vec![kind_id, disc_id];
                 if let Some((h, k)) = cls.center {
-                    let h_id = ctx.arena.rat(h).unwrap();
-                    let k_id = ctx.arena.rat(k).unwrap();
-                    out.push(ctx.arena.matrix(1, 2, vec![h_id, k_id]).unwrap());
+                    let h_id = ctx
+                        .arena
+                        .rat(h)
+                        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+                    let k_id = ctx
+                        .arena
+                        .rat(k)
+                        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+                    let center_mat = ctx
+                        .arena
+                        .matrix(1, 2, vec![h_id, k_id])
+                        .map_err(|_| SceneError::Domain("arena budget exceeded".to_owned()))?;
+                    out.push(center_mat);
                 }
                 ctx.arena
                     .apply_builtin(BuiltinFn::List, out)

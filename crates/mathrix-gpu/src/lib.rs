@@ -131,4 +131,49 @@ mod tests {
             disk.estimate
         );
     }
+
+    #[test]
+    fn adversarial_gpu_gemm_overflow_nan_mismatch_and_complex_smith_div() {
+        // 1. Dimension mismatch on B MUST report B's expected/actual sizes (not A's!).
+        let err = df64_gemm_verified(&[1.0, 2.0], &[1.0], 1, 2, 2, 1e-9).unwrap_err();
+        assert_eq!(
+            err,
+            GpuError::DimensionMismatch {
+                expected: 4,
+                actual: 1
+            }
+        );
+
+        // 2. Large-magnitude values (`1e25`, beyond f32 Dekker split range) MUST fall back to exact f64!
+        let big = df64_gemm_verified(
+            &[1e25, 0.0, 0.0, 1e25],
+            &[2.0, 0.0, 0.0, 3.0],
+            2,
+            2,
+            2,
+            1e-9,
+        )
+        .unwrap();
+        assert!(big.fallback_triggered);
+        assert_eq!(big.backend, ComputeBackend::CpuF64Fallback);
+        assert!((big.data[0] - 2e25).abs() / 2e25 < 1e-12);
+        assert!((big.data[3] - 3e25).abs() / 3e25 < 1e-12);
+
+        // 3. NaN input MUST NOT silently pass Freivalds!
+        let nan_rep = df64_gemm_verified(&[f64::NAN], &[1.0], 1, 1, 1, 1e-9).unwrap();
+        assert!(nan_rep.fallback_triggered);
+        assert!(nan_rep.freivalds_residual.is_infinite());
+
+        // 4. Smith's overflow-safe complex division: `(1e200 + 1e200i) / (1e200 + 1e200i) == 1 + 0i`!
+        let z = Complex64::new(1e200, 1e200);
+        let q = z.c_div(z);
+        assert!(q.is_finite() && (q.re - 1.0).abs() < 1e-12 && q.im.abs() < 1e-12);
+
+        // 5. `0^(-1.5)` MUST be infinite (pole), NOT `0`, and NaN renders distinct gray from white pole!
+        let pole = Complex64::new(0.0, 0.0).pow(Complex64::new(-1.5, 0.0));
+        assert!(!pole.is_finite() && !pole.re.is_nan());
+        let pole_px = complex_to_rgba(pole, true);
+        let nan_px = complex_to_rgba(Complex64::new(f64::NAN, 0.0), true);
+        assert_ne!(pole_px, nan_px);
+    }
 }

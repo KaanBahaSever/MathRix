@@ -1160,4 +1160,155 @@ mod tests {
                 .unwrap_or_else(|e| panic!("failed writing {}: {e}", dest.display()));
         }
     }
+
+    #[test]
+    fn audit_surface_obj_supports_z_eq_extra_funcs_and_sanitizes_newlines() {
+        let cfg = SurfaceGridConfig {
+            nx: 6,
+            ny: 6,
+            ..SurfaceGridConfig::default()
+        };
+        let obj_eq = export_surface_obj("z = x^2 - y^2", &cfg).expect("z = f(x,y) form");
+        assert!(obj_eq.contains("\nv ") && obj_eq.contains("\nf "));
+
+        let obj_log_cot = export_surface_obj("log(2, x^2 + y^2 + 2) + floor(x)", &cfg)
+            .expect("log_base and floor in 3D surface");
+        assert!(obj_log_cot.contains("\nv ") && obj_log_cot.contains("\nf "));
+
+        // Newlines inside the expression must never split out of the `# z = ...` comment line.
+        let obj_nl = export_surface_obj("x^2 +\n y^2", &cfg).expect("multiline expr");
+        let header_lines: Vec<&str> = obj_nl.lines().take(3).collect();
+        assert!(header_lines[0].starts_with("# "));
+        assert!(header_lines[1].starts_with("# z = "));
+        assert_eq!(header_lines[2], "o mathrix_surface");
+    }
+
+    #[test]
+    fn audit_import_mathrixz_validates_schema_and_sanitizes_untrusted_caches() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let gzip = |s: &str| {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(s.as_bytes()).unwrap();
+            enc.finish().unwrap()
+        };
+
+        // Invalid format discriminator must be rejected.
+        let bad_fmt = gzip(r#"{"format":"evil-doc","format_version":"1.0","cells":[]}"#);
+        assert!(import_mathrixz(&bad_fmt).is_err());
+
+        // Malformed format_version must be rejected.
+        let bad_ver =
+            gzip(r#"{"format":"mathrix-worksheet","format_version":"not-semver","cells":[]}"#);
+        assert!(import_mathrixz(&bad_ver).is_err());
+
+        // Forged cache with mismatched input_hash must be stripped, while valid hashed cache survives.
+        let mut doc = WorksheetDoc {
+            title: "Cache Audit".to_owned(),
+            ..WorksheetDoc::default()
+        };
+        doc.cells.push(WorksheetCellDto {
+            id: "c_forged".to_owned(),
+            kind: CellKindDto::Math,
+            input_code: "2 + 2".to_owned(),
+            cache: Some(CellCacheDto {
+                build_id: "b1".to_owned(),
+                input_hash: "fnv1a64:0000000000000000".to_owned(),
+                exact_code: Some("5".to_owned()),
+                ..CellCacheDto::default()
+            }),
+            ..WorksheetCellDto::default()
+        });
+        doc.cells.push(WorksheetCellDto {
+            id: "c_valid".to_owned(),
+            kind: CellKindDto::Math,
+            input_code: "3 + 3".to_owned(),
+            cache: Some(CellCacheDto {
+                build_id: "b1".to_owned(),
+                input_hash: mathrix_proto::hash_cell_input("3 + 3"),
+                exact_code: Some("6".to_owned()),
+                ..CellCacheDto::default()
+            }),
+            ..WorksheetCellDto::default()
+        });
+        let bytes = export_mathrixz(&doc).unwrap();
+        let restored = import_mathrixz(&bytes).unwrap();
+        assert!(
+            restored.cells[0].cache.is_none(),
+            "forged cache must be stripped on .mathrixz import"
+        );
+        assert_eq!(
+            restored.cells[1]
+                .cache
+                .as_ref()
+                .and_then(|c| c.exact_code.as_deref()),
+            Some("6")
+        );
+    }
+
+    #[test]
+    fn audit_worksheet_png_and_pdf_render_notes_scale_wide_math_and_support_tall_sheets() {
+        let mut note_only = WorksheetDoc {
+            title: "Note Only".to_owned(),
+            ..WorksheetDoc::default()
+        };
+        note_only.cells.push(WorksheetCellDto {
+            id: "n1".to_owned(),
+            kind: CellKindDto::Note,
+            note_markdown: Some(
+                "Theorem: For every real x, x^2 + 1 is strictly positive and never vanishes on R."
+                    .to_owned(),
+            ),
+            ..WorksheetCellDto::default()
+        });
+        let empty = WorksheetDoc::default();
+        let png_note = export_worksheet_png(&note_only).unwrap();
+        let png_empty = export_worksheet_png(&empty).unwrap();
+        assert_ne!(
+            png_note, png_empty,
+            "Note cells must render in worksheet PNG"
+        );
+
+        let pdf_note = export_worksheet_pdf(&note_only).unwrap();
+        let pdf_empty = export_worksheet_pdf(&empty).unwrap();
+        assert!(pdf_note.starts_with(b"%PDF-1.4\n"));
+        assert_ne!(
+            pdf_note, pdf_empty,
+            "Note cells must render in worksheet PDF"
+        );
+
+        // Wide expression + tall multi-cell sheet must succeed cleanly without clamping at 4096 px height.
+        let mut tall = WorksheetDoc {
+            title: "Tall Sheet".to_owned(),
+            ..WorksheetDoc::default()
+        };
+        tall.cells.push(WorksheetCellDto {
+            id: "wide".to_owned(),
+            kind: CellKindDto::Math,
+            input_code:
+                "a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7 + a_8 + a_9 + a_10 + a_11 + a_12 + a_13 + a_14 + a_15"
+                    .to_owned(),
+            ..WorksheetCellDto::default()
+        });
+        for i in 0..85 {
+            tall.cells.push(WorksheetCellDto {
+                id: format!("c{i}"),
+                kind: CellKindDto::Math,
+                input_code: format!("(x + {i})^2 / (x^2 + 1)"),
+                ..WorksheetCellDto::default()
+            });
+        }
+        let tall_png = export_worksheet_png(&tall).unwrap();
+        // PNG IHDR chunk starts at byte 16: width (u32 BE), height (u32 BE).
+        let px_h = u32::from_be_bytes([tall_png[20], tall_png[21], tall_png[22], tall_png[23]]);
+        assert!(
+            px_h > 4096 && px_h <= 8192,
+            "tall worksheet PNG height should exceed old 4096px cap, got {px_h}"
+        );
+        let tall_pdf = export_worksheet_pdf(&tall).unwrap();
+        assert!(tall_pdf.starts_with(b"%PDF-1.4\n"));
+        assert!(tall_pdf.windows(b"%%EOF".len()).any(|w| w == b"%%EOF"));
+    }
 }

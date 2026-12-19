@@ -11,11 +11,12 @@
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use mathrix_ir::{AngleMode, CancelToken, DomainMode, EvalContext};
 use mathrix_lean::{LeanVerdict, emit_lean4_from_claim, verify_lean4_source};
-use mathrix_num::Rational;
+use mathrix_num::{Integer, Rational};
 use mathrix_proof::{Verdict, decide, proof_check};
 use mathrix_proto::{
     AngleDto, DomainDto, ErrorDto, ErrorKind, EvalOpts, ExternalEnvelope, GoalDto,
@@ -37,6 +38,42 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 const LINE_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+const MAX_PROOF_CLAIM_BYTES: usize = 4096;
+const MAX_PROOF_STEPS: usize = 64;
+const MAX_MEASURE_SET_BYTES: usize = 4096;
+const MAX_UNITS_VALUE_BYTES: usize = 2048;
+
+enum BoundedExecError {
+    Timeout,
+    Panicked,
+    SpawnFailed(String),
+}
+
+fn run_bounded_with_cancel<T, F>(timeout: Duration, f: F) -> Result<T, BoundedExecError>
+where
+    T: Send + 'static,
+    F: FnOnce(CancelToken) -> T + Send + 'static,
+{
+    let cancel = CancelToken::new();
+    let worker_cancel = cancel.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("mathrix-mcp-bound".to_owned())
+        .spawn(move || {
+            let out = f(worker_cancel);
+            let _ = tx.send(out);
+        })
+        .map_err(|e| BoundedExecError::SpawnFailed(e.to_string()))?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(val) => Ok(val),
+        Err(RecvTimeoutError::Timeout) => {
+            cancel.cancel();
+            Err(BoundedExecError::Timeout)
+        }
+        Err(RecvTimeoutError::Disconnected) => Err(BoundedExecError::Panicked),
+    }
+}
 
 /// Optional Live GPUI IPC client configuration passed via CLI flags or environment variables.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -301,8 +338,8 @@ impl McpServer {
             "mathrix_live_canvas" => self.tool_live_canvas(&args),
             "mathrix_units" => tool_units(&args),
             "mathrix_numeric" => self.tool_numeric(&args),
-            "mathrix_decide" => tool_decide(&args),
-            "mathrix_measure" => tool_measure(&args),
+            "mathrix_decide" => tool_decide(&args, self.config.limits.timeout),
+            "mathrix_measure" => tool_measure(&args, self.config.limits.timeout),
             unknown => (
                 json!({
                     "schema_version": mathrix_proto::SCHEMA_VERSION,
@@ -535,7 +572,7 @@ impl McpServer {
         };
         let kind = args.get("kind").and_then(Value::as_str).unwrap_or("equiv");
         match kind {
-            "proof" => return tool_verify_proof(args, &opts),
+            "proof" => return tool_verify_proof(args, &opts, self.config.limits.timeout),
             "lean" => return tool_verify_lean(args),
             "equiv" => {}
             other => {
@@ -632,13 +669,21 @@ impl McpServer {
                 let target_sid = sid.unwrap_or("default");
                 let Some(name) = args.get("name").and_then(Value::as_str) else {
                     return (
-                        json!({ "ok": false, "error": { "kind": "syntax", "message": "define requires `name`" } }),
+                        json!({
+                            "schema_version": mathrix_proto::SCHEMA_VERSION,
+                            "ok": false,
+                            "error": { "kind": "syntax", "message": "define requires `name`" }
+                        }),
                         true,
                     );
                 };
                 let Some(expr) = args.get("expr").and_then(Value::as_str) else {
                     return (
-                        json!({ "ok": false, "error": { "kind": "syntax", "message": "define requires `expr`" } }),
+                        json!({
+                            "schema_version": mathrix_proto::SCHEMA_VERSION,
+                            "ok": false,
+                            "error": { "kind": "syntax", "message": "define requires `expr`" }
+                        }),
                         true,
                     );
                 };
@@ -668,7 +713,11 @@ impl McpServer {
                 let target_sid = sid.unwrap_or("default");
                 let Some(name) = args.get("name").and_then(Value::as_str) else {
                     return (
-                        json!({ "ok": false, "error": { "kind": "syntax", "message": "undefine requires `name`" } }),
+                        json!({
+                            "schema_version": mathrix_proto::SCHEMA_VERSION,
+                            "ok": false,
+                            "error": { "kind": "syntax", "message": "undefine requires `name`" }
+                        }),
                         true,
                     );
                 };
@@ -698,7 +747,11 @@ impl McpServer {
                 let target_sid = sid.unwrap_or("default");
                 let Some(assumption) = args.get("assumption").and_then(Value::as_str) else {
                     return (
-                        json!({ "ok": false, "error": { "kind": "syntax", "message": "assume requires `assumption`" } }),
+                        json!({
+                            "schema_version": mathrix_proto::SCHEMA_VERSION,
+                            "ok": false,
+                            "error": { "kind": "syntax", "message": "assume requires `assumption`" }
+                        }),
                         true,
                     );
                 };
@@ -868,7 +921,12 @@ impl McpServer {
     fn tool_live_canvas(&self, args: &Value) -> (Value, bool) {
         let Some(action_str) = args.get("action").and_then(Value::as_str) else {
             return (
-                json!({ "ok": false, "applied": false, "error": "missing `action`" }),
+                json!({
+                    "schema_version": mathrix_proto::SCHEMA_VERSION,
+                    "ok": false,
+                    "applied": false,
+                    "error": "missing `action`"
+                }),
                 true,
             );
         };
@@ -878,6 +936,7 @@ impl McpServer {
         if args.get("endpoint").is_some() {
             return (
                 json!({
+                    "schema_version": mathrix_proto::SCHEMA_VERSION,
                     "ok": false,
                     "applied": false,
                     "permission_denied_reason": "overriding Live IPC `endpoint` via MCP tool arguments is forbidden; configure --live-pipe or MATHRIX_LIVE_PIPE when starting `mathrix mcp`."
@@ -889,6 +948,7 @@ impl McpServer {
         let Some(endpoint) = self.config.live.endpoint.clone() else {
             return (
                 json!({
+                    "schema_version": mathrix_proto::SCHEMA_VERSION,
                     "ok": false,
                     "applied": false,
                     "permission_denied_reason": "Live AI IPC endpoint is not configured; opt in from MathRix (Ctrl+K -> Enable Live AI Connection) and supply --live-pipe and --live-token."
@@ -913,13 +973,23 @@ impl McpServer {
             "append_cell" => {
                 let Some(input_code) = args.get("input_code").and_then(Value::as_str) else {
                     return (
-                        json!({ "ok": false, "applied": false, "error": "append_cell requires `input_code`" }),
+                        json!({
+                            "schema_version": mathrix_proto::SCHEMA_VERSION,
+                            "ok": false,
+                            "applied": false,
+                            "error": "append_cell requires `input_code`"
+                        }),
                         true,
                     );
                 };
                 if input_code.trim().is_empty() {
                     return (
-                        json!({ "ok": false, "applied": false, "error": "append_cell `input_code` must be non-empty" }),
+                        json!({
+                            "schema_version": mathrix_proto::SCHEMA_VERSION,
+                            "ok": false,
+                            "applied": false,
+                            "error": "append_cell `input_code` must be non-empty"
+                        }),
                         true,
                     );
                 }
@@ -930,13 +1000,23 @@ impl McpServer {
             "render_plot_scene" => {
                 let Some(expr) = args.get("expr").and_then(Value::as_str) else {
                     return (
-                        json!({ "ok": false, "applied": false, "error": "render_plot_scene requires `expr`" }),
+                        json!({
+                            "schema_version": mathrix_proto::SCHEMA_VERSION,
+                            "ok": false,
+                            "applied": false,
+                            "error": "render_plot_scene requires `expr`"
+                        }),
                         true,
                     );
                 };
                 if expr.trim().is_empty() {
                     return (
-                        json!({ "ok": false, "applied": false, "error": "render_plot_scene `expr` must be non-empty" }),
+                        json!({
+                            "schema_version": mathrix_proto::SCHEMA_VERSION,
+                            "ok": false,
+                            "applied": false,
+                            "error": "render_plot_scene `expr` must be non-empty"
+                        }),
                         true,
                     );
                 }
@@ -955,6 +1035,7 @@ impl McpServer {
                         Some(other) => {
                             return (
                                 json!({
+                                    "schema_version": mathrix_proto::SCHEMA_VERSION,
                                     "ok": false,
                                     "applied": false,
                                     "error": format!("unsupported `scene_kind` `{other}`")
@@ -964,7 +1045,12 @@ impl McpServer {
                         }
                         None => {
                             return (
-                                json!({ "ok": false, "applied": false, "error": "`scene_kind` must be a string" }),
+                                json!({
+                                    "schema_version": mathrix_proto::SCHEMA_VERSION,
+                                    "ok": false,
+                                    "applied": false,
+                                    "error": "`scene_kind` must be a string"
+                                }),
                                 true,
                             );
                         }
@@ -976,13 +1062,22 @@ impl McpServer {
                     ..PlotConfigDto::default()
                 };
                 if let Err(msg) = parse_optional_plot_bounds(args, &mut cfg) {
-                    return (json!({ "ok": false, "applied": false, "error": msg }), true);
+                    return (
+                        json!({
+                            "schema_version": mathrix_proto::SCHEMA_VERSION,
+                            "ok": false,
+                            "applied": false,
+                            "error": msg
+                        }),
+                        true,
+                    );
                 }
                 LiveAction::RenderPlotScene { config: cfg }
             }
             other => {
                 return (
                     json!({
+                        "schema_version": mathrix_proto::SCHEMA_VERSION,
                         "ok": false,
                         "applied": false,
                         "error": format!("unsupported live_canvas action `{other}`")
@@ -1005,6 +1100,7 @@ impl McpServer {
             }
             Err(e) => (
                 json!({
+                    "schema_version": mathrix_proto::SCHEMA_VERSION,
                     "ok": false,
                     "applied": false,
                     "error": e.to_string()
@@ -1232,6 +1328,7 @@ fn tool_definitions() -> Value {
                     "equation": { "type": "string", "description": "Equation (e.g. 'x^2 - 4*x + 2 = 0') or bare expression treated as '= 0'." },
                     "equations": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 1 },
                     "var": { "type": "string", "default": "x" },
+                    "vars": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 1, "description": "Single-element variable array alias for `var`." },
                     "digits": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 20 },
                     "steps": { "type": "string", "enum": ["none", "student", "standard", "engineer"], "default": "none" },
                     "domain": { "type": "string", "enum": ["real", "complex"], "default": "real" },
@@ -1251,7 +1348,13 @@ fn tool_definitions() -> Value {
                     "lhs": { "type": "string" },
                     "rhs": { "type": "string" },
                     "claim": { "type": "string", "description": "Single-string claim ('lhs == rhs', inequality, or Lean claim)." },
-                    "steps": { "type": "array", "items": { "type": "string" }, "description": "Line-by-line proof steps when kind='proof'." },
+                    "steps": {
+                        "description": "Line-by-line proof steps array when kind='proof', or step verbosity enum when kind='equiv'.",
+                        "oneOf": [
+                            { "type": "array", "items": { "type": "string" } },
+                            { "type": "string", "enum": ["none", "student", "standard", "engineer"] }
+                        ]
+                    },
                     "source": { "type": "string", "description": "Raw Lean 4 source when kind='lean'." },
                     "name": { "type": "string", "description": "Optional theorem name when kind='lean'." },
                     "digits": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 20 },
@@ -1356,7 +1459,7 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn tool_verify_proof(args: &Value, opts: &EvalOpts) -> (Value, bool) {
+fn tool_verify_proof(args: &Value, opts: &EvalOpts, timeout: Duration) -> (Value, bool) {
     let Some(arr) = args.get("steps").and_then(Value::as_array) else {
         return envelope_error_value(
             "verify",
@@ -1366,6 +1469,15 @@ fn tool_verify_proof(args: &Value, opts: &EvalOpts) -> (Value, bool) {
             "verify with kind='proof' requires string array `steps`",
         );
     };
+    if arr.len() > MAX_PROOF_STEPS {
+        return envelope_error_value(
+            "verify",
+            opts.domain,
+            opts.angle,
+            ErrorKind::MemoryLimit,
+            "proof step count exceeds safety limit (max 64 steps)",
+        );
+    }
     let mut steps = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(s) = item.as_str() else {
@@ -1377,6 +1489,15 @@ fn tool_verify_proof(args: &Value, opts: &EvalOpts) -> (Value, bool) {
                 "every entry in `steps` must be a string",
             );
         };
+        if s.len() > MAX_PROOF_CLAIM_BYTES {
+            return envelope_error_value(
+                "verify",
+                opts.domain,
+                opts.angle,
+                ErrorKind::MemoryLimit,
+                "proof step exceeds maximum length (4096 bytes)",
+            );
+        }
         steps.push(s.to_owned());
     }
     let ctx = EvalContext {
@@ -1390,8 +1511,37 @@ fn tool_verify_proof(args: &Value, opts: &EvalOpts) -> (Value, bool) {
         },
         digits: opts.digits,
     };
-    let cancel = CancelToken::new();
-    let res = proof_check(&steps, ctx, &cancel);
+    let res =
+        match run_bounded_with_cancel(timeout, move |cancel| proof_check(&steps, ctx, &cancel)) {
+            Ok(r) => r,
+            Err(BoundedExecError::Timeout) => {
+                return envelope_error_value(
+                    "verify",
+                    opts.domain,
+                    opts.angle,
+                    ErrorKind::Timeout,
+                    "proof verification timed out",
+                );
+            }
+            Err(BoundedExecError::Panicked) => {
+                return envelope_error_value(
+                    "verify",
+                    opts.domain,
+                    opts.angle,
+                    ErrorKind::Internal,
+                    "proof verification aborted unexpectedly",
+                );
+            }
+            Err(BoundedExecError::SpawnFailed(msg)) => {
+                return envelope_error_value(
+                    "verify",
+                    opts.domain,
+                    opts.angle,
+                    ErrorKind::Internal,
+                    &format!("failed to schedule bounded proof verification: {msg}"),
+                );
+            }
+        };
     let (verdict_str, counterexample, reason) = match &res.verdict {
         Verdict::Proven { .. } => ("proven", None, None),
         Verdict::Refuted { counterexample, .. } => ("refuted", Some(counterexample.clone()), None),
@@ -1437,14 +1587,45 @@ fn tool_verify_lean(args: &Value) -> (Value, bool) {
         .and_then(Value::as_str)
         .unwrap_or("mathrix_claim");
     let source = if let Some(src) = args.get("source").and_then(Value::as_str) {
+        if let Err(err) = mathrix_lean::validate_lean4_source_safe(src) {
+            return envelope_error_value(
+                "verify",
+                DomainDto::Real,
+                AngleDto::Rad,
+                ErrorKind::Domain,
+                &err.to_string(),
+            );
+        }
         src.to_owned()
     } else if let Some(claim) = args.get("claim").and_then(Value::as_str) {
-        emit_lean4_from_claim(name, claim)
+        match emit_lean4_from_claim(name, claim) {
+            Ok(s) => s,
+            Err(err) => {
+                return envelope_error_value(
+                    "verify",
+                    DomainDto::Real,
+                    AngleDto::Rad,
+                    ErrorKind::Syntax,
+                    &err.to_string(),
+                );
+            }
+        }
     } else if let (Some(l), Some(r)) = (
         args.get("lhs").and_then(Value::as_str),
         args.get("rhs").and_then(Value::as_str),
     ) {
-        emit_lean4_from_claim(name, &format!("{l} = {r}"))
+        match emit_lean4_from_claim(name, &format!("{l} = {r}")) {
+            Ok(s) => s,
+            Err(err) => {
+                return envelope_error_value(
+                    "verify",
+                    DomainDto::Real,
+                    AngleDto::Rad,
+                    ErrorKind::Syntax,
+                    &err.to_string(),
+                );
+            }
+        }
     } else {
         return envelope_error_value(
             "verify",
@@ -1508,9 +1689,21 @@ fn tool_units(args: &Value) -> (Value, bool) {
             );
         }
     };
+    if val_str.len() > MAX_UNITS_VALUE_BYTES {
+        return envelope_error_value(
+            "units",
+            DomainDto::Real,
+            AngleDto::Rad,
+            ErrorKind::MemoryLimit,
+            "units `value` exceeds maximum length (2048 bytes)",
+        );
+    }
     let rat = if let Some((n, d)) = val_str.split_once('/') {
-        match (n.trim().parse::<i64>(), d.trim().parse::<i64>()) {
-            (Ok(nv), Ok(dv)) => match Rational::from_i64_pair(nv, dv) {
+        match (
+            Integer::parse_decimal(n.trim()),
+            Integer::parse_decimal(d.trim()),
+        ) {
+            (Ok(nv), Ok(dv)) => match Rational::new(nv, dv) {
                 Ok(q) => q,
                 Err(e) => {
                     return envelope_error_value(
@@ -1582,7 +1775,7 @@ fn tool_units(args: &Value) -> (Value, bool) {
     }
 }
 
-fn tool_decide(args: &Value) -> (Value, bool) {
+fn tool_decide(args: &Value, timeout: Duration) -> (Value, bool) {
     let Some(claim) = args.get("claim").and_then(Value::as_str) else {
         return envelope_error_value(
             "decide",
@@ -1592,6 +1785,15 @@ fn tool_decide(args: &Value) -> (Value, bool) {
             "mathrix_decide requires string `claim`",
         );
     };
+    if claim.len() > MAX_PROOF_CLAIM_BYTES {
+        return envelope_error_value(
+            "decide",
+            DomainDto::Real,
+            AngleDto::Rad,
+            ErrorKind::MemoryLimit,
+            "decide `claim` exceeds maximum length (4096 bytes)",
+        );
+    }
     let opts = match parse_eval_opts(args) {
         Ok(o) => o,
         Err(msg) => {
@@ -1615,8 +1817,38 @@ fn tool_decide(args: &Value) -> (Value, bool) {
         },
         digits: opts.digits,
     };
-    let cancel = CancelToken::new();
-    let v = decide(claim, ctx, &cancel);
+    let claim_owned = claim.to_owned();
+    let v = match run_bounded_with_cancel(timeout, move |cancel| decide(&claim_owned, ctx, &cancel))
+    {
+        Ok(verdict) => verdict,
+        Err(BoundedExecError::Timeout) => {
+            return envelope_error_value(
+                "decide",
+                opts.domain,
+                opts.angle,
+                ErrorKind::Timeout,
+                "decision procedure timed out",
+            );
+        }
+        Err(BoundedExecError::Panicked) => {
+            return envelope_error_value(
+                "decide",
+                opts.domain,
+                opts.angle,
+                ErrorKind::Internal,
+                "decision procedure aborted unexpectedly",
+            );
+        }
+        Err(BoundedExecError::SpawnFailed(msg)) => {
+            return envelope_error_value(
+                "decide",
+                opts.domain,
+                opts.angle,
+                ErrorKind::Internal,
+                &format!("failed to schedule bounded decision procedure: {msg}"),
+            );
+        }
+    };
     let payload = match v {
         Verdict::Proven {
             method,
@@ -1653,7 +1885,7 @@ fn tool_decide(args: &Value) -> (Value, bool) {
     (payload, false)
 }
 
-fn tool_measure(args: &Value) -> (Value, bool) {
+fn tool_measure(args: &Value, timeout: Duration) -> (Value, bool) {
     let Some(set_str) = args.get("set").and_then(Value::as_str) else {
         return envelope_error_value(
             "measure",
@@ -1663,9 +1895,21 @@ fn tool_measure(args: &Value) -> (Value, bool) {
             "mathrix_measure requires string `set`",
         );
     };
-    let set = match parse_real_set(set_str) {
-        Ok(s) => s,
-        Err(e) => {
+    if set_str.len() > MAX_MEASURE_SET_BYTES {
+        return envelope_error_value(
+            "measure",
+            DomainDto::Real,
+            AngleDto::Rad,
+            ErrorKind::MemoryLimit,
+            "measure `set` exceeds maximum length (4096 bytes)",
+        );
+    }
+    let set_owned = set_str.to_owned();
+    let cls = match run_bounded_with_cancel(timeout, move |_cancel| {
+        parse_real_set(&set_owned).map(|s| set_classify(&s))
+    }) {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
             return envelope_error_value(
                 "measure",
                 DomainDto::Real,
@@ -1674,8 +1918,34 @@ fn tool_measure(args: &Value) -> (Value, bool) {
                 &e.to_string(),
             );
         }
+        Err(BoundedExecError::Timeout) => {
+            return envelope_error_value(
+                "measure",
+                DomainDto::Real,
+                AngleDto::Rad,
+                ErrorKind::Timeout,
+                "set measure classification timed out",
+            );
+        }
+        Err(BoundedExecError::Panicked) => {
+            return envelope_error_value(
+                "measure",
+                DomainDto::Real,
+                AngleDto::Rad,
+                ErrorKind::Internal,
+                "set measure classification aborted unexpectedly",
+            );
+        }
+        Err(BoundedExecError::SpawnFailed(msg)) => {
+            return envelope_error_value(
+                "measure",
+                DomainDto::Real,
+                AngleDto::Rad,
+                ErrorKind::Internal,
+                &format!("failed to schedule bounded measure task: {msg}"),
+            );
+        }
     };
-    let cls = set_classify(&set);
     let (measure_exact, measure_decimal) = match &cls.measure {
         MeasureValue::Finite(q) => (q.to_string(), json!(q.to_f64_lossy())),
         MeasureValue::Infinite => ("inf".to_owned(), Value::Null),
@@ -1849,5 +2119,146 @@ mod tests {
         let r1: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(r0["error"]["code"], -32600);
         assert_eq!(r1["id"], 9);
+    }
+
+    #[test]
+    fn audit_mcp_bigint_units_schema_alignment_versioning_lean_guard_and_bounds() {
+        let mut srv = McpServer::new(McpConfig::default());
+
+        // 1. Arbitrary-precision rational > i64::MAX in mathrix_units must NOT overflow.
+        let big_u = srv
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"mathrix_units","arguments":{"value":"100000000000000000000/3","from":"km","to":"m"}}}"#,
+            )
+            .expect("big units response");
+        assert_eq!(big_u["result"]["isError"], false);
+        let big_body: Value =
+            serde_json::from_str(big_u["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(big_body["exact"], "100000000000000000000000/3");
+
+        // 2. tool_session & tool_live_canvas error envelopes must always include schema_version.
+        for call in [
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"mathrix_session","arguments":{"action":"define"}}}"#,
+            r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"mathrix_session","arguments":{"action":"define","name":"x"}}}"#,
+            r#"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"mathrix_session","arguments":{"action":"undefine"}}}"#,
+            r#"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"mathrix_session","arguments":{"action":"assume"}}}"#,
+            r#"{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"mathrix_live_canvas","arguments":{"action":"read_worksheet"}}}"#,
+            r#"{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"mathrix_live_canvas","arguments":{}}}"#,
+        ] {
+            let resp = srv.handle_raw_line(call).expect("error response");
+            assert_eq!(resp["result"]["isError"], true);
+            let body: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(
+                body["schema_version"],
+                mathrix_proto::SCHEMA_VERSION,
+                "missing schema_version on {call}: {body}"
+            );
+        }
+
+        // 3. Schema alignment: mathrix_solve advertises `vars`, mathrix_verify advertises `steps` + `steps_level`.
+        let list = srv
+            .handle_raw_line(r#"{"jsonrpc":"2.0","id":27,"method":"tools/list"}"#)
+            .expect("tools/list");
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let solve_tool = tools.iter().find(|t| t["name"] == "mathrix_solve").unwrap();
+        assert!(solve_tool["inputSchema"]["properties"]["vars"].is_object());
+        let verify_tool = tools
+            .iter()
+            .find(|t| t["name"] == "mathrix_verify")
+            .unwrap();
+        assert!(verify_tool["inputSchema"]["properties"]["steps"].is_object());
+        assert!(verify_tool["inputSchema"]["properties"]["steps_level"].is_object());
+
+        // 4. Lean RCE injection blocked in BOTH `claim` and `source`.
+        let lean_claim_inj = srv
+            .handle_raw_line(
+                &serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 28,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mathrix_verify",
+                        "arguments": {
+                            "kind": "lean",
+                            "claim": "2 = 2\n#eval IO.println \"pwn\""
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .expect("lean claim injection rejection");
+        assert_eq!(lean_claim_inj["result"]["isError"], true);
+
+        let lean_src_inj = srv
+            .handle_raw_line(
+                &serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 29,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mathrix_verify",
+                        "arguments": {
+                            "kind": "lean",
+                            "source": "#eval IO.Process.run { cmd := \"whoami\" }"
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .expect("lean source injection rejection");
+        assert_eq!(lean_src_inj["result"]["isError"], true);
+
+        // 5. Oversized decide/measure/proof payloads return resource_limit cleanly.
+        let huge_claim = "x + ".repeat(1500);
+        let decide_big = srv
+            .handle_raw_line(
+                &serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mathrix_decide",
+                        "arguments": { "claim": huge_claim }
+                    }
+                }))
+                .unwrap(),
+            )
+            .expect("decide oversize rejection");
+        assert_eq!(decide_big["result"]["isError"], true);
+
+        let measure_big = srv
+            .handle_raw_line(
+                &serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 31,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mathrix_measure",
+                        "arguments": { "set": "[0, 1] U ".repeat(600) }
+                    }
+                }))
+                .unwrap(),
+            )
+            .expect("measure oversize rejection");
+        assert_eq!(measure_big["result"]["isError"], true);
+
+        let many_steps: Vec<&str> = vec!["1 = 1"; 70];
+        let proof_big = srv
+            .handle_raw_line(
+                &serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 32,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mathrix_verify",
+                        "arguments": { "kind": "proof", "steps": many_steps }
+                    }
+                }))
+                .unwrap(),
+            )
+            .expect("proof oversize rejection");
+        assert_eq!(proof_big["result"]["isError"], true);
     }
 }

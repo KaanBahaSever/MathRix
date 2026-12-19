@@ -13,10 +13,13 @@
 mod emit;
 mod lsp;
 
-pub use emit::{emit_lean4_expr, emit_lean4_from_claim, emit_lean4_theorem};
+pub use emit::{
+    emit_lean4_expr, emit_lean4_from_claim, emit_lean4_theorem, validate_lean4_source_safe,
+};
 pub use lsp::{
-    LeanCheckReport, LeanDiagnostic, LeanLspClient, LeanStatus, LeanVerdict, probe_lean_binary,
-    read_lsp_message, verify_lean4_source, verify_lean4_with_command, write_lsp_message,
+    DEFAULT_LSP_TIMEOUT, LeanCheckReport, LeanDiagnostic, LeanLspClient, LeanStatus, LeanVerdict,
+    probe_lean_binary, read_lsp_message, verify_lean4_source, verify_lean4_with_command,
+    verify_lean4_with_command_timeout, write_lsp_message,
 };
 
 use mathrix_ir::{Arena, BuiltinFn, CancelToken, ExprId, Func, Interrupted, Node, SymbolTable};
@@ -25,10 +28,14 @@ use thiserror::Error;
 /// Errors raised by `mathrix-lean`.
 #[derive(Debug, Error)]
 pub enum LeanError {
+    #[error("invalid or unsafe Lean 4 claim: {0}")]
+    InvalidClaim(String),
     #[error("Lean backend unavailable: {0}")]
     Unavailable(String),
     #[error("Lean LSP protocol error: {0}")]
     Protocol(String),
+    #[error("Lean LSP verification timed out after {0} ms")]
+    Timeout(u64),
     #[error("Lean LSP I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("interrupted: {0}")]
@@ -95,7 +102,7 @@ pub fn eval_lean_calls(
                 "mathrix_claim".to_owned()
             };
             let src = match arena.get(args[0]) {
-                Node::Str(s) => emit_lean4_from_claim(&name, s),
+                Node::Str(s) => emit_lean4_from_claim(&name, s)?,
                 _ => emit_lean4_theorem(&name, arena, syms, args[0], None),
             };
             Ok(arena.str_lit(src.trim_end())?)
@@ -109,7 +116,7 @@ pub fn eval_lean_calls(
                 "mathrix_claim".to_owned()
             };
             let src = match arena.get(args[0]) {
-                Node::Str(s) => emit_lean4_from_claim(&name, s),
+                Node::Str(s) => emit_lean4_from_claim(&name, s)?,
                 _ => emit_lean4_theorem(&name, arena, syms, args[0], None),
             };
             let report = verify_lean4_source(&src);
@@ -153,15 +160,64 @@ mod tests {
 
     #[test]
     fn emits_valid_lean4_theorems_for_algebra_and_logic() {
-        let alg = emit_lean4_from_claim("sq_diff", "x^2 - 1 = (x - 1)*(x + 1)");
+        let alg = emit_lean4_from_claim("sq_diff", "x^2 - 1 = (x - 1)*(x + 1)").unwrap();
         assert!(alg.contains("theorem sq_diff (x : Int)"));
         assert!(alg.contains(":= by"));
+        // Nonlinear polynomial identity MUST use `ring`, NOT `omega`!
+        assert!(alg.contains("ring"), "expected ring tactic, got: {alg}");
 
-        let prop = emit_lean4_from_claim("imp_equiv", "(p -> q) <-> (!p | q)");
+        let prop = emit_lean4_from_claim("imp_equiv", "(p -> q) <-> (!p | q)").unwrap();
         assert!(prop.contains("theorem imp_equiv (p q : Prop)"));
         assert!(prop.contains("→"));
         assert!(prop.contains("↔"));
         assert!(prop.contains("tauto"));
+
+        // Rational (`0.5` and `1/2`) inside Real theorem MUST cast as `Real`, NOT `Rat`!
+        let real_dec = emit_lean4_from_claim("half_dec", "x + 0.5 = 0.5 + x").unwrap();
+        assert!(real_dec.contains("(x : Real)"));
+        assert!(
+            real_dec.contains(": Real)"),
+            "expected Real rational cast, got: {real_dec}"
+        );
+        assert!(
+            !real_dec.contains(": Rat)"),
+            "must not mix Rat in Real theorem: {real_dec}"
+        );
+
+        let real_frac = emit_lean4_from_claim("half_add", "x + 1/2 = 1/2 + x").unwrap();
+        assert!(real_frac.contains("(x : Real)"));
+        assert!(
+            !real_frac.contains(": Rat)"),
+            "must not mix Rat in Real theorem: {real_frac}"
+        );
+
+        // Postfix factorial `3! = 6` MUST NOT be mistaken for propositional NOT!
+        let fact_thm = emit_lean4_from_claim("fact3", "3! = 6").unwrap();
+        assert!(fact_thm.contains("decide") && !fact_thm.contains("tauto"));
+    }
+
+    #[test]
+    fn adversarial_lean4_blocks_injection_rce_and_unsound_keywords() {
+        for malicious in [
+            "theorem x : True := by trivial\n#eval IO.println \"pwn\"",
+            "1 = 1\n#eval IO.Process.spawn { cmd := \"calc\" }",
+            "1 = 2 := by sorry",
+            "axiom boom : False",
+            "x + 1 = 2; #check Nat",
+            "p -> q\naxiom bad : False",
+            "unsafe def x := 1",
+            "import Std",
+        ] {
+            let res = emit_lean4_from_claim("claim", malicious);
+            assert!(
+                matches!(res, Err(LeanError::InvalidClaim(_))),
+                "malicious Lean claim `{malicious}` MUST be rejected, got: {res:?}"
+            );
+        }
+
+        // Direct `verify_lean4_source` MUST ALSO block `#eval` / `sorry` / `axiom` / `IO`!
+        let rep = verify_lean4_source("#eval IO.println \"pwn\"");
+        assert!(matches!(rep.verdict, LeanVerdict::Refuted { .. }));
     }
 
     #[test]

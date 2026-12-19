@@ -4,15 +4,17 @@
 //! propositional, `RealSet`, or finite-structure decision procedures returns honest `Unknown`
 //! unless a concrete counterexample refutes it.
 
+use std::cmp::Ordering;
+
 use mathrix_calculus::{eval_diff_calls, eval_integrate_calls, eval_limit_calls};
 use mathrix_ir::{
-    Arena, Budget, CancelToken, Constant, EvalContext, ExprId, Node, RelOp, SymbolId, SymbolTable,
-    lower,
+    Arena, Budget, BuiltinFn, CancelToken, Constant, DomainMode, EvalContext, ExprId, Func, Node,
+    RelOp, SymbolId, SymbolTable, lower,
 };
 use mathrix_num::{Ball, Precision, Rational};
 use mathrix_rules::RewriteCtx;
 use mathrix_simplify::{SimplifyGoal, eval_ball_in_domain, simplify, substitute_symbols};
-use mathrix_steps::NoopSink;
+use mathrix_steps::{Assume, NoopSink};
 use mathrix_structures::{
     MeasureValue, RealSet, lebesgue_measure, parse_real_set, set_classify, tautology,
 };
@@ -75,17 +77,30 @@ fn looks_propositional(s: &str) -> bool {
     if s.contains("->")
         || s.contains("<->")
         || s.contains('&')
-        || s.contains('|')
         || s.contains('~')
+        || s.contains('∨')
+        || s.contains('∧')
+        || s.contains('¬')
+        || s.contains('→')
+        || s.contains('↔')
+        || s.contains('⊕')
     {
+        return true;
+    }
+    // `|` is propositional OR only when no algebraic comparison operator is present
+    // (so `|x| >= 0` or `|x - 1| = 2` routes to algebraic decision, not boolean logic!).
+    let has_cmp = s.contains('=') || s.contains('<') || s.contains('>');
+    if !has_cmp && s.contains('|') {
         return true;
     }
     // Check `!` as unary prefix (e.g. `!p` or `!(p)`), NOT factorial (`5!`) or `!=`.
     let bytes = s.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
         if b == b'!' {
+            let prev = i.checked_sub(1).and_then(|k| bytes.get(k)).copied();
             let next = bytes.get(i + 1).copied();
-            if matches!(next, Some(b'a'..=b'z' | b'A'..=b'Z' | b'(')) {
+            let is_postfix = matches!(prev, Some(b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b')'));
+            if !is_postfix && matches!(next, Some(b'a'..=b'z' | b'A'..=b'Z' | b'(')) {
                 return true;
             }
         }
@@ -117,15 +132,56 @@ type SetPred = (
     &'static str,
 );
 
+fn find_matching_call_close(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (idx, ch) in s[open..].char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn cmp_measure(a: &MeasureValue, b: &MeasureValue) -> Ordering {
+    match (a, b) {
+        (MeasureValue::Infinite, MeasureValue::Infinite) => Ordering::Equal,
+        (MeasureValue::Infinite, MeasureValue::Finite(_)) => Ordering::Greater,
+        (MeasureValue::Finite(_), MeasureValue::Infinite) => Ordering::Less,
+        (MeasureValue::Finite(x), MeasureValue::Finite(y)) => x.cmp(y),
+    }
+}
+
 fn try_decide_real_set_claim(raw: &str) -> Option<Verdict> {
-    // Check `measure(S) = val` or `lebesgue_measure(S) = val`.
+    // Check `measure(S) <op> val` or `lebesgue_measure(S) <op> val` with full relational ops.
     let low = raw.to_ascii_lowercase();
-    if (low.starts_with("measure(") || low.starts_with("lebesgue_measure("))
-        && let Some((lhs, rhs)) = raw.split_once("==").or_else(|| raw.split_once('='))
-    {
-        let open = lhs.find('(')?;
-        let close = lhs.rfind(')')?;
-        let set_src = lhs[open + 1..close].trim().trim_matches('"');
+    if low.starts_with("measure(") || low.starts_with("lebesgue_measure(") {
+        let open = raw.find('(')?;
+        let close = find_matching_call_close(raw, open)?;
+        let set_src = raw[open + 1..close].trim().trim_matches('"');
+        let rest = raw[close + 1..].trim();
+        let (op, op_str, rhs) = if let Some(r) = rest.strip_prefix("!=") {
+            (RelOp::Ne, "!=", r)
+        } else if let Some(r) = rest.strip_prefix("<=") {
+            (RelOp::Le, "<=", r)
+        } else if let Some(r) = rest.strip_prefix(">=") {
+            (RelOp::Ge, ">=", r)
+        } else if let Some(r) = rest.strip_prefix("==") {
+            (RelOp::Eq, "=", r)
+        } else if let Some(r) = rest.strip_prefix('<') {
+            (RelOp::Lt, "<", r)
+        } else if let Some(r) = rest.strip_prefix('>') {
+            (RelOp::Gt, ">", r)
+        } else {
+            let r = rest.strip_prefix('=')?;
+            (RelOp::Eq, "=", r)
+        };
         let set = match parse_real_set(set_src) {
             Ok(s) => s,
             Err(e) => {
@@ -145,15 +201,26 @@ fn try_decide_real_set_claim(raw: &str) -> Option<Verdict> {
         } else {
             MeasureValue::Finite(Rational::from_decimal_str(&rhs_clean).ok()?)
         };
-        return if actual == expected {
+        let ord = cmp_measure(&actual, &expected);
+        let holds = match op {
+            RelOp::Eq => ord == Ordering::Equal,
+            RelOp::Ne => ord != Ordering::Equal,
+            RelOp::Le => ord != Ordering::Greater,
+            RelOp::Lt => ord == Ordering::Less,
+            RelOp::Ge => ord != Ordering::Less,
+            RelOp::Gt => ord == Ordering::Greater,
+        };
+        return if holds {
             Some(Verdict::Proven {
                 method: "exact_lebesgue_measure".to_owned(),
-                certificate: Some(format!("m({set_src}) = {actual}")),
+                certificate: Some(format!(
+                    "m({set_src}) = {actual} satisfies {op_str} {expected}"
+                )),
             })
         } else {
             Some(Verdict::Refuted {
                 method: "exact_lebesgue_measure".to_owned(),
-                counterexample: format!("m({set_src}) = {actual} != {expected}"),
+                counterexample: format!("m({set_src}) = {actual} fails {op_str} {expected}"),
             })
         };
     }
@@ -263,6 +330,13 @@ pub(crate) fn decide_rel_expr(
 ) -> Verdict {
     let budget = Budget::default();
     let mut noop = NoopSink;
+
+    // Collect pre-simplification domain restrictions (e.g. `1/x`, `ln(x)`, `sqrt(x)`, `tan(x)`)
+    // BEFORE simplification can cancel holes like `x/x -> 1`, `1/x - 1/x -> 0`, `0*(1/x) -> 0`!
+    let mut restrictions = Vec::new();
+    collect_domain_restrictions(arena, lhs, ctx.domain, &mut restrictions);
+    collect_domain_restrictions(arena, rhs, ctx.domain, &mut restrictions);
+
     let diff_raw = match arena.sub(lhs, rhs) {
         Ok(d) => d,
         Err(e) => {
@@ -272,7 +346,7 @@ pub(crate) fn decide_rel_expr(
         }
     };
 
-    let diff_simp = {
+    let (diff_simp, simplify_assumptions) = {
         let mut rcx = RewriteCtx::new(arena, syms, &ctx, &budget, cancel, &mut noop);
         let c1 = match eval_diff_calls(&mut rcx, diff_raw) {
             Ok(v) => v,
@@ -306,11 +380,20 @@ pub(crate) fn decide_rel_expr(
                 };
             }
         };
-        match simplify(&mut rcx, auto, SimplifyGoal::Expand) {
+        let expanded = match simplify(&mut rcx, auto, SimplifyGoal::Expand) {
             Ok(v) => v,
             Err(_) => auto,
-        }
+        };
+        (expanded, rcx.assumptions().to_vec())
     };
+
+    for assume in simplify_assumptions {
+        restrictions.push(match assume {
+            Assume::NonZero(id) => DomainRestriction::NonZero(id),
+            Assume::NonNegative(id) => DomainRestriction::NonNegative(id),
+            Assume::Positive(id) => DomainRestriction::Positive(id),
+        });
+    }
 
     if contains_undefined(arena, diff_simp) {
         return Verdict::Unknown {
@@ -318,7 +401,7 @@ pub(crate) fn decide_rel_expr(
         };
     }
 
-    match op {
+    let raw_verdict = match op {
         RelOp::Eq => decide_zero_eq(arena, syms, diff_simp, ctx, cancel),
         RelOp::Ne => match decide_zero_eq(arena, syms, diff_simp, ctx, cancel) {
             Verdict::Proven { .. } => Verdict::Refuted {
@@ -366,7 +449,18 @@ pub(crate) fn decide_rel_expr(
             };
             decide_nonneg(arena, syms, neg_s, true, ctx, cancel)
         }
+    };
+
+    // Guard against domain-hole false positives: if the algebraic simplifier cancelled a
+    // singularity (e.g. `x/x = 1`, `1/x - 1/x = 0`, `0*(1/x) = 0`, `ln(x) - ln(x) = 0`),
+    // NEVER return unconditional `Proven`!
+    if matches!(raw_verdict, Verdict::Proven { .. }) {
+        if let Some(hole_verdict) = check_domain_restrictions(arena, syms, &restrictions, ctx) {
+            return hole_verdict;
+        }
     }
+
+    raw_verdict
 }
 
 fn decide_zero_eq(
@@ -385,6 +479,14 @@ fn decide_zero_eq(
 
     let mut free = collect_free_syms(arena, diff);
     free.sort_by(|a, b| syms.name(*a).cmp(syms.name(*b)));
+
+    // Complex-domain order guard: `ℂ` is not an ordered field, so inequalities involving
+    // free complex variables or the imaginary unit `i` can NEVER be globally Proven over `ℂ`.
+    if ctx.domain == DomainMode::Complex && (!free.is_empty() || contains_imaginary(arena, diff)) {
+        return Verdict::Unknown {
+            reason: "order inequalities are not globally valid over C".to_owned(),
+        };
+    }
 
     if free.is_empty() {
         let env: FxHashMap<SymbolId, Ball> = FxHashMap::default();
@@ -491,6 +593,14 @@ fn decide_nonneg(
 
     let mut free = collect_free_syms(arena, diff);
     free.sort_by(|a, b| syms.name(*a).cmp(syms.name(*b)));
+
+    // Complex-domain order guard: `ℂ` is not an ordered field, so inequalities involving
+    // free complex variables or the imaginary unit `i` can NEVER be globally Proven over `ℂ`.
+    if ctx.domain == DomainMode::Complex && (!free.is_empty() || contains_imaginary(arena, diff)) {
+        return Verdict::Unknown {
+            reason: "order inequalities are not globally valid over C".to_owned(),
+        };
+    }
 
     if free.is_empty() {
         let env: FxHashMap<SymbolId, Ball> = FxHashMap::default();
@@ -834,6 +944,396 @@ pub(crate) fn collect_free_syms(arena: &Arena, root: ExprId) -> Vec<SymbolId> {
         }
     }
     out.into_iter().collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DomainRestriction {
+    NonZero(ExprId),
+    Positive(ExprId),
+    NonNegative(ExprId),
+    UnitInterval(ExprId),
+    TanDomain(ExprId),
+    CotDomain(ExprId),
+}
+
+fn is_even_denom(r: &Rational) -> bool {
+    r.denom()
+        .to_string()
+        .as_bytes()
+        .last()
+        .is_some_and(|b| (b - b'0') % 2 == 0)
+}
+
+fn collect_domain_restrictions(
+    arena: &Arena,
+    root: ExprId,
+    domain: DomainMode,
+    out: &mut Vec<DomainRestriction>,
+) {
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match arena.get(id) {
+            Node::Pow(b, e) => {
+                match arena.get(*e) {
+                    Node::Integer(k) => {
+                        if k.is_negative() {
+                            out.push(DomainRestriction::NonZero(*b));
+                        }
+                    }
+                    Node::Rational(r) => {
+                        if domain == DomainMode::Real && is_even_denom(r) {
+                            if r.is_negative() {
+                                out.push(DomainRestriction::Positive(*b));
+                            } else {
+                                out.push(DomainRestriction::NonNegative(*b));
+                            }
+                        } else if r.is_negative() {
+                            out.push(DomainRestriction::NonZero(*b));
+                        }
+                    }
+                    _ => {
+                        // Symbolic or transcendental exponent: guard non-positive base unless constant > 0.
+                        let clearly_pos_const = matches!(
+                            arena.get(*b),
+                            Node::Integer(k) if k.is_positive()
+                        ) || matches!(
+                            arena.get(*b),
+                            Node::Rational(r) if r.is_positive()
+                        ) || matches!(
+                            arena.get(*b),
+                            Node::Constant(Constant::E | Constant::Pi)
+                        );
+                        if !clearly_pos_const {
+                            if domain == DomainMode::Real {
+                                out.push(DomainRestriction::Positive(*b));
+                            } else {
+                                out.push(DomainRestriction::NonZero(*b));
+                            }
+                        }
+                    }
+                }
+                stack.push(*b);
+                stack.push(*e);
+            }
+            Node::Apply(Func::Builtin(bf), args) => {
+                match bf {
+                    // Bound-variable calculus operators (e.g. `limit(sin(x)/x, x, 0)`) handle
+                    // removable singularities internally; do not extract their inner holes.
+                    BuiltinFn::Limit => continue,
+                    BuiltinFn::Ln | BuiltinFn::Log10 => {
+                        if let Some(&arg) = args.first() {
+                            if domain == DomainMode::Real {
+                                out.push(DomainRestriction::Positive(arg));
+                            } else {
+                                out.push(DomainRestriction::NonZero(arg));
+                            }
+                        }
+                    }
+                    BuiltinFn::LogBase => {
+                        if args.len() >= 2 {
+                            if domain == DomainMode::Real {
+                                out.push(DomainRestriction::Positive(args[0]));
+                                out.push(DomainRestriction::Positive(args[1]));
+                            } else {
+                                out.push(DomainRestriction::NonZero(args[0]));
+                                out.push(DomainRestriction::NonZero(args[1]));
+                            }
+                        }
+                    }
+                    BuiltinFn::Tan => {
+                        if let Some(&arg) = args.first() {
+                            out.push(DomainRestriction::TanDomain(arg));
+                        }
+                    }
+                    BuiltinFn::Cot => {
+                        if let Some(&arg) = args.first() {
+                            out.push(DomainRestriction::CotDomain(arg));
+                        }
+                    }
+                    BuiltinFn::Asin | BuiltinFn::Acos if domain == DomainMode::Real => {
+                        if let Some(&arg) = args.first() {
+                            out.push(DomainRestriction::UnitInterval(arg));
+                        }
+                    }
+                    _ => {}
+                }
+                stack.extend_from_slice(args);
+            }
+            Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => stack.extend_from_slice(xs),
+            Node::Matrix { entries, .. } => stack.extend_from_slice(entries),
+            Node::Rel(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Constant(_)
+            | Node::Str(_) => {}
+        }
+    }
+}
+
+fn restriction_expr(r: DomainRestriction) -> ExprId {
+    match r {
+        DomainRestriction::NonZero(e)
+        | DomainRestriction::Positive(e)
+        | DomainRestriction::NonNegative(e)
+        | DomainRestriction::UnitInterval(e)
+        | DomainRestriction::TanDomain(e)
+        | DomainRestriction::CotDomain(e) => e,
+    }
+}
+
+fn restriction_globally_safe(
+    arena: &Arena,
+    r: DomainRestriction,
+    ctx: EvalContext,
+) -> Option<bool> {
+    let expr = restriction_expr(r);
+    let free = collect_free_syms(arena, expr);
+    if free.is_empty() {
+        let env: FxHashMap<SymbolId, Ball> = FxHashMap::default();
+        let prec = Precision::clamped(256);
+        let ball = eval_ball_in_domain(arena, expr, &env, prec, ctx.domain)?;
+        if !ball.is_finite() {
+            return Some(false);
+        }
+        return match r {
+            DomainRestriction::NonZero(_) => {
+                if !ball.contains_zero() {
+                    Some(true)
+                } else if ball.is_exact_zero() {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            DomainRestriction::Positive(_) => {
+                if ball.is_strictly_positive() {
+                    Some(true)
+                } else if ball.is_strictly_negative() || ball.is_exact_zero() {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            DomainRestriction::NonNegative(_) => {
+                if ball.is_non_negative() {
+                    Some(true)
+                } else if ball.is_strictly_negative() {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            DomainRestriction::UnitInterval(_) => {
+                let dec = ball
+                    .to_decimal(14)?
+                    .to_canonical_string()
+                    .parse::<f64>()
+                    .ok()?;
+                if dec.abs() < 1.0 - 1e-12 {
+                    Some(true)
+                } else if dec.abs() > 1.0 + 1e-12 {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            DomainRestriction::TanDomain(_) => {
+                let dec = ball
+                    .to_decimal(14)?
+                    .to_canonical_string()
+                    .parse::<f64>()
+                    .ok()?;
+                if dec.cos().abs() > 1e-9 {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            DomainRestriction::CotDomain(_) => {
+                let dec = ball
+                    .to_decimal(14)?
+                    .to_canonical_string()
+                    .parse::<f64>()
+                    .ok()?;
+                if dec.sin().abs() > 1e-9 {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+        };
+    }
+
+    // Univariate polynomial positivity/non-negativity guarantees e.g. `1/(x^2 + 1)` has no real pole!
+    if ctx.domain == DomainMode::Real && free.len() == 1 {
+        let var = free[0];
+        if let Some(coeffs) = extract_univariate_rat_poly(arena, expr, var) {
+            match r {
+                DomainRestriction::NonZero(_) => {
+                    if matches!(
+                        decide_univariate_poly("x", &coeffs, true),
+                        Some(Verdict::Proven { .. })
+                    ) {
+                        return Some(true);
+                    }
+                    let neg_coeffs: Vec<Rational> = coeffs.iter().map(|c| -c.clone()).collect();
+                    if matches!(
+                        decide_univariate_poly("x", &neg_coeffs, true),
+                        Some(Verdict::Proven { .. })
+                    ) {
+                        return Some(true);
+                    }
+                }
+                DomainRestriction::Positive(_) => {
+                    if matches!(
+                        decide_univariate_poly("x", &coeffs, true),
+                        Some(Verdict::Proven { .. })
+                    ) {
+                        return Some(true);
+                    }
+                }
+                DomainRestriction::NonNegative(_) => {
+                    if matches!(
+                        decide_univariate_poly("x", &coeffs, false),
+                        Some(Verdict::Proven { .. })
+                    ) {
+                        return Some(true);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn check_domain_restrictions(
+    arena: &Arena,
+    syms: &SymbolTable,
+    restrictions: &[DomainRestriction],
+    ctx: EvalContext,
+) -> Option<Verdict> {
+    let mut unresolved = Vec::new();
+    for &r in restrictions {
+        match restriction_globally_safe(arena, r, ctx) {
+            Some(true) => {}
+            Some(false) => {
+                return Some(Verdict::Refuted {
+                    method: "domain_hole".to_owned(),
+                    counterexample: "constant subexpression violates its domain restriction"
+                        .to_owned(),
+                });
+            }
+            None => unresolved.push(r),
+        }
+    }
+
+    if unresolved.is_empty() {
+        return None;
+    }
+
+    // Probe candidate points (prioritizing `0, -1, 1, -2, 2`) to find a concrete domain-hole witness!
+    let hole_probes: &[(i64, i64)] = &[
+        (0, 1),
+        (-1, 1),
+        (1, 1),
+        (-2, 1),
+        (2, 1),
+        (1, 2),
+        (-1, 2),
+        (3, 1),
+        (-3, 1),
+    ];
+    let prec = Precision::clamped(128);
+    for &r in &unresolved {
+        let expr = restriction_expr(r);
+        let mut free = collect_free_syms(arena, expr);
+        free.sort_by(|a, b| syms.name(*a).cmp(syms.name(*b)));
+        if free.is_empty() {
+            continue;
+        }
+        for (p_idx, _) in hole_probes.iter().enumerate() {
+            let mut env: FxHashMap<SymbolId, Ball> = FxHashMap::default();
+            let mut assigns = Vec::with_capacity(free.len());
+            for (v_idx, &sym) in free.iter().enumerate() {
+                let (n, d) = hole_probes[(p_idx + v_idx * 2) % hole_probes.len()];
+                let q = Rational::from_i64_pair(n, d).expect("non-zero denom");
+                env.insert(sym, Ball::from_rational(&q, prec));
+                assigns.push((sym, q));
+            }
+            let Some(ball) = eval_ball_in_domain(arena, expr, &env, prec, ctx.domain) else {
+                continue;
+            };
+            if !ball.is_finite() {
+                continue;
+            }
+            let violated = match r {
+                DomainRestriction::NonZero(_) => ball.is_exact_zero(),
+                DomainRestriction::Positive(_) => {
+                    ball.is_exact_zero() || ball.is_strictly_negative()
+                }
+                DomainRestriction::NonNegative(_) => ball.is_strictly_negative(),
+                DomainRestriction::UnitInterval(_) => ball
+                    .to_decimal(12)
+                    .and_then(|d| d.to_canonical_string().parse::<f64>().ok())
+                    .is_some_and(|v| v.abs() > 1.0 + 1e-9),
+                DomainRestriction::TanDomain(_) => ball
+                    .to_decimal(12)
+                    .and_then(|d| d.to_canonical_string().parse::<f64>().ok())
+                    .is_some_and(|v| v.cos().abs() < 1e-12),
+                DomainRestriction::CotDomain(_) => ball
+                    .to_decimal(12)
+                    .and_then(|d| d.to_canonical_string().parse::<f64>().ok())
+                    .is_some_and(|v| v.sin().abs() < 1e-12),
+            };
+            if violated {
+                return Some(Verdict::Refuted {
+                    method: "domain_hole".to_owned(),
+                    counterexample: format!(
+                        "{} (expression undefined at domain singularity)",
+                        format_assigns(syms, &assigns)
+                    ),
+                });
+            }
+        }
+    }
+
+    Some(Verdict::Unknown {
+        reason: "conditional identity holds only outside potential domain singularities".to_owned(),
+    })
+}
+
+fn contains_imaginary(arena: &Arena, root: ExprId) -> bool {
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match arena.get(id) {
+            Node::Constant(Constant::I) => return true,
+            Node::Add(xs) | Node::Mul(xs) | Node::Apply(_, xs) => stack.extend_from_slice(xs),
+            Node::Matrix { entries, .. } => stack.extend_from_slice(entries),
+            Node::Pow(a, b) | Node::Rel(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Node::Integer(_)
+            | Node::Rational(_)
+            | Node::Symbol(_)
+            | Node::Constant(_)
+            | Node::Str(_) => {}
+        }
+    }
+    false
 }
 
 fn contains_undefined(arena: &Arena, root: ExprId) -> bool {

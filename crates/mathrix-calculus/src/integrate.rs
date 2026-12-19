@@ -1880,7 +1880,8 @@ fn poly_to_expr(
     simplify_silent(rcx, raw)
 }
 
-/// Returns a clean symbolic square root for positive constants OR symbolic squares (`a^2 -> a`).
+/// Returns a clean symbolic square root for positive constants OR symbolic squares
+/// (`a^2 -> a` when `a` is known positive, otherwise `abs(a)` in Real domain).
 pub(crate) fn symbolic_pos_sqrt(
     rcx: &mut RewriteCtx<'_>,
     id: ExprId,
@@ -1888,7 +1889,15 @@ pub(crate) fn symbolic_pos_sqrt(
     if let Node::Pow(base, exp) = rcx.arena.get(id).clone()
         && matches!(rcx.arena.get(exp), Node::Integer(k) if k.to_i64() == Some(2))
     {
-        return Ok(Some(base));
+        let known_pos = const_sign(rcx.arena, base) == Some(1)
+            || matches!(
+                rcx.arena.get(base),
+                Node::Symbol(s) if rcx.syms.assumptions(*s).is_positive()
+            );
+        if known_pos || rcx.ctx.domain != DomainMode::Real {
+            return Ok(Some(base));
+        }
+        return Ok(Some(rcx.arena.apply_builtin(BuiltinFn::Abs, vec![base])?));
     }
     if const_sign(rcx.arena, id) == Some(1) {
         let s = rcx.arena.sqrt(id)?;

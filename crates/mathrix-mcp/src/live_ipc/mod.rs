@@ -379,6 +379,7 @@ pub(crate) fn process_live_bytes(
 }
 
 /// Writes a 4-byte little-endian length-prefixed frame.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn write_len_prefixed<W: Write>(w: &mut W, payload: &[u8]) -> Result<(), LiveIpcError> {
     if payload.is_empty() || payload.len() > MAX_LIVE_MESSAGE_BYTES {
         return Err(LiveIpcError::InvalidFrameLength(payload.len()));
@@ -391,6 +392,7 @@ pub(crate) fn write_len_prefixed<W: Write>(w: &mut W, payload: &[u8]) -> Result<
 }
 
 /// Reads a 4-byte little-endian length-prefixed frame bounded by [`MAX_LIVE_MESSAGE_BYTES`].
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn read_len_prefixed<R: Read>(r: &mut R) -> Result<Vec<u8>, LiveIpcError> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)?;
@@ -612,5 +614,52 @@ mod tests {
             "LiveServer::shutdown stalled on hanging client: {:?}",
             start.elapsed()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_live_client_times_out_on_stalled_server() {
+        use std::time::{Duration, Instant};
+
+        let token = generate_session_token().unwrap();
+        let endpoint = format!(
+            r"\\.\pipe\mathrix-live-client-to-{}-{}",
+            std::process::id(),
+            &token[..12]
+        );
+        let config = LiveGateConfig {
+            enabled: true,
+            read_worksheet: true,
+            append_cell: false,
+            render_plot_scene: false,
+            token: token.clone(),
+            endpoint: endpoint.clone(),
+            last_client: None,
+        };
+        // Server handler intentionally sleeps 600 ms while client enforces a 120 ms overlapped deadline.
+        let handler: LiveActionHandler = Arc::new(|_, _| {
+            std::thread::sleep(Duration::from_millis(600));
+            LiveResponse::default()
+        });
+        let mut server = LiveServer::start(config, handler).expect("start slow server");
+        let req = LiveRequest {
+            protocol_version: LIVE_PROTOCOL_VERSION.to_owned(),
+            token,
+            client_name: "timeout-test".to_owned(),
+            payload: LiveAction::ReadWorksheet,
+        };
+        let payload = serde_json::to_vec(&req).unwrap();
+        let start = Instant::now();
+        let res = windows::send_request_with_timeout(&endpoint, &payload, 120);
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(res, Err(LiveIpcError::Io(ref e)) if e.kind() == io::ErrorKind::TimedOut),
+            "expected TimedOut from overlapped client I/O, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "client I/O should time out promptly, elapsed={elapsed:?}"
+        );
+        server.shutdown();
     }
 }

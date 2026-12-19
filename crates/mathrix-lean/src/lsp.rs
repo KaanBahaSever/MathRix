@@ -1,13 +1,21 @@
 //! External Lean 4 Language Server Protocol (`lean --server`) JSON-RPC 2.0 client over stdio
-//! with exact `Content-Length` framing.
+//! with exact `Content-Length` framing, `$/lean/fileProgress` completion tracking, server-request
+//! replies, and hard timeout watchdog protection.
 
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::LeanError;
+use crate::emit::validate_lean4_source_safe;
+
+/// Default hard wall-clock timeout for a single Lean 4 LSP verification request.
+pub const DEFAULT_LSP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Availability status of a local Lean 4 toolchain binary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,7 +145,7 @@ pub fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>>
 
 /// Stateful JSON-RPC 2.0 LSP client connected to an external `lean --server` child process.
 pub struct LeanLspClient {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
@@ -145,8 +153,9 @@ pub struct LeanLspClient {
 
 impl std::fmt::Debug for LeanLspClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pid = self.child.lock().ok().map(|c| c.id());
         f.debug_struct("LeanLspClient")
-            .field("pid", &self.child.id())
+            .field("pid", &pid)
             .field("next_id", &self.next_id)
             .finish_non_exhaustive()
     }
@@ -179,7 +188,7 @@ impl LeanLspClient {
             .take()
             .ok_or_else(|| LeanError::Protocol("child stdout unavailable".to_owned()))?;
         Ok(Self {
-            child,
+            child: Arc::new(Mutex::new(child)),
             stdin: BufWriter::new(stdin),
             stdout: BufReader::new(stdout),
             next_id: 1,
@@ -187,8 +196,78 @@ impl LeanLspClient {
     }
 
     /// Performs LSP `initialize` + `initialized` handshake, opens `lean_source` in memory,
-    /// waits for `textDocument/publishDiagnostics`, and shuts down cleanly.
+    /// waits for `$/lean/fileProgress` completion + `textDocument/publishDiagnostics` within
+    /// [`DEFAULT_LSP_TIMEOUT`], and shuts down cleanly.
     pub fn check_document(
+        &mut self,
+        uri: &str,
+        lean_source: &str,
+    ) -> Result<Vec<LeanDiagnostic>, LeanError> {
+        self.check_document_with_timeout(uri, lean_source, DEFAULT_LSP_TIMEOUT)
+    }
+
+    /// Same as [`Self::check_document`] with an explicit wall-clock deadline enforced by a
+    /// watchdog thread that kills the child process on expiration.
+    pub fn check_document_with_timeout(
+        &mut self,
+        uri: &str,
+        lean_source: &str,
+        timeout: Duration,
+    ) -> Result<Vec<LeanDiagnostic>, LeanError> {
+        let finished = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let child_ref = Arc::clone(&self.child);
+        let fin_ref = Arc::clone(&finished);
+        let to_ref = Arc::clone(&timed_out);
+        let deadline = Instant::now() + timeout;
+
+        let watchdog = std::thread::spawn(move || {
+            while !fin_ref.load(Ordering::Acquire) {
+                let now = Instant::now();
+                if now >= deadline {
+                    to_ref.store(true, Ordering::Release);
+                    if let Ok(mut guard) = child_ref.lock() {
+                        let _ = guard.kill();
+                    }
+                    break;
+                }
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(rem.min(Duration::from_millis(20)));
+            }
+        });
+
+        let result = self.check_document_inner(uri, lean_source);
+
+        finished.store(true, Ordering::Release);
+        let _ = watchdog.join();
+
+        if timed_out.load(Ordering::Acquire) {
+            return Err(LeanError::Timeout(timeout.as_millis() as u64));
+        }
+        result
+    }
+
+    fn maybe_reply_server_request(&mut self, msg: &Value) -> Result<bool, LeanError> {
+        if let (Some(id), Some(_method)) =
+            (msg.get("id"), msg.get("method").and_then(Value::as_str))
+        {
+            // Reply to server-initiated JSON-RPC requests (e.g. `window/workDoneProgress/create`,
+            // `client/registerCapability`) so the LSP server never deadlocks waiting for a reply.
+            write_lsp_message(
+                &mut self.stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": Value::Null
+                }),
+            )
+            .map_err(LeanError::Io)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn check_document_inner(
         &mut self,
         uri: &str,
         lean_source: &str,
@@ -212,10 +291,13 @@ impl LeanLspClient {
 
         // Wait for `initialize` response.
         let mut got_init = false;
-        for _ in 0..32 {
+        for _ in 0..64 {
             let Some(msg) = read_lsp_message(&mut self.stdout).map_err(LeanError::Io)? else {
                 break;
             };
+            if self.maybe_reply_server_request(&msg)? {
+                continue;
+            }
             if msg.get("id").and_then(Value::as_u64) == Some(init_id) {
                 got_init = true;
                 break;
@@ -256,14 +338,38 @@ impl LeanLspClient {
         )
         .map_err(LeanError::Io)?;
 
-        // Collect `textDocument/publishDiagnostics` for our document URI.
+        // Collect `textDocument/publishDiagnostics` AND wait for Lean's `$/lean/fileProgress`
+        // `processing: []` completion signal so initial empty diagnostics before elaboration
+        // finishes can NEVER trigger a false `Verified` verdict!
         let mut diagnostics = Vec::new();
         let mut received_diag = false;
-        for _ in 0..64 {
+        let mut saw_file_progress = false;
+        let mut processing_done = false;
+
+        for _ in 0..512 {
             let Some(msg) = read_lsp_message(&mut self.stdout).map_err(LeanError::Io)? else {
                 break;
             };
-            if msg.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+            if self.maybe_reply_server_request(&msg)? {
+                continue;
+            }
+            let method = msg.get("method").and_then(Value::as_str);
+            if method == Some("$/lean/fileProgress")
+                && let Some(params) = msg.get("params")
+                && params.pointer("/textDocument/uri").and_then(Value::as_str) == Some(uri)
+            {
+                saw_file_progress = true;
+                let empty_processing = params
+                    .get("processing")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty);
+                if empty_processing {
+                    processing_done = true;
+                    break;
+                }
+                continue;
+            }
+            if method == Some("textDocument/publishDiagnostics")
                 && let Some(params) = msg.get("params")
                 && params.get("uri").and_then(Value::as_str) == Some(uri)
             {
@@ -294,7 +400,11 @@ impl LeanLspClient {
                     }
                 }
                 received_diag = true;
-                break;
+                // Only stop immediately on a non-empty error diagnostic if we haven't seen fileProgress
+                // (never stop on an empty `[]` diagnostic before `$/lean/fileProgress` finishes!).
+                if processing_done {
+                    break;
+                }
             }
         }
 
@@ -319,9 +429,11 @@ impl LeanLspClient {
             }),
         );
 
-        if !received_diag {
+        let early_diag_done = received_diag && !saw_file_progress && !diagnostics.is_empty();
+        if !processing_done && !early_diag_done {
             return Err(LeanError::Protocol(
-                "Lean LSP server exited without publishing diagnostics".to_owned(),
+                "Lean LSP server exited before completing file elaboration (`$/lean/fileProgress`)"
+                    .to_owned(),
             ));
         }
 
@@ -331,20 +443,35 @@ impl LeanLspClient {
 
 impl Drop for LeanLspClient {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Ok(mut guard) = self.child.lock() {
+            let _ = guard.kill();
+            let _ = guard.wait();
+        }
     }
 }
 
-/// Verifies Lean 4 source code using an explicit LSP server command.
+/// Verifies Lean 4 source code using an explicit LSP server command with [`DEFAULT_LSP_TIMEOUT`].
 pub fn verify_lean4_with_command(
     program: &str,
     args: &[&str],
     extra_env: &[(&str, &str)],
     lean_source: &str,
 ) -> Result<LeanCheckReport, LeanError> {
+    verify_lean4_with_command_timeout(program, args, extra_env, lean_source, DEFAULT_LSP_TIMEOUT)
+}
+
+/// Verifies Lean 4 source code using an explicit LSP server command and custom wall-clock timeout.
+pub fn verify_lean4_with_command_timeout(
+    program: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    lean_source: &str,
+    timeout: Duration,
+) -> Result<LeanCheckReport, LeanError> {
+    validate_lean4_source_safe(lean_source)?;
     let mut client = LeanLspClient::spawn(program, args, extra_env)?;
-    let diagnostics = client.check_document("file:///mathrix_check.lean", lean_source)?;
+    let diagnostics =
+        client.check_document_with_timeout("file:///mathrix_check.lean", lean_source, timeout)?;
     let errors: Vec<LeanDiagnostic> = diagnostics
         .iter()
         .filter(|d| d.severity == 1)
@@ -365,8 +492,28 @@ pub fn verify_lean4_with_command(
 }
 
 /// Verifies Lean 4 source code via local `lean --server`, returning honest
-/// [`LeanVerdict::BackendUnavailable`] when Lean 4 is not installed locally.
+/// [`LeanVerdict::BackendUnavailable`] when Lean 4 is not installed locally (or refusing unsafe
+/// Lean commands before spawning).
 pub fn verify_lean4_source(lean_source: &str) -> LeanCheckReport {
+    if let Err(err) = validate_lean4_source_safe(lean_source) {
+        return LeanCheckReport {
+            verdict: LeanVerdict::Refuted {
+                diagnostics: vec![LeanDiagnostic {
+                    severity: 1,
+                    line: 0,
+                    character: 0,
+                    message: err.to_string(),
+                }],
+            },
+            lean_source: lean_source.to_owned(),
+            diagnostics: vec![LeanDiagnostic {
+                severity: 1,
+                line: 0,
+                character: 0,
+                message: err.to_string(),
+            }],
+        };
+    }
     match probe_lean_binary() {
         LeanStatus::BackendUnavailable { reason } => LeanCheckReport {
             verdict: LeanVerdict::BackendUnavailable { reason },
