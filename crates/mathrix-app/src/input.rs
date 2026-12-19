@@ -314,6 +314,12 @@ impl ExprInput {
         cx.notify();
     }
 
+    /// Updates only the color palette (used when syncing themes across solver/proof form inputs).
+    pub(crate) fn set_palette_only(&mut self, palette: InputPalette, cx: &mut Context<'_, Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
     /// Returns the current text content.
     pub(crate) fn text(&self) -> &str {
         self.content.as_ref()

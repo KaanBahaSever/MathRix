@@ -31,13 +31,15 @@ pub(crate) enum PrefDecimalMark {
     Comma,
 }
 
-/// Persisted top-level page (`Worksheet | Graphing`).
+/// Persisted top-level page (`Worksheet | Graphing | Solvers | Proofs`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PrefPage {
     #[default]
     Worksheet,
     Graphing,
+    Solvers,
+    Proofs,
 }
 
 /// Persisted UI theme family (`Defter | Gokyuzu | Prizma`).

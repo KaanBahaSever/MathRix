@@ -138,5 +138,19 @@
 
 ---
 
+## Sprint 14A — STIX Radical/Delimiter Alignment, Scrollable Result Cards, Left 6-Tab Keypad & Unified 2-Tier Composer
+- [x] **STIX Baseline & Delimiter Geometry (`mathrix-mathlayout`):** Fixed `sqrt(8)+2` radical alignment (preserving radicand baseline instead of bottom-shifting) and tightened single-line parenthesis height on `diff(x^3 * sin(x), x)` so ordinary rows avoid oversized multi-line delimiter jumps
+- [x] **Microsoft Mathematics 4.0 Left Keypad & Unified 2-Tier Composer (`mathrix-app`):** Added collapsible 284 px 6-tab left keypad (`Standard`, `Calculus`, `Trig`, `Linear`, `Stats`, `Proofs`), horizontally/vertically scrollable result cards, and a unified 2-tier composer pairing live 2D STIX preview directly above the direct editor
+
+---
+
+## Sprint 14B — 4-Tab Studio (`Worksheet | Graphing | Solvers | Proofs`), Visual `Solvers` & `Proofs` Tools & Categorized Parameter-Guided `Ctrl+K`
+- [x] **4-Tab Top Bar Navigation (`mathrix-app`, `locales/en.toml`, `locales/tr.toml`):** Upgraded the studio switcher to `Worksheet | Graphing | Solvers | Proofs` (`Defter | Grafik | Çözücüler | İspatlar`) with persisted page preferences and `--qa-view solvers_triangle|solvers_matrix|proofs_topology|proofs_verdict` hooks
+- [x] **Visual `Solvers` (`Çözücüler`) Studio (`crates/mathrix-app/src/solvers_ui.rs`):** Dedicated 236 px sidebar + 6 interactive form-based tools (`Equation Solver` single/2×2/3×3, `Triangle Solver` with live GPUI geometric diagram + SSS/SAS/ASA/AAS/SSA 2-solution ambiguity via `mathrix-geom`, `Matrix Calculator` 2×2/3×3/4×4 editable grid + 4 presets + 10 ops, `Unit Converter` 10 categories + Swap via `mathrix-units`, `Calculus & ODE Wizard` 6 modes, and `Number Theory & Stats` simultaneous integer profile + modular + live data stats), each with 1-click **"Send to Worksheet"**
+- [x] **Human-Readable `Proofs` (`İspatlar`) Studio (`crates/mathrix-app/src/proofs_ui.rs`):** 4 dedicated interactive labs (`Proof Verifier` Single Claim + Step-by-Step + `ε-δ` with Proven/Refuted/Unknown verdict banner & concrete counterexample card; `Topology Inspector` with labeled `|X|` stepper, live `X = {0, 1, 2}` pill, 4-axiom pass/fail audit, `T₀..T₄`, Connectedness & `int/cl/∂`; `σ-Algebra & Lebesgue Measure` minimal atoms `|σ(G)| = 2^k` + `RealSet` `m(A)` + 10 property badges; `Groups & Rings` 7 built-in Cayley table presets including `ℤ/4ℤ`, `ℤ/5ℤ`, `S₃`, `Klein V₄`, `Non-Associative`, `ℤ/6ℤ Ring`, `𝔽₅ Field`)
+- [x] **Categorized & Parameter-Guided `Ctrl+K` (`reference.rs`, `workspace.rs`):** Added 8 category filter tabs (`All`, `Algebra`, `Calculus`, `Matrix`, `Numbers`, `Stats & Units`, `Proofs`, `Commands`), grouped catalog sections, dedicated **Parameter Guide** callout cards explaining every argument (`n = |X|`, `opens`, etc.), and 1-click **"Open Interactive Tool"** jumps into `Solvers` or `Proofs`
+
+---
+
 ## Roadmap Completion Status
-- [x] **`v0.1-alpha` through `v0.6+` Core Architecture Complete (34 crates, 15/15 MIT walls, 9/9 MCP tools, 34/34 active courses).** Optional external native binaries (local `libflint` via `tools/fetch_flint.ps1`, local `lean --server` via `elan`, optional PARI/GAP) plug in dynamically without modifying the pure-Rust build.
+- [x] **`v0.1-alpha` through `v0.6+` Core Architecture + Sprint 14A/14B Complete (34 crates, 15/15 MIT walls, 9/9 MCP tools, 34/34 active courses, 4-tab studio).** Optional external native binaries (local `libflint` via `tools/fetch_flint.ps1`, local `lean --server` via `elan`, optional PARI/GAP) plug in dynamically without modifying the pure-Rust build.

@@ -52,9 +52,12 @@ use crate::icons::{UiIcon, ui_icon};
 use crate::input::{ExprInput, InputEvent, InputPalette, SLOT_PLACEHOLDER, map_visual_slots};
 use crate::persistence::{default_worksheet_path, load_worksheet, save_worksheet_atomic};
 use crate::prefs::{AppPrefs, PrefDecimalMark, PrefPage, load_default_prefs, save_default_prefs};
+use crate::proofs_ui::{ProofsState, ProofsTab};
 use crate::reference::{
-    KeypadFace, KeypadTab, KeypadWidth, MathReferenceEntry, search_math_reference,
+    InteractiveTarget, KeypadFace, KeypadTab, KeypadWidth, MathReferenceEntry, RefCategory,
+    search_math_reference, search_math_reference_by_category,
 };
+use crate::solvers_ui::{MatrixOp, SolverTool, SolversState};
 use crate::theme_adapter::{
     AppTheme, CODE_FONT_FAMILY, MATH_FONT_FAMILY, UI_FONT_FAMILY, card_shadow, to_gpui,
 };
@@ -189,12 +192,14 @@ enum CellStatus {
     Cancelled,
 }
 
-/// Top-level workspace page (`Worksheet` notebook vs GeoGebra-style `Graphing` studio).
+/// Top-level studio navigation pages (`Worksheet | Graphing | Solvers | Proofs`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-enum AppPage {
+pub(crate) enum AppPage {
     #[default]
     Worksheet,
     Graphing,
+    Solvers,
+    Proofs,
 }
 
 /// Hidden live DX11 screenshot QA scene selector (`--qa-view <name>`).
@@ -210,6 +215,10 @@ pub(crate) enum QaView {
     Graphing3d,
     GraphingField,
     GraphingComplex,
+    SolversTriangle,
+    SolversMatrix,
+    ProofsTopology,
+    ProofsVerdict,
 }
 
 impl QaView {
@@ -224,6 +233,10 @@ impl QaView {
             "graphing_3d" | "graphing-3d" | "3d" => Some(Self::Graphing3d),
             "graphing_field" | "graphing-field" | "field" => Some(Self::GraphingField),
             "graphing_complex" | "graphing-complex" | "complex" => Some(Self::GraphingComplex),
+            "solvers_triangle" | "solvers-triangle" | "triangle" => Some(Self::SolversTriangle),
+            "solvers_matrix" | "solvers-matrix" | "matrix" => Some(Self::SolversMatrix),
+            "proofs_topology" | "proofs-topology" | "topology" => Some(Self::ProofsTopology),
+            "proofs_verdict" | "proofs-verdict" | "verdict" => Some(Self::ProofsVerdict),
             _ => None,
         }
     }
@@ -377,8 +390,8 @@ pub(crate) struct MathrixWorkspace {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
     brand_icon: Arc<Image>,
-    math_cache: RefCell<MathViewCache>,
-    active_page: AppPage,
+    pub(crate) math_cache: RefCell<MathViewCache>,
+    pub(crate) active_page: AppPage,
     input: Entity<ExprInput>,
     palette_input: Entity<ExprInput>,
     graph_input: Entity<ExprInput>,
@@ -386,19 +399,22 @@ pub(crate) struct MathrixWorkspace {
     graph_studio: GraphStudioState,
     graph_mode: GraphMode,
     fullscreen_plot: Option<FullscreenPlotOverlay>,
+    pub(crate) solvers: SolversState,
+    pub(crate) proofs: ProofsState,
     _subscriptions: Vec<Subscription>,
-    bridge: WorkerBridge,
+    pub(crate) bridge: WorkerBridge,
     cells: Vec<WorksheetCell>,
     next_cell_id: u64,
     // Desktop UI defaults per ADR-0008: Real + Degree + Dual output.
-    domain: DomainDto,
-    angle: AngleDto,
+    pub(crate) domain: DomainDto,
+    pub(crate) angle: AngleDto,
     output_format: OutputFormat,
     decimal_setting: DecimalSetting,
-    lang: LangDto,
+    pub(crate) lang: LangDto,
     locale: UiLocale,
     palette_open: bool,
     palette_query: String,
+    palette_category: RefCategory,
     palette_selected_ref_id: Option<&'static str>,
     courses_open: bool,
     courses_input: Entity<ExprInput>,
@@ -413,7 +429,7 @@ pub(crate) struct MathrixWorkspace {
     doc_title: String,
     doc_definitions: Vec<(String, String)>,
     doc_assumptions: Vec<String>,
-    doc_digits: u32,
+    pub(crate) doc_digits: u32,
     doc_extra: BTreeMap<String, serde_json::Value>,
     settings_extra: BTreeMap<String, serde_json::Value>,
     status_banner: Option<String>,
@@ -453,6 +469,8 @@ impl MathrixWorkspace {
         let active_page = match prefs.active_page {
             PrefPage::Worksheet => AppPage::Worksheet,
             PrefPage::Graphing => AppPage::Graphing,
+            PrefPage::Solvers => AppPage::Solvers,
+            PrefPage::Proofs => AppPage::Proofs,
         };
         let locale = UiLocale::load(lang);
         let theme = cx.global::<AppTheme>().theme.clone();
@@ -520,6 +538,8 @@ impl MathrixWorkspace {
         let sub_plot = cx.subscribe(&graph_plot_view, Self::on_plot_view_event);
 
         let brand_icon = Arc::new(Image::from_bytes(ImageFormat::Png, BRAND_ICON_PNG.to_vec()));
+        let solvers = SolversState::new(input_palette, window, cx);
+        let proofs = ProofsState::new(input_palette, window, cx);
 
         Self {
             focus_handle: cx.focus_handle(),
@@ -534,6 +554,8 @@ impl MathrixWorkspace {
             graph_studio: GraphStudioState::new(),
             graph_mode: GraphMode::Plot2D,
             fullscreen_plot: None,
+            solvers,
+            proofs,
             _subscriptions: vec![
                 sub_input,
                 sub_palette,
@@ -552,6 +574,7 @@ impl MathrixWorkspace {
             locale,
             palette_open: false,
             palette_query: String::new(),
+            palette_category: RefCategory::All,
             palette_selected_ref_id: None,
             courses_open: false,
             courses_input,
@@ -686,6 +709,32 @@ impl MathrixWorkspace {
             QaView::GraphingComplex => {
                 self.active_page = AppPage::Graphing;
                 self.switch_graph_mode(GraphMode::Complex, cx);
+            }
+            QaView::SolversTriangle => {
+                self.active_page = AppPage::Solvers;
+                self.solvers.active_tool = SolverTool::Triangle;
+                self.apply_triangle_preset(["7", "10", "", "30", "", ""], window, cx);
+            }
+            QaView::SolversMatrix => {
+                self.active_page = AppPage::Solvers;
+                self.solvers.active_tool = SolverTool::Matrix;
+                self.apply_matrix_preset(
+                    3,
+                    &["4", "1", "2", "1", "3", "0", "2", "0", "5"],
+                    window,
+                    cx,
+                );
+                self.run_solver_matrix(MatrixOp::Det, cx);
+            }
+            QaView::ProofsTopology => {
+                self.active_page = AppPage::Proofs;
+                self.proofs.active_tab = ProofsTab::Topology;
+                self.apply_topology_preset(3, "{}, {0}, {0, 1}, {0, 1, 2}", "{1}", window, cx);
+            }
+            QaView::ProofsVerdict => {
+                self.active_page = AppPage::Proofs;
+                self.proofs.active_tab = ProofsTab::Verifier;
+                self.apply_verifier_claim_preset("x/x = 1", window, cx);
             }
         }
         cx.notify();
@@ -973,7 +1022,8 @@ impl MathrixWorkspace {
                 cx.notify();
             }
             InputEvent::Submit(_) => {
-                let refs = search_math_reference(&self.palette_query);
+                let refs =
+                    search_math_reference_by_category(&self.palette_query, self.palette_category);
                 let active_ref = self
                     .palette_selected_ref_id
                     .and_then(|id| refs.iter().copied().find(|r| r.id == id))
@@ -988,9 +1038,14 @@ impl MathrixWorkspace {
                     self.insert_reference_template(entry, window, cx);
                     return;
                 }
-                let items = self.filtered_palette_items();
-                if let Some(first) = items.into_iter().next() {
-                    self.execute_palette_cmd(first.cmd, window, cx);
+                if matches!(
+                    self.palette_category,
+                    RefCategory::All | RefCategory::Commands
+                ) {
+                    let items = self.filtered_palette_items();
+                    if let Some(first) = items.into_iter().next() {
+                        self.execute_palette_cmd(first.cmd, window, cx);
+                    }
                 }
             }
             InputEvent::Cancel => {
@@ -1060,6 +1115,8 @@ impl MathrixWorkspace {
         self.prefs.active_page = match self.active_page {
             AppPage::Worksheet => PrefPage::Worksheet,
             AppPage::Graphing => PrefPage::Graphing,
+            AppPage::Solvers => PrefPage::Solvers,
+            AppPage::Proofs => PrefPage::Proofs,
         };
         let snapshot = self.prefs.clone();
         cx.background_executor()
@@ -1715,6 +1772,7 @@ impl MathrixWorkspace {
         if self.palette_open {
             self.courses_open = false;
             self.palette_query.clear();
+            self.palette_category = RefCategory::All;
             self.palette_selected_ref_id = None;
             self.palette_input.update(cx, |inp, cx| {
                 inp.clear(window, cx);
@@ -1785,6 +1843,8 @@ impl MathrixWorkspace {
         cx: &mut Context<'_, Self>,
     ) {
         self.palette_open = false;
+        self.active_page = AppPage::Worksheet;
+        self.persist_prefs(cx);
         self.input.update(cx, |inp, cx| {
             inp.set_template(entry.template, window, cx);
         });
@@ -1799,9 +1859,20 @@ impl MathrixWorkspace {
         cx: &mut Context<'_, Self>,
     ) {
         self.palette_open = false;
+        self.active_page = AppPage::Worksheet;
+        self.persist_prefs(cx);
         self.submit_expression(entry.example, window, cx);
         window.focus(&self.input.focus_handle(cx), cx);
         cx.notify();
+    }
+
+    fn open_interactive_target(&mut self, target: InteractiveTarget, cx: &mut Context<'_, Self>) {
+        self.palette_open = false;
+        match target {
+            InteractiveTarget::Solver(tool) => self.open_solver_tool(tool, cx),
+            InteractiveTarget::Proof(tab) => self.open_proofs_tab(tab, cx),
+        }
+        self.persist_prefs(cx);
     }
 
     fn cancel_or_close(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -1872,6 +1943,8 @@ impl MathrixWorkspace {
         self.graph_input.update(cx, |inp, cx| {
             inp.set_appearance(pal, graph_placeholder, cx);
         });
+        self.solvers.sync_palette(pal, cx);
+        self.proofs.sync_palette(pal, cx);
         let plot_labels = build_plot_labels(&self.locale);
         let plot_angle = match self.angle {
             AngleDto::Deg => AngleMode::Degree,
@@ -1973,7 +2046,12 @@ impl MathrixWorkspace {
         }
     }
 
-    fn submit_expression(&mut self, raw: &str, window: &Window, cx: &mut Context<'_, Self>) {
+    pub(crate) fn submit_expression(
+        &mut self,
+        raw: &str,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let trimmed = raw.trim().to_owned();
         if trimmed.is_empty() {
             return;
@@ -2787,9 +2865,38 @@ impl MathrixWorkspace {
         } else {
             "Search formulas, commands, solvers…"
         };
-        let worksheet_tab_label = if is_tr { "Defter" } else { "Worksheet" };
-        let graphing_tab_label = if is_tr { "Grafik" } else { "Graphing" };
+        let worksheet_tab_label = self
+            .locale
+            .get(
+                "topbar.view_worksheet",
+                if is_tr { "Defter" } else { "Worksheet" },
+            )
+            .to_owned();
+        let graphing_tab_label = self
+            .locale
+            .get(
+                "topbar.view_graphing",
+                if is_tr { "Grafik" } else { "Graphing" },
+            )
+            .to_owned();
+        let solvers_tab_label = self
+            .locale
+            .get(
+                "topbar.view_solvers",
+                if is_tr { "Çözücüler" } else { "Solvers" },
+            )
+            .to_owned();
+        let proofs_tab_label = self
+            .locale
+            .get(
+                "topbar.view_proofs",
+                if is_tr { "İspatlar" } else { "Proofs" },
+            )
+            .to_owned();
         let is_worksheet = self.active_page == AppPage::Worksheet;
+        let is_graphing = self.active_page == AppPage::Graphing;
+        let is_solvers = self.active_page == AppPage::Solvers;
+        let is_proofs = self.active_page == AppPage::Proofs;
         let lang_label = match self.lang {
             LangDto::En => "EN",
             LangDto::Tr => "TR",
@@ -2825,27 +2932,27 @@ impl MathrixWorkspace {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(16.0))
-            .px(px(20.0))
+            .gap(px(12.0))
+            .px(px(16.0))
             .bg(to_gpui(c.card))
             .border_b_1()
             .border_color(to_gpui(c.border))
-            // Left: Brand icon + MathRix wordmark + clean Worksheet | Graphing page switcher
+            // Left: Brand icon + MathRix wordmark + 4-tab studio switcher
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(10.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(9.0))
-                            .child(self.render_brand_icon(28.0, false, theme))
+                            .gap(px(8.0))
+                            .child(self.render_brand_icon(26.0, false, theme))
                             .child(
                                 div()
-                                    .text_size(px(15.5))
+                                    .text_size(px(15.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(to_gpui(c.text))
                                     .child("MathRix"),
@@ -2885,7 +2992,29 @@ impl MathrixWorkspace {
                                         window.focus(&h, cx);
                                         cx.notify();
                                     }))
-                                    .child(segment_item(graphing_tab_label, !is_worksheet, &c)),
+                                    .child(segment_item(graphing_tab_label, is_graphing, &c)),
+                            )
+                            .child(
+                                div()
+                                    .id("nav-page-solvers")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_page = AppPage::Solvers;
+                                        this.persist_prefs(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(segment_item(solvers_tab_label, is_solvers, &c)),
+                            )
+                            .child(
+                                div()
+                                    .id("nav-page-proofs")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_page = AppPage::Proofs;
+                                        this.persist_prefs(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(segment_item(proofs_tab_label, is_proofs, &c)),
                             ),
                     )
                     .when(is_worksheet, |row| {
@@ -2945,8 +3074,8 @@ impl MathrixWorkspace {
                     .id("topbar-cmd-palette")
                     .cursor_pointer()
                     .flex_1()
-                    .min_w(px(240.0))
-                    .max_w(px(420.0))
+                    .min_w(px(170.0))
+                    .max_w(px(380.0))
                     .h(px(34.0))
                     .px(px(12.0))
                     .rounded(px(10.0))
@@ -5347,19 +5476,19 @@ impl MathrixWorkspace {
     ) -> gpui::Stateful<gpui::Div> {
         let c = theme.colors;
         let is_tr = self.lang == LangDto::Tr;
-        let refs = search_math_reference(&self.palette_query);
-        let cmds = self.filtered_palette_items();
+        let active_cat = self.palette_category;
+        let refs = search_math_reference_by_category(&self.palette_query, active_cat);
+        let cmds = if matches!(active_cat, RefCategory::All | RefCategory::Commands) {
+            self.filtered_palette_items()
+        } else {
+            Vec::new()
+        };
         let no_results = refs.is_empty() && cmds.is_empty();
         let selected_ref = self
             .palette_selected_ref_id
             .and_then(|id| refs.iter().copied().find(|r| r.id == id))
             .or_else(|| refs.first().copied());
 
-        let ref_section_label = if is_tr {
-            "MATEMATİK REHBERİ & FORMÜLLER"
-        } else {
-            "MATH REFERENCE & FORMULAS"
-        };
         let cmd_section_label = if is_tr {
             "KOMUTLAR & AYARLAR"
         } else {
@@ -5369,6 +5498,11 @@ impl MathrixWorkspace {
             "Neyi hesaplar?"
         } else {
             "What it computes"
+        };
+        let params_heading = if is_tr {
+            "Parametre Rehberi"
+        } else {
+            "Parameter Guide"
         };
         let usage_heading = if is_tr {
             "Nasıl kullanılır?"
@@ -5385,6 +5519,11 @@ impl MathrixWorkspace {
         } else {
             "Try example"
         };
+        let open_tool_label = if is_tr {
+            "Etkileşimli Aracı Aç"
+        } else {
+            "Open Interactive Tool"
+        };
         let example_prefix = if is_tr { "Örnek: " } else { "Example: " };
         let no_matches_label = if is_tr {
             "Eşleşen formül veya komut bulunamadı."
@@ -5392,13 +5531,37 @@ impl MathrixWorkspace {
             "No matching formula or command found."
         };
 
+        // Group filtered reference entries by category for clean section headers.
+        let grouped_refs: Vec<(RefCategory, Vec<&'static MathReferenceEntry>)> =
+            if active_cat == RefCategory::All {
+                RefCategory::REFERENCE_GROUPS
+                    .into_iter()
+                    .filter_map(|cat| {
+                        let items: Vec<_> = refs
+                            .iter()
+                            .copied()
+                            .filter(|e| e.category() == cat)
+                            .collect();
+                        if items.is_empty() {
+                            None
+                        } else {
+                            Some((cat, items))
+                        }
+                    })
+                    .collect()
+            } else if refs.is_empty() {
+                Vec::new()
+            } else {
+                vec![(active_cat, refs.clone())]
+            };
+
         let detail_formula_box = selected_ref.and_then(|entry| {
             self.math_cache.borrow_mut().layout_code_fitted(
                 entry.formula_code,
                 &ParseConfig::default(),
                 23.0,
                 13.5,
-                340.0,
+                380.0,
                 ColorRole::Ink,
             )
         });
@@ -5416,14 +5579,14 @@ impl MathrixWorkspace {
             }))
             .flex()
             .justify_center()
-            .pt(px(48.0))
-            .pb(px(32.0))
+            .pt(px(36.0))
+            .pb(px(28.0))
             .px(px(20.0))
             .child(
                 div()
-                    .w(px(820.0))
+                    .w(px(900.0))
                     .max_w_full()
-                    .h(px(540.0))
+                    .h(px(600.0))
                     .max_h_full()
                     .p(px(16.0))
                     .rounded(px(theme.radii.panel))
@@ -5436,7 +5599,7 @@ impl MathrixWorkspace {
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(10.0))
                     // Search header + Esc close pill
                     .child(
                         div()
@@ -5466,7 +5629,56 @@ impl MathrixWorkspace {
                                     .child("Esc"),
                             ),
                     )
-                    // Split body: left scrollable catalog + right rich 2D Reference detail pane
+                    // 8-Tab Category Filter Bar
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(RefCategory::FILTER_TABS.into_iter().enumerate().map(
+                                |(idx, cat)| {
+                                    let is_active = active_cat == cat;
+                                    div()
+                                        .id(("palette-cat", idx))
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(4.5))
+                                        .rounded_full()
+                                        .bg(to_gpui(if is_active {
+                                            c.chip_primary_bg
+                                        } else {
+                                            c.bg
+                                        }))
+                                        .border_1()
+                                        .border_color(to_gpui(if is_active {
+                                            c.chip_primary_bg
+                                        } else {
+                                            c.border
+                                        }))
+                                        .text_size(px(11.5))
+                                        .font_weight(if is_active {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::MEDIUM
+                                        })
+                                        .text_color(to_gpui(if is_active {
+                                            c.chip_primary_text
+                                        } else {
+                                            c.text
+                                        }))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.palette_category = cat;
+                                            this.palette_selected_ref_id = None;
+                                            cx.notify();
+                                        }))
+                                        .child(cat.label(self.lang))
+                                },
+                            )),
+                    )
+                    // Split body: left grouped scrollable catalog + right rich 2D Reference detail pane
                     .child(
                         div()
                             .flex_1()
@@ -5477,11 +5689,11 @@ impl MathrixWorkspace {
                             .flex()
                             .flex_row()
                             .gap(px(14.0))
-                            // Left: Scrollable Math Reference + Commands list
+                            // Left: Scrollable Categorized Math Reference + Commands list
                             .child(
                                 div()
                                     .id("palette-list")
-                                    .w(px(332.0))
+                                    .w(px(336.0))
                                     .min_w(px(0.0))
                                     .flex_shrink_0()
                                     .h_full()
@@ -5494,80 +5706,115 @@ impl MathrixWorkspace {
                                             .flex()
                                             .flex_col()
                                             .gap(px(4.0))
-                                            .when(!refs.is_empty(), |col| {
-                                                col.child(
+                                            .children(grouped_refs.into_iter().enumerate().map(
+                                                |(g_idx, (cat, entries))| {
+                                                    let heading = format!(
+                                                        "{} ({})",
+                                                        cat.label(self.lang).to_uppercase(),
+                                                        entries.len()
+                                                    );
                                                     div()
-                                                        .px(px(6.0))
-                                                        .pt(px(2.0))
-                                                        .pb(px(2.0))
-                                                        .text_size(px(10.0))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(to_gpui(c.muted))
-                                                        .child(ref_section_label),
-                                                )
-                                                .children(refs.iter().copied().enumerate().map(
-                                                    |(idx, entry)| {
-                                                        let is_selected = selected_ref
-                                                            .is_some_and(|s| s.id == entry.id);
-                                                        div()
-                                                            .id(("palette-ref", idx))
-                                                            .cursor_pointer()
-                                                            .flex_shrink_0()
-                                                            .px(px(11.0))
-                                                            .py(px(8.0))
-                                                            .rounded(px(9.0))
-                                                            .bg(to_gpui(if is_selected {
-                                                                theme.math.exact_badge
-                                                            } else {
-                                                                c.step_bg
-                                                            }))
-                                                            .border_1()
-                                                            .border_color(to_gpui(if is_selected {
-                                                                c.primary.with_alpha(0.38)
-                                                            } else {
-                                                                c.border
-                                                            }))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .gap(px(8.0))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.palette_selected_ref_id =
-                                                                        Some(entry.id);
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(
+                                                        .w_full()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(4.0))
+                                                        .child(
+                                                            div()
+                                                                .px(px(6.0))
+                                                                .pt(px(if g_idx == 0 {
+                                                                    2.0
+                                                                } else {
+                                                                    8.0
+                                                                }))
+                                                                .pb(px(2.0))
+                                                                .text_size(px(10.0))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(to_gpui(c.muted))
+                                                                .child(heading),
+                                                        )
+                                                        .children(entries.into_iter().enumerate().map(
+                                                            |(idx, entry)| {
+                                                                let is_selected = selected_ref
+                                                                    .is_some_and(|s| s.id == entry.id);
                                                                 div()
-                                                                    .min_w(px(0.0))
-                                                                    .overflow_hidden()
-                                                                    .text_size(px(12.5))
-                                                                    .font_weight(if is_selected {
-                                                                        gpui::FontWeight::SEMIBOLD
+                                                                    .id((
+                                                                        "palette-ref",
+                                                                        g_idx * 100 + idx,
+                                                                    ))
+                                                                    .cursor_pointer()
+                                                                    .flex_shrink_0()
+                                                                    .px(px(11.0))
+                                                                    .py(px(8.0))
+                                                                    .rounded(px(9.0))
+                                                                    .bg(to_gpui(if is_selected {
+                                                                        theme.math.exact_badge
                                                                     } else {
-                                                                        gpui::FontWeight::MEDIUM
-                                                                    })
-                                                                    .text_color(to_gpui(
+                                                                        c.step_bg
+                                                                    }))
+                                                                    .border_1()
+                                                                    .border_color(to_gpui(
                                                                         if is_selected {
-                                                                            theme.math.exact
+                                                                            c.primary.with_alpha(0.38)
                                                                         } else {
-                                                                            c.text
+                                                                            c.border
                                                                         },
                                                                     ))
-                                                                    .child(entry.title(self.lang)),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_shrink_0()
-                                                                    .font_family(CODE_FONT_FAMILY)
-                                                                    .text_size(px(10.5))
-                                                                    .text_color(to_gpui(c.muted))
-                                                                    .child(entry.syntax_badge),
-                                                            )
-                                                    },
-                                                ))
-                                            })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap(px(8.0))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.palette_selected_ref_id =
+                                                                                Some(entry.id);
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .min_w(px(0.0))
+                                                                            .overflow_hidden()
+                                                                            .text_size(px(12.5))
+                                                                            .font_weight(
+                                                                                if is_selected {
+                                                                                    gpui::FontWeight::SEMIBOLD
+                                                                                } else {
+                                                                                    gpui::FontWeight::MEDIUM
+                                                                                },
+                                                                            )
+                                                                            .text_color(to_gpui(
+                                                                                if is_selected {
+                                                                                    theme.math.exact
+                                                                                } else {
+                                                                                    c.text
+                                                                                },
+                                                                            ))
+                                                                            .child(
+                                                                                entry.title(
+                                                                                    self.lang,
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .font_family(
+                                                                                CODE_FONT_FAMILY,
+                                                                            )
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(to_gpui(
+                                                                                c.muted,
+                                                                            ))
+                                                                            .child(
+                                                                                entry.syntax_badge,
+                                                                            ),
+                                                                    )
+                                                            },
+                                                        ))
+                                                },
+                                            ))
                                             .when(!cmds.is_empty(), |col| {
                                                 col.child(
                                                     div()
@@ -5626,19 +5873,21 @@ impl MathrixWorkspace {
                                                 ))
                                             })
                                             .when(no_results, |col| {
-                                                    col.child(
-                                                        div()
-                                                            .p(px(12.0))
-                                                            .text_size(px(12.5))
-                                                            .text_color(to_gpui(c.muted))
-                                                            .child(no_matches_label),
-                                                    )
-                                                },
-                                            ),
+                                                col.child(
+                                                    div()
+                                                        .p(px(12.0))
+                                                        .text_size(px(12.5))
+                                                        .text_color(to_gpui(c.muted))
+                                                        .child(no_matches_label),
+                                                )
+                                            }),
                                     ),
                             )
-                            // Right: Rich 2D Math Reference Detail Panel
+                            // Right: Rich 2D Math Reference Detail Panel + Parameter Guide + Interactive Tool Launcher
                             .when_some(selected_ref, |row, entry| {
+                                let interactive = entry.interactive_target();
+                                let params_text = entry.params_guide(self.lang);
+                                let cat_badge = entry.category().label(self.lang);
                                 row.child(
                                     div()
                                         .flex_1()
@@ -5653,7 +5902,7 @@ impl MathrixWorkspace {
                                         .flex()
                                         .flex_col()
                                         .justify_between()
-                                        .gap(px(14.0))
+                                        .gap(px(12.0))
                                         .child(
                                             div()
                                                 .id("palette-detail-scroll")
@@ -5668,8 +5917,8 @@ impl MathrixWorkspace {
                                                         .min_w(px(0.0))
                                                         .flex()
                                                         .flex_col()
-                                                        .gap(px(12.0))
-                                                        // Title + syntax badge
+                                                        .gap(px(11.0))
+                                                        // Title + Category & Syntax badges
                                                         .child(
                                                             div()
                                                                 .w_full()
@@ -5694,26 +5943,62 @@ impl MathrixWorkspace {
                                                                 .child(
                                                                     div()
                                                                         .flex_shrink_0()
-                                                                        .px(px(8.0))
-                                                                        .py(px(3.0))
-                                                                        .rounded_full()
-                                                                        .bg(to_gpui(c.card))
-                                                                        .border_1()
-                                                                        .border_color(to_gpui(
-                                                                            c.border,
-                                                                        ))
-                                                                        .font_family(
-                                                                            CODE_FONT_FAMILY,
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(6.0))
+                                                                        .child(
+                                                                            div()
+                                                                                .px(px(7.0))
+                                                                                .py(px(2.5))
+                                                                                .rounded_full()
+                                                                                .bg(to_gpui(
+                                                                                    theme
+                                                                                        .math
+                                                                                        .exact_badge,
+                                                                                ))
+                                                                                .text_size(px(10.5))
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                                )
+                                                                                .text_color(
+                                                                                    to_gpui(
+                                                                                        theme
+                                                                                            .math
+                                                                                            .exact,
+                                                                                    ),
+                                                                                )
+                                                                                .child(cat_badge),
                                                                         )
-                                                                        .text_size(px(11.0))
-                                                                        .font_weight(
-                                                                            gpui::FontWeight::MEDIUM,
-                                                                        )
-                                                                        .text_color(to_gpui(c.text))
-                                                                        .child(entry.syntax_badge),
+                                                                        .child(
+                                                                            div()
+                                                                                .px(px(8.0))
+                                                                                .py(px(2.5))
+                                                                                .rounded_full()
+                                                                                .bg(to_gpui(c.card))
+                                                                                .border_1()
+                                                                                .border_color(
+                                                                                    to_gpui(
+                                                                                        c.border,
+                                                                                    ),
+                                                                                )
+                                                                                .font_family(
+                                                                                    CODE_FONT_FAMILY,
+                                                                                )
+                                                                                .text_size(px(11.0))
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::MEDIUM,
+                                                                                )
+                                                                                .text_color(
+                                                                                    to_gpui(c.text),
+                                                                                )
+                                                                                .child(
+                                                                                    entry
+                                                                                        .syntax_badge,
+                                                                                ),
+                                                                        ),
                                                                 ),
                                                         )
-                                                        // Real 2D MathView formula showcase card (auto-fitted + left-clip-free scroll)
+                                                        // Real 2D MathView formula showcase card
                                                         .child(
                                                             div()
                                                                 .id("palette-formula-showcase")
@@ -5787,6 +6072,39 @@ impl MathrixWorkspace {
                                                                         ),
                                                                 ),
                                                         )
+                                                        // Parameter Guide (explains every argument clearly)
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .px(px(11.0))
+                                                                .py(px(8.0))
+                                                                .rounded(px(10.0))
+                                                                .bg(to_gpui(c.card))
+                                                                .border_1()
+                                                                .border_color(to_gpui(
+                                                                    c.primary.with_alpha(0.32),
+                                                                ))
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(3.0))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.5))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(to_gpui(
+                                                                            c.primary,
+                                                                        ))
+                                                                        .child(params_heading),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(12.0))
+                                                                        .text_color(to_gpui(c.text))
+                                                                        .child(params_text),
+                                                                ),
+                                                        )
                                                         // How to use & concrete example
                                                         .child(
                                                             div()
@@ -5838,64 +6156,108 @@ impl MathrixWorkspace {
                                                         ),
                                                 ),
                                         )
-                                        // 1-click Insert Template + Try Example buttons (pinned)
+                                        // 1-click Insert Template + Try Example + Open Interactive Tool buttons
                                         .child(
                                             div()
                                                 .flex_shrink_0()
                                                 .w_full()
                                                 .flex()
-                                                .items_center()
-                                                .gap(px(10.0))
+                                                .flex_col()
+                                                .gap(px(8.0))
                                                 .child(
                                                     div()
-                                                        .id("ref-insert-template")
-                                                        .cursor_pointer()
-                                                        .flex_1()
-                                                        .px(px(14.0))
-                                                        .py(px(9.0))
-                                                        .rounded(px(10.0))
-                                                        .bg(to_gpui(c.chip_primary_bg))
+                                                        .w_full()
                                                         .flex()
                                                         .items_center()
-                                                        .justify_center()
-                                                        .text_size(px(13.0))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(to_gpui(c.chip_primary_text))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.insert_reference_template(
-                                                                    entry, window, cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(insert_btn_label),
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            div()
+                                                                .id("ref-insert-template")
+                                                                .cursor_pointer()
+                                                                .flex_1()
+                                                                .px(px(12.0))
+                                                                .py(px(8.5))
+                                                                .rounded(px(10.0))
+                                                                .bg(to_gpui(c.chip_primary_bg))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(12.5))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(to_gpui(
+                                                                    c.chip_primary_text,
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.insert_reference_template(
+                                                                            entry, window, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(insert_btn_label),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("ref-try-example")
+                                                                .cursor_pointer()
+                                                                .flex_1()
+                                                                .px(px(12.0))
+                                                                .py(px(8.5))
+                                                                .rounded(px(10.0))
+                                                                .bg(to_gpui(c.card))
+                                                                .border_1()
+                                                                .border_color(to_gpui(c.border))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(12.5))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(to_gpui(c.text))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.try_reference_example(
+                                                                            entry, window, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(try_btn_label),
+                                                        ),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .id("ref-try-example")
-                                                        .cursor_pointer()
-                                                        .flex_1()
-                                                        .px(px(14.0))
-                                                        .py(px(9.0))
-                                                        .rounded(px(10.0))
-                                                        .bg(to_gpui(c.card))
-                                                        .border_1()
-                                                        .border_color(to_gpui(c.border))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_size(px(13.0))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(to_gpui(c.text))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.try_reference_example(
-                                                                    entry, window, cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(try_btn_label),
-                                                ),
+                                                .when_some(interactive, |col, target| {
+                                                    col.child(
+                                                        div()
+                                                            .id("ref-open-interactive-tool")
+                                                            .cursor_pointer()
+                                                            .w_full()
+                                                            .px(px(12.0))
+                                                            .py(px(8.0))
+                                                            .rounded(px(10.0))
+                                                            .bg(to_gpui(theme.math.exact_badge))
+                                                            .border_1()
+                                                            .border_color(to_gpui(
+                                                                c.primary.with_alpha(0.36),
+                                                            ))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .gap(px(6.0))
+                                                            .text_size(px(12.5))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(to_gpui(theme.math.exact))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.open_interactive_target(
+                                                                        target, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(open_tool_label),
+                                                    )
+                                                }),
                                         ),
                                 )
                             }),
@@ -6959,66 +7321,61 @@ impl Render for MathrixWorkspace {
                         ),
                 )
             })
-            // Main Body: Microsoft Math 4.0-style left collapsible 6-tab Keypad + spacious Worksheet
-            // OR dedicated GeoGebra-style Graphing Studio
-            .when(is_worksheet, |root| {
-                root.child(
-                    div()
-                        .flex_1()
-                        .w_full()
-                        .min_h(px(0.0))
-                        .flex()
-                        .flex_row()
-                        .when(self.keypad_open, |row| {
-                            row.child(self.render_left_keypad(&theme, cx))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .h_full()
-                                .min_h(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .w_full()
-                                        .min_h(px(0.0))
-                                        .relative()
-                                        .child(render_canvas_grid(&theme))
-                                        .child(
-                                            div()
-                                                .id("worksheet-scroll")
-                                                .size_full()
-                                                .overflow_y_scroll()
-                                                .track_scroll(&self.scroll_handle)
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .flex_shrink_0()
-                                                        .px(px(28.0))
-                                                        .py(px(24.0))
-                                                        .flex()
-                                                        .flex_col()
-                                                        .items_center()
-                                                        .gap(px(16.0))
-                                                        .when(is_empty, |area| {
-                                                            area.child(
-                                                                self.render_welcome(&theme, cx),
-                                                            )
-                                                        })
-                                                        .children(cell_views)
-                                                        .child(div().h(px(12.0)).flex_shrink_0()),
-                                                ),
-                                        ),
-                                )
-                                .child(self.render_bottom_bar(&theme, window, cx)),
-                        ),
-                )
-            })
-            .when(!is_worksheet, |root| {
-                root.child(self.render_graphing_page(&theme, cx))
+            // Main Body: 4-Tab Studio (Worksheet | Graphing | Solvers | Proofs)
+            .child(match self.active_page {
+                AppPage::Worksheet => div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .when(self.keypad_open, |row| {
+                        row.child(self.render_left_keypad(&theme, cx))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .min_h(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .min_h(px(0.0))
+                                    .relative()
+                                    .child(render_canvas_grid(&theme))
+                                    .child(
+                                        div()
+                                            .id("worksheet-scroll")
+                                            .size_full()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.scroll_handle)
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex_shrink_0()
+                                                    .px(px(28.0))
+                                                    .py(px(24.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .items_center()
+                                                    .gap(px(16.0))
+                                                    .when(is_empty, |area| {
+                                                        area.child(self.render_welcome(&theme, cx))
+                                                    })
+                                                    .children(cell_views)
+                                                    .child(div().h(px(12.0)).flex_shrink_0()),
+                                            ),
+                                    ),
+                            )
+                            .child(self.render_bottom_bar(&theme, window, cx)),
+                    ),
+                AppPage::Graphing => self.render_graphing_page(&theme, cx),
+                AppPage::Solvers => self.render_solvers_page(&theme, cx),
+                AppPage::Proofs => self.render_proofs_page(&theme, cx),
             })
             .when_some(fs_overlay, |root, overlay| {
                 root.child(self.render_fullscreen_plot_modal(&overlay, &theme, cx))
@@ -7170,7 +7527,11 @@ fn top_pill(
         .child(label)
 }
 
-fn segment_item(label: &'static str, active: bool, c: &mathrix_theme::ThemeColors) -> gpui::Div {
+fn segment_item(
+    label: impl Into<SharedString>,
+    active: bool,
+    c: &mathrix_theme::ThemeColors,
+) -> gpui::Div {
     div()
         .h(px(24.0))
         .px(px(8.0))
@@ -7186,7 +7547,7 @@ fn segment_item(label: &'static str, active: bool, c: &mathrix_theme::ThemeColor
             gpui::FontWeight::MEDIUM
         })
         .text_color(to_gpui(if active { c.chip_primary_text } else { c.muted }))
-        .child(label)
+        .child(label.into())
 }
 
 /// Domain toggle segment (`ℝ` / `ℂ`) rendered strictly in embedded `STIX Two Math` with equal
@@ -7637,6 +7998,16 @@ mod tests {
             QaView::parse("graphing_complex"),
             Some(QaView::GraphingComplex)
         );
+        assert_eq!(
+            QaView::parse("solvers_triangle"),
+            Some(QaView::SolversTriangle)
+        );
+        assert_eq!(QaView::parse("solvers_matrix"), Some(QaView::SolversMatrix));
+        assert_eq!(
+            QaView::parse("proofs_topology"),
+            Some(QaView::ProofsTopology)
+        );
+        assert_eq!(QaView::parse("proofs_verdict"), Some(QaView::ProofsVerdict));
         assert_eq!(QaView::parse("unknown"), None);
 
         assert_eq!(GraphMode::Plot2D.sidebar_title(3, false), "Curves (3)");

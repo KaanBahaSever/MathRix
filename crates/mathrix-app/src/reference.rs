@@ -4,6 +4,72 @@
 use mathrix_proto::LangDto;
 
 use crate::i18n::fold_turkish_search;
+use crate::proofs_ui::ProofsTab;
+use crate::solvers_ui::SolverTool;
+
+/// Category filter tab inside the unified `Ctrl+K` Search / Reference modal.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum RefCategory {
+    #[default]
+    All,
+    Algebra,
+    Calculus,
+    Matrix,
+    NumberTheory,
+    StatsUnits,
+    Proofs,
+    Commands,
+}
+
+impl RefCategory {
+    pub(crate) const FILTER_TABS: [Self; 8] = [
+        Self::All,
+        Self::Algebra,
+        Self::Calculus,
+        Self::Matrix,
+        Self::NumberTheory,
+        Self::StatsUnits,
+        Self::Proofs,
+        Self::Commands,
+    ];
+
+    pub(crate) const REFERENCE_GROUPS: [Self; 6] = [
+        Self::Algebra,
+        Self::Calculus,
+        Self::Matrix,
+        Self::NumberTheory,
+        Self::StatsUnits,
+        Self::Proofs,
+    ];
+
+    pub(crate) const fn label(self, lang: LangDto) -> &'static str {
+        match (self, lang) {
+            (Self::All, LangDto::En) => "All",
+            (Self::All, LangDto::Tr) => "Tümü",
+            (Self::Algebra, LangDto::En) => "Algebra",
+            (Self::Algebra, LangDto::Tr) => "Cebir",
+            (Self::Calculus, LangDto::En) => "Calculus",
+            (Self::Calculus, LangDto::Tr) => "Kalkülüs",
+            (Self::Matrix, LangDto::En) => "Matrix",
+            (Self::Matrix, LangDto::Tr) => "Matris",
+            (Self::NumberTheory, LangDto::En) => "Numbers",
+            (Self::NumberTheory, LangDto::Tr) => "Sayılar",
+            (Self::StatsUnits, LangDto::En) => "Stats & Units",
+            (Self::StatsUnits, LangDto::Tr) => "İst. & Birim",
+            (Self::Proofs, LangDto::En) => "Proofs",
+            (Self::Proofs, LangDto::Tr) => "İspatlar",
+            (Self::Commands, LangDto::En) => "Commands",
+            (Self::Commands, LangDto::Tr) => "Komutlar",
+        }
+    }
+}
+
+/// Interactive studio page/tool opened directly from a `Ctrl+K` reference card.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InteractiveTarget {
+    Solver(SolverTool),
+    Proof(ProofsTab),
+}
 
 /// A single structured mathematical reference card shown inside the unified `Ctrl+K` search modal.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -60,6 +126,293 @@ impl MathReferenceEntry {
             || fold_turkish_search(self.keywords).contains(folded_query)
             || fold_turkish_search(self.what_en).contains(folded_query)
             || fold_turkish_search(self.what_tr).contains(folded_query)
+            || fold_turkish_search(self.params_guide(LangDto::En)).contains(folded_query)
+            || fold_turkish_search(self.params_guide(LangDto::Tr)).contains(folded_query)
+    }
+
+    /// Structured category for grouping and filtering in `Ctrl+K`.
+    pub(crate) fn category(&self) -> RefCategory {
+        match self.id {
+            "derivative" | "second_derivative" | "limit" | "integral" | "definite_integral"
+            | "dsolve" | "rk45" | "root_newton" | "frenet" | "residue" | "is_convex" => {
+                RefCategory::Calculus
+            }
+            "matrix" | "det" | "inv" | "rref" | "eig" => RefCategory::Matrix,
+            "isprime" | "factor" | "gcd" | "modpow" | "totient" | "crt" | "ec_mul"
+            | "hamming_encode" => RefCategory::NumberTheory,
+            "convert" | "lp_solve" | "black_scholes" | "linreg" | "markov_stationary" => {
+                RefCategory::StatsUnits
+            }
+            "lebesgue_measure" | "topology_check" | "group_check" | "tautology" | "proof_check" => {
+                RefCategory::Proofs
+            }
+            _ => RefCategory::Algebra,
+        }
+    }
+
+    /// Explicit human-readable parameter breakdown surfaced in the `Ctrl+K` detail pane.
+    pub(crate) fn params_guide(&self, lang: LangDto) -> &'static str {
+        let tr = lang == LangDto::Tr;
+        match (self.id, tr) {
+            ("comb", false) => {
+                "n = total distinct items (integer ≥ 0) · k = items chosen (0 ≤ k ≤ n)"
+            }
+            ("comb", true) => {
+                "n = toplam eleman sayısı (tamsayı ≥ 0) · k = seçilen sayı (0 ≤ k ≤ n)"
+            }
+            ("perm", false) => "n = total distinct items · k = ordered slots filled (0 ≤ k ≤ n)",
+            ("perm", true) => {
+                "n = toplam eleman sayısı · k = sıralı seçilen eleman sayısı (0 ≤ k ≤ n)"
+            }
+            ("factorial", false) => "n = non-negative integer (e.g. 52!)",
+            ("factorial", true) => "n = negatif olmayan tamsayı (örn. 52!)",
+            ("derivative", false) => {
+                "expr = expression to differentiate · var = differentiation variable (e.g. x)"
+            }
+            ("derivative", true) => "expr = türevi alınacak ifade · var = türev değişkeni (örn. x)",
+            ("second_derivative", false) => {
+                "expr = expression · var = variable · order = integer derivative order n ≥ 1"
+            }
+            ("second_derivative", true) => {
+                "expr = ifade · var = değişken · order = türev mertebesi n ≥ 1"
+            }
+            ("sqrt", false) => {
+                "x = radicand expression (simplified exactly with perfect-square extraction)"
+            }
+            ("sqrt", true) => "x = kök içi ifade (tam kareler çıkarılarak tam sadeleştirilir)",
+            ("nthroot", false) => "n = root index (e.g. 3 for cube root) · x = radicand expression",
+            ("nthroot", true) => "n = kök derecesi (küpkök için 3) · x = kök içi ifade",
+            ("solve", false) => {
+                "lhs = rhs — equation written directly (solved for its primary variable in ℝ or ℂ)"
+            }
+            ("solve", true) => {
+                "sol = sağ — doğrudan denklem yazın (ℝ veya ℂ kümesinde otomatik çözülür)"
+            }
+            ("expand", false) => {
+                "expr = product or binomial power to expand into canonical polynomial form"
+            }
+            ("expand", true) => {
+                "expr = çarpım veya binom kuvveti (kanonik polinom biçimine açılır)"
+            }
+            ("abs", false) => "x = real/complex number or symbolic expression for |x|",
+            ("abs", true) => "x = mutlak değeri alınacak sayı veya sembolik ifade |x|",
+            ("log", false) => {
+                "b = logarithm base (> 0, ≠ 1) · x = positive argument (omit b for base 10; use ln(x) for base e)"
+            }
+            ("log", true) => {
+                "b = logaritma tabanı (> 0, ≠ 1) · x = argüman (10 tabanı için tek argüman, e tabanı için ln(x))"
+            }
+            ("polar", false) => {
+                "r = f(theta) — radius as a function of angle θ (use polar_slope(f(theta), theta) for dy/dx)"
+            }
+            ("polar", true) => {
+                "r = f(theta) — θ açısına bağlı yarıçap (teğet eğimi için polar_slope(f(theta), theta))"
+            }
+            ("trig", false) => {
+                "x = angle in active Deg/Rad mode, or append explicit ° (e.g. sin(30°))"
+            }
+            ("trig", true) => "x = aktif Deg/Rad modunda açı veya açık ° sembolü (örn. sin(30°))",
+            ("huge_pow", false) => {
+                "a = base · b = exponent (automatically guards against OOM on huge towers)"
+            }
+            ("huge_pow", true) => {
+                "a = taban · b = üs (dev kuvvetlerde bellek taşmasına karşı otomatik korumalı)"
+            }
+            ("limit", false) => {
+                "expr = function · var = variable · point = target (or inf / -inf) · [dir] = optional plus/minus"
+            }
+            ("limit", true) => {
+                "expr = fonksiyon · var = değişken · point = hedef nokta (veya inf) · [dir] = opsiyonel plus/minus"
+            }
+            ("isprime", false) => "n = integer to test deterministically (64-bit MR + BPSW)",
+            ("isprime", true) => "n = asallığı deterministik sınanacak tamsayı",
+            ("factor", false) => "n = integer to decompose into prime powers",
+            ("factor", true) => "n = asal çarpanlarına ayrılacak tamsayı",
+            ("gcd", false) => {
+                "a, b = integers for greatest common divisor (also lcm(a, b), egcd(a, b))"
+            }
+            ("gcd", true) => "a, b = EBOB alınacak tamsayılar (ayrıca lcm(a, b), egcd(a, b))",
+            ("modpow", false) => {
+                "base = a · exp = non-negative exponent e · modulus = m > 0  ⇒  a^e mod m"
+            }
+            ("modpow", true) => "taban = a · üs = e ≥ 0 · mod = m > 0  ⇒  a^e mod m",
+            ("totient", false) => {
+                "n = positive integer for Euler's φ(n) (count of k ≤ n coprime to n)"
+            }
+            ("totient", true) => "n = pozitif tamsayı — n ile aralarında asal k ≤ n sayısı φ(n)",
+            ("crt", false) => {
+                "r1, m1, r2, m2 = remainders & moduli for x ≡ r1 (mod m1) and x ≡ r2 (mod m2)"
+            }
+            ("crt", true) => {
+                "r1, m1, r2, m2 = x ≡ r1 (mod m1) ve x ≡ r2 (mod m2) kalan ve modülleri"
+            }
+            ("integral", false) => "expr = integrand · var = integration variable (e.g. x)",
+            ("integral", true) => {
+                "expr = integrali alınacak ifade · var = integral değişkeni (örn. x)"
+            }
+            ("definite_integral", false) => {
+                "expr = integrand · var = variable · a = lower bound · b = upper bound (supports ±inf)"
+            }
+            ("definite_integral", true) => {
+                "expr = ifade · var = değişken · a = alt sınır · b = üst sınır (±inf destekli)"
+            }
+            ("matrix", false) => {
+                "[[r1c1, r1c2], [r2c1, r2c2]] = row-major nested brackets (exact rational entries supported)"
+            }
+            ("matrix", true) => {
+                "[[s1k1, s1k2], [s2k1, s2k2]] = satır bazlı iç içe köşeli parantezler (tam kesir destekli)"
+            }
+            ("det", false) => "A = square n×n matrix (exact fraction-free rational determinant)",
+            ("det", true) => {
+                "A = kare n×n matris (sıfır yuvarlama hatalı tam rasyonel determinant)"
+            }
+            ("inv", false) => "A = invertible square n×n matrix (det(A) ≠ 0)",
+            ("inv", true) => "A = tersinir kare n×n matris (det(A) ≠ 0)",
+            ("rref", false) => "A = any m×n matrix to reduce to exact Reduced Row Echelon Form",
+            ("rref", true) => "A = herhangi bir m×n matris (tam indirgenmiş satır basamak biçimi)",
+            ("eig", false) => {
+                "A = square matrix (exact algebraic roots for 2×2; Francis QR for n×n in ℝ/ℂ)"
+            }
+            ("eig", true) => {
+                "A = kare matris (2×2 için tam cebirsel kökler; n×n için ℝ/ℂ Francis QR)"
+            }
+            ("convert", false) => {
+                "val = numeric value · \"from\" = source unit string · \"to\" = target unit string (e.g. \"km/h\", \"m/s\")"
+            }
+            ("convert", true) => {
+                "val = sayısal değer · \"from\" = kaynak birim · \"to\" = hedef birim (örn. \"km/h\", \"m/s\")"
+            }
+            ("dsolve", false) => {
+                "eq = ODE using y', y'' · dep = y · indep = x · [IVPs] = optional y(0)=1, y'(0)=0"
+            }
+            ("dsolve", true) => {
+                "eq = y', y'' içeren ODE · dep = y · indep = x · [IVP] = opsiyonel y(0)=1, y'(0)=0"
+            }
+            ("rk45", false) => {
+                "f(x,y) = slope dy/dx · x, y = vars · x0 = start · y0 = initial value · x1 = target x"
+            }
+            ("rk45", true) => {
+                "f(x,y) = dy/dx eğimi · x, y = değişkenler · x0 = başlangıç · y0 = başlangıç değeri · x1 = hedef"
+            }
+            ("root_newton", false) => {
+                "f(x) = function · x = variable · x0 = initial guess for Newton–Raphson"
+            }
+            ("root_newton", true) => {
+                "f(x) = fonksiyon · x = değişken · x0 = Newton–Raphson başlangıç tahmini"
+            }
+            ("lp_solve", false) => {
+                "c = objective coeffs [c1, c2] · A = constraint matrix · b = RHS bounds (maximizes c·x, A·x ≤ b, x ≥ 0)"
+            }
+            ("lp_solve", true) => {
+                "c = amaç katsayıları [c1, c2] · A = kısıt matrisi · b = sağ taraf sınırları (c·x maks, A·x ≤ b, x ≥ 0)"
+            }
+            ("black_scholes", false) => {
+                "S = spot price · K = strike · r = risk-free rate · sigma = volatility · T = years to maturity"
+            }
+            ("black_scholes", true) => {
+                "S = spot fiyat · K = kullanım fiyatı · r = risksiz faiz · sigma = oynaklık · T = vade (yıl)"
+            }
+            ("frenet", false) => "[x(t), y(t), z(t)] = 3D space curve vector · t = curve parameter",
+            ("frenet", true) => {
+                "[x(t), y(t), z(t)] = 3B uzay eğrisi vektörü · t = eğri parametresi"
+            }
+            ("residue", false) => {
+                "f(z) = complex function · z = complex variable · z0 = isolated pole point"
+            }
+            ("residue", true) => {
+                "f(z) = kompleks fonksiyon · z = kompleks değişken · z0 = izole kutup noktası"
+            }
+            ("ec_mul", false) => {
+                "p = prime modulus · a, b = curve y² = x³ + ax + b · x, y = point P · k = scalar multiplier"
+            }
+            ("ec_mul", true) => {
+                "p = asal modül · a, b = y² = x³ + ax + b katsayıları · x, y = P noktası · k = skaler çarpan"
+            }
+            ("hamming_encode", false) => {
+                "[b0, b1, b2, b3] = 4 binary data bits (0 or 1) encoded into a 7-bit Hamming(7,4) codeword"
+            }
+            ("hamming_encode", true) => {
+                "[b0, b1, b2, b3] = 4 ikili veri biti (0 veya 1) — 7-bitlik Hamming(7,4) kod sözcüğü üretir"
+            }
+            ("lebesgue_measure", false) => {
+                "\"set\" = 1D real set string: \"[0, 1] U [2, 3]\", \"cantor\", \"fat_cantor(1/3)\", \"harmonic\", \"Q\", \"R\\\\Q\""
+            }
+            ("lebesgue_measure", true) => {
+                "\"küme\" = 1B gerçel küme: \"[0, 1] U [2, 3]\", \"cantor\", \"fat_cantor(1/3)\", \"harmonic\", \"Q\", \"R\\\\Q\""
+            }
+            ("topology_check", false) => {
+                "n = |X| base set size (ground set X = {0, 1, ..., n−1}) · \"opens\" = family τ of open subsets (e.g. \"[[], [1], [0, 1]]\")"
+            }
+            ("topology_check", true) => {
+                "n = |X| taban küme boyutu (X = {0, 1, ..., n−1}) · \"opens\" = açık kümeler ailesi τ (örn. \"[[], [1], [0, 1]]\")"
+            }
+            ("group_check", false) => {
+                "table = n×n Cayley multiplication table with entries in 0..n−1 (for rings: ring_check(add_table, mul_table))"
+            }
+            ("group_check", true) => {
+                "tablo = 0..n−1 elemanlı n×n Cayley çarpım tablosu (halkalar için: ring_check(toplama, çarpma))"
+            }
+            ("tautology", false) => {
+                "\"formula\" = propositional logic expression using & (AND), | (OR), ! (NOT), -> (implies), <-> (iff)"
+            }
+            ("tautology", true) => {
+                "\"formül\" = & (VE), | (VEYA), ! (DEĞİL), -> (ise), <-> (ancak) içeren önerme mantığı ifadesi"
+            }
+            ("proof_check", false) => {
+                "[\"step1\", \"step2\", ...] = chained equalities/inequalities, induction (\"base:\", \"step:\"), or \"eps_delta: ...\""
+            }
+            ("proof_check", true) => {
+                "[\"adım1\", \"adım2\", ...] = zincirli eşitlik/eşitsizlik, tümevarım (\"base:\", \"step:\") veya \"eps_delta: ...\""
+            }
+            ("linreg", false) => {
+                "xs = predictor data vector [x1, ..., xn] · ys = response vector [y1, ..., yn] (same length ≥ 2)"
+            }
+            ("linreg", true) => {
+                "xs = bağımsız veri vektörü [x1, ..., xn] · ys = bağımlı vektör [y1, ..., yn] (eşit uzunluk ≥ 2)"
+            }
+            ("markov_stationary", false) => {
+                "P = n×n row-stochastic transition matrix (each row sums to 1)"
+            }
+            ("markov_stationary", true) => {
+                "P = n×n satır-stokastik geçiş matrisi (her satırın toplamı 1)"
+            }
+            ("is_convex", false) => {
+                "f = scalar function · var = variable x (or vector [x, y] for Hessian convexity check)"
+            }
+            ("is_convex", true) => {
+                "f = skaler fonksiyon · var = değişken x (veya Hessian dışbükeylik testi için [x, y])"
+            }
+            ("triangle_solve", false) => {
+                "\"kind\" = \"SSS\" | \"SAS\" | \"ASA\" | \"AAS\" | \"SSA\" · p1, p2, p3 = 3 given sides/angles in order"
+            }
+            ("triangle_solve", true) => {
+                "\"tür\" = \"SSS\" | \"SAS\" | \"ASA\" | \"AAS\" | \"SSA\" · p1, p2, p3 = sırayla verilen 3 kenar/açı"
+            }
+            (_, false) => "Fill in each □ placeholder slot (press Tab to cycle slots).",
+            (_, true) => "Her □ kutusunu doldurun (kutular arasında Tab ile gezebilirsiniz).",
+        }
+    }
+
+    /// Optional 1-click deep link from `Ctrl+K` straight into the matching `Solvers` or `Proofs` UI.
+    pub(crate) fn interactive_target(&self) -> Option<InteractiveTarget> {
+        match self.id {
+            "solve" | "abs" | "expand" => Some(InteractiveTarget::Solver(SolverTool::Equation)),
+            "triangle_solve" => Some(InteractiveTarget::Solver(SolverTool::Triangle)),
+            "matrix" | "det" | "inv" | "rref" | "eig" => {
+                Some(InteractiveTarget::Solver(SolverTool::Matrix))
+            }
+            "convert" => Some(InteractiveTarget::Solver(SolverTool::Units)),
+            "derivative" | "second_derivative" | "integral" | "definite_integral" | "limit"
+            | "dsolve" | "rk45" => Some(InteractiveTarget::Solver(SolverTool::CalculusOde)),
+            "isprime" | "factor" | "gcd" | "modpow" | "totient" | "crt" | "linreg" => {
+                Some(InteractiveTarget::Solver(SolverTool::NumberStats))
+            }
+            "proof_check" | "tautology" => Some(InteractiveTarget::Proof(ProofsTab::Verifier)),
+            "topology_check" => Some(InteractiveTarget::Proof(ProofsTab::Topology)),
+            "lebesgue_measure" => Some(InteractiveTarget::Proof(ProofsTab::SigmaMeasure)),
+            "group_check" => Some(InteractiveTarget::Proof(ProofsTab::GroupsRings)),
+            _ => None,
+        }
     }
 }
 
@@ -727,10 +1080,23 @@ pub(crate) const MATH_REFERENCE: &[MathReferenceEntry] = &[
 
 /// Searches [`MATH_REFERENCE`] using Turkish-aware case folding.
 pub(crate) fn search_math_reference(query: &str) -> Vec<&'static MathReferenceEntry> {
+    search_math_reference_by_category(query, RefCategory::All)
+}
+
+/// Searches [`MATH_REFERENCE`] filtered by [`RefCategory`] using Turkish-aware case folding.
+pub(crate) fn search_math_reference_by_category(
+    query: &str,
+    cat: RefCategory,
+) -> Vec<&'static MathReferenceEntry> {
+    if cat == RefCategory::Commands {
+        return Vec::new();
+    }
     let folded = fold_turkish_search(query.trim());
     MATH_REFERENCE
         .iter()
-        .filter(|entry| entry.matches_folded(&folded))
+        .filter(|entry| {
+            (cat == RefCategory::All || entry.category() == cat) && entry.matches_folded(&folded)
+        })
         .collect()
 }
 
@@ -1174,6 +1540,23 @@ mod tests {
         }
 
         assert_eq!(KeypadTab::ALL.len(), 6);
+        for entry in MATH_REFERENCE {
+            assert!(!entry.params_guide(LangDto::En).is_empty());
+            assert!(!entry.params_guide(LangDto::Tr).is_empty());
+            assert!(RefCategory::REFERENCE_GROUPS.contains(&entry.category()));
+        }
+        let topo = MATH_REFERENCE
+            .iter()
+            .find(|e| e.id == "topology_check")
+            .expect("topology_check ref exists");
+        assert!(topo.params_guide(LangDto::En).contains("|X|"));
+        assert!(topo.params_guide(LangDto::Tr).contains("|X|"));
+        assert_eq!(
+            topo.interactive_target(),
+            Some(InteractiveTarget::Proof(ProofsTab::Topology))
+        );
+        assert!(search_math_reference_by_category("", RefCategory::Commands).is_empty());
+        assert!(!search_math_reference_by_category("", RefCategory::Proofs).is_empty());
         for tab in KeypadTab::ALL {
             assert!(!tab.keys().is_empty());
             for key in tab.keys() {
