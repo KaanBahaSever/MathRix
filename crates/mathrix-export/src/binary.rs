@@ -621,14 +621,18 @@ fn emit_math_box_pdf_ops(out: &mut String, math_box: &MathBox, origin_x_pt: f32,
             LayoutItem::RadicalPath {
                 points,
                 stroke_width,
+                font_size,
                 ..
             } if points.len() >= 4 => {
                 let hook_right = points[3][0];
                 let overbar_y = points[3][1] - *stroke_width * 0.5;
                 let box_bot = points[2][1];
                 let target_h = (box_bot - overbar_y).max(12.0);
-                let base_fs =
-                    (*stroke_width / stix.metrics().radical_rule_thickness).clamp(10.0, 48.0);
+                let base_fs = if font_size.is_finite() && *font_size > 0.0 {
+                    font_size.clamp(6.0, 256.0)
+                } else {
+                    (*stroke_width / stix.metrics().radical_rule_thickness).clamp(6.0, 256.0)
+                };
                 if let Some(vc) = stix.build_vertical_glyph('\u{221A}', target_h, base_fs) {
                     let du_to_pt = base_fs / stix.upm();
                     let overbar_top_pt = top_y_pt - overbar_y;
@@ -649,6 +653,7 @@ fn emit_math_box_pdf_ops(out: &mut String, math_box: &MathBox, origin_x_pt: f32,
             LayoutItem::IntegralPath {
                 points,
                 stroke_width,
+                font_size,
                 ..
             } if points.len() >= 2 => {
                 let mut min_x = f32::INFINITY;
@@ -663,7 +668,11 @@ fn emit_math_box_pdf_ops(out: &mut String, math_box: &MathBox, origin_x_pt: f32,
                 }
                 let bw = (max_x - min_x).max(8.0);
                 let bh = (max_y - min_y).max(16.0);
-                let base_fs = (*stroke_width / 0.088).clamp(12.0, 48.0);
+                let base_fs = if font_size.is_finite() && *font_size > 0.0 {
+                    font_size.clamp(6.0, 256.0)
+                } else {
+                    (*stroke_width / 0.088).clamp(6.0, 256.0)
+                };
                 if let Some(vc) = stix.build_vertical_glyph('\u{222B}', bh, base_fs) {
                     let du_to_pt = base_fs / stix.upm();
                     let vc_w = (vc.x_max_du - vc.x_min_du).max(vc.width_du) * du_to_pt;
@@ -692,10 +701,14 @@ fn emit_math_box_pdf_ops(out: &mut String, math_box: &MathBox, origin_x_pt: f32,
                 width,
                 height,
                 stroke_width,
+                font_size,
                 ..
             } if *width > 0.0 && *height > 0.0 => {
-                let base_fs =
-                    (*stroke_width / stix.metrics().fraction_rule_thickness).clamp(11.0, 48.0);
+                let base_fs = if font_size.is_finite() && *font_size > 0.0 {
+                    font_size.clamp(6.0, 256.0)
+                } else {
+                    (*stroke_width / stix.metrics().fraction_rule_thickness).clamp(6.0, 256.0)
+                };
                 let ch = StixMathFont::delim_char(*kind);
                 if let Some(vc) = stix.build_vertical_glyph(ch, *height, base_fs) {
                     let du_to_pt = base_fs / stix.upm();

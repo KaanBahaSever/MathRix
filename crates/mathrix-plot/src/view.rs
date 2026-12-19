@@ -17,7 +17,9 @@ use mathrix_proto::{PlotConfigDto, SceneKind};
 use mathrix_syntax::{ParseConfig, parse};
 use mathrix_theme::{HslaColor, Theme, ThemeMode};
 
-use crate::rich_scenes::{OrbitCamera, RichSceneData, compile_rich_scene, paint_rich_scene};
+use crate::rich_scenes::{
+    OrbitCamera, RichSceneData, compile_rich_scene_with_options, paint_rich_scene,
+};
 use crate::viewport::{
     MAX_SPAN, POLAR_SPOKE_DEGREES, PlotViewport, clip_segment_rect, format_tick_label, nice_ticks,
     polar_radii,
@@ -362,6 +364,7 @@ pub struct PlotView {
     hover_world: Option<(f64, f64)>,
     drag_last: Option<Point<Pixels>>,
     canvas_bounds: Arc<Mutex<Bounds<Pixels>>>,
+    last_domain_aspect: f32,
     labels: PlotLabels,
 }
 
@@ -402,6 +405,7 @@ impl PlotView {
                 point(px(0.0), px(0.0)),
                 size(px(420.0), px(460.0)),
             ))),
+            last_domain_aspect: 0.0,
             labels: PlotLabels::default(),
         }
     }
@@ -530,6 +534,21 @@ impl PlotView {
         Some(self.viewport.to_config(self.expr_label.clone()))
     }
 
+    /// Returns the current plot compilation error message, if the last scene failed to parse.
+    #[must_use]
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
+    /// Returns the currently displayed rich `(SceneKind, expr)` when a rich 3D/Field/Complex scene
+    /// is active.
+    #[must_use]
+    pub fn active_rich_scene(&self) -> Option<(SceneKind, &str)> {
+        self.rich_scene
+            .as_ref()
+            .map(|_| (self.viewport.kind, self.expr_label.as_str()))
+    }
+
     /// Compiles and displays a 2D Cartesian curve `y = f(x)` with optional exact root markers.
     pub fn set_curve_2d(
         &mut self,
@@ -597,16 +616,51 @@ impl PlotView {
             self.program = None;
             self.polylines = Arc::new(PlotPolylines::default());
             self.exact_roots.clear();
-            let vp = PlotViewport::from_config(cfg);
-            self.viewport = vp.clone();
-            self.default_viewport = vp.clone();
+            let mut vp = PlotViewport::from_config(cfg);
+            let aspect = self.canvas_aspect();
+            if cfg.kind == SceneKind::DomainColoring {
+                fit_equal_aspect_viewport(&mut vp, aspect);
+                self.last_domain_aspect = aspect;
+            } else {
+                self.last_domain_aspect = 0.0;
+            }
             self.orbit = OrbitCamera::default();
-            match compile_rich_scene(cfg.kind, &cfg.expr, &vp) {
+            match compile_rich_scene_with_options(cfg.kind, &cfg.expr, &vp, aspect, false) {
                 Ok(scene) => {
+                    // Auto-fit initial viewport for LP Polytope & Modular EC so pan/zoom and ticks
+                    // align cleanly with the actual feasible polygon / finite-field lattice.
+                    match &scene {
+                        RichSceneData::LpPolytope { polygon, .. } => {
+                            let mut max_x = 6.0_f64;
+                            let mut max_y = 6.0_f64;
+                            for &(px_v, py_v) in polygon {
+                                max_x = max_x.max(px_v * 1.25);
+                                max_y = max_y.max(py_v * 1.25);
+                            }
+                            vp.x_min = -max_x * 0.14;
+                            vp.x_max = max_x;
+                            vp.y_min = -max_y * 0.14;
+                            vp.y_max = max_y;
+                        }
+                        RichSceneData::ModularEC { p, .. } => {
+                            let pf = (*p as f64).max(5.0);
+                            let pad = (pf * 0.08).max(0.8);
+                            vp.x_min = -pad;
+                            vp.x_max = pf + pad;
+                            vp.y_min = -pad;
+                            vp.y_max = pf + pad;
+                            fit_equal_aspect_viewport(&mut vp, aspect);
+                        }
+                        _ => {}
+                    }
+                    self.viewport = vp.clone();
+                    self.default_viewport = vp;
                     self.rich_scene = Some(Arc::new(scene));
                     self.error_message = None;
                 }
                 Err(err) => {
+                    self.viewport = vp.clone();
+                    self.default_viewport = vp;
                     self.rich_scene = None;
                     self.error_message = Some(err);
                 }
@@ -649,8 +703,19 @@ impl PlotView {
         self.orbit = OrbitCamera::default();
         if let Some(rs) = &self.rich_scene {
             let kind = rs.kind();
+            let aspect = self.canvas_aspect();
+            if kind == SceneKind::DomainColoring {
+                fit_equal_aspect_viewport(&mut self.viewport, aspect);
+                self.last_domain_aspect = aspect;
+            }
             if !rs.is_3d()
-                && let Ok(rebuilt) = compile_rich_scene(kind, &self.expr_label, &self.viewport)
+                && let Ok(rebuilt) = compile_rich_scene_with_options(
+                    kind,
+                    &self.expr_label,
+                    &self.viewport,
+                    aspect,
+                    false,
+                )
             {
                 self.rich_scene = Some(Arc::new(rebuilt));
             }
@@ -711,6 +776,13 @@ impl PlotView {
             .map_or_else(|e| *e.into_inner(), |g| *g)
     }
 
+    fn canvas_aspect(&self) -> f32 {
+        let rect = self.canvas_rect();
+        let w = f32::from(rect.size.width).max(1.0);
+        let h = f32::from(rect.size.height).max(1.0);
+        (w / h).clamp(0.4, 2.5)
+    }
+
     fn has_active_plot(&self) -> bool {
         if self.rich_scene.is_some() {
             return true;
@@ -733,6 +805,26 @@ impl PlotView {
 
     fn on_mouse_up(&mut self, _ev: &MouseUpEvent, _w: &mut Window, cx: &mut Context<'_, Self>) {
         if self.drag_last.take().is_some() {
+            // Rebuild full-resolution DomainColoring / PhasePortrait once drag finishes so active
+            // dragging stays silky-smooth at 120 FPS with crisp final detail on release.
+            if let Some(rs) = &self.rich_scene {
+                let kind = rs.kind();
+                if matches!(kind, SceneKind::DomainColoring | SceneKind::PhasePortrait) {
+                    let aspect = self.canvas_aspect();
+                    if kind == SceneKind::DomainColoring {
+                        self.last_domain_aspect = aspect;
+                    }
+                    if let Ok(rebuilt) = compile_rich_scene_with_options(
+                        kind,
+                        &self.expr_label,
+                        &self.viewport,
+                        aspect,
+                        false,
+                    ) {
+                        self.rich_scene = Some(Arc::new(rebuilt));
+                    }
+                }
+            }
             cx.notify();
         }
     }
@@ -756,13 +848,16 @@ impl PlotView {
                     self.viewport.pan_pixels(dx, dy, w, h);
                     if let Some(rs) = &self.rich_scene {
                         let kind = rs.kind();
-                        if matches!(
-                            kind,
-                            SceneKind::VectorField
-                                | SceneKind::PhasePortrait
-                                | SceneKind::DomainColoring
-                        ) && let Ok(rebuilt) =
-                            compile_rich_scene(kind, &self.expr_label, &self.viewport)
+                        // DomainColoring slides its cached world-anchored bitmap at 120 FPS and
+                        // rebuilds on mouse-up; PhasePortrait previews arrows only during drag.
+                        if matches!(kind, SceneKind::VectorField | SceneKind::PhasePortrait)
+                            && let Ok(rebuilt) = compile_rich_scene_with_options(
+                                kind,
+                                &self.expr_label,
+                                &self.viewport,
+                                (w / h).clamp(0.4, 2.5),
+                                true,
+                            )
                         {
                             self.rich_scene = Some(Arc::new(rebuilt));
                         }
@@ -816,11 +911,20 @@ impl PlotView {
         self.viewport.zoom_at_local(factor, local_x, local_y, w, h);
         if let Some(rs) = &self.rich_scene {
             let kind = rs.kind();
+            let aspect = (w / h).clamp(0.4, 2.5);
+            if kind == SceneKind::DomainColoring {
+                self.last_domain_aspect = aspect;
+            }
             if matches!(
                 kind,
                 SceneKind::VectorField | SceneKind::PhasePortrait | SceneKind::DomainColoring
-            ) && let Ok(rebuilt) = compile_rich_scene(kind, &self.expr_label, &self.viewport)
-            {
+            ) && let Ok(rebuilt) = compile_rich_scene_with_options(
+                kind,
+                &self.expr_label,
+                &self.viewport,
+                aspect,
+                false,
+            ) {
                 self.rich_scene = Some(Arc::new(rebuilt));
             }
             cx.notify();
@@ -888,27 +992,104 @@ impl Render for PlotView {
             SceneKind::ModularEC => "Modular EC".to_owned(),
             _ => self.labels.title_2d.clone(),
         };
+        // Auto-snap DomainColoring aspect ratio whenever the real layout canvas aspect diverges
+        // from the bitmap's compiled aspect (> 6%) so unit circles stay geometrically circular!
+        let rect = self.canvas_rect();
+        let canvas_w = f32::from(rect.size.width).max(160.0);
+        let canvas_h = f32::from(rect.size.height).max(160.0);
+        let live_aspect = (canvas_w / canvas_h).clamp(0.4, 2.5);
+        if self.drag_last.is_none()
+            && self.viewport.kind == SceneKind::DomainColoring
+            && self.rich_scene.is_some()
+            && (live_aspect - self.last_domain_aspect).abs() > 0.06
+        {
+            fit_equal_aspect_viewport(&mut self.viewport, live_aspect);
+            self.last_domain_aspect = live_aspect;
+            if let Ok(rebuilt) = compile_rich_scene_with_options(
+                SceneKind::DomainColoring,
+                &self.expr_label,
+                &self.viewport,
+                live_aspect,
+                false,
+            ) {
+                self.rich_scene = Some(Arc::new(rebuilt));
+            }
+        }
+
         let reset_label = self.labels.reset_label.clone();
-        let hover_text = self.hover_world.map_or_else(
-            || match self.viewport.kind {
-                SceneKind::Polar2D => match self.angle_mode {
-                    AngleMode::Degree => format!("θ ∈ [0°, 360°] · {}", self.labels.hint_pan_zoom),
-                    AngleMode::Radian => format!("θ ∈ [0, 2π] · {}", self.labels.hint_pan_zoom),
+        let hover_text = match self.viewport.kind {
+            SceneKind::Surface3D | SceneKind::Frenet3D => {
+                let yaw_deg = self.orbit.yaw.to_degrees().rem_euclid(360.0);
+                let pitch_deg = self.orbit.pitch.to_degrees();
+                format!(
+                    "yaw {yaw_deg:.0}° · pitch {pitch_deg:.0}° · zoom {:.2}×  ·  drag to orbit · scroll to zoom",
+                    self.orbit.zoom
+                )
+            }
+            SceneKind::DomainColoring => self.hover_world.map_or_else(
+                || {
+                    format!(
+                        "Re ∈ [{}, {}]  ·  Im ∈ [{}, {}]  ·  {}",
+                        format_tick_label(self.viewport.x_min),
+                        format_tick_label(self.viewport.x_max),
+                        format_tick_label(self.viewport.y_min),
+                        format_tick_label(self.viewport.y_max),
+                        self.labels.hint_pan_zoom
+                    )
                 },
-                _ => format!(
-                    "x ∈ [{}, {}]  ·  y ∈ [{}, {}]  ·  {}",
-                    format_tick_label(self.viewport.x_min),
-                    format_tick_label(self.viewport.x_max),
-                    format_tick_label(self.viewport.y_min),
-                    format_tick_label(self.viewport.y_max),
-                    self.labels.hint_pan_zoom
-                ),
-            },
-            |(wx, wy)| {
-                self.viewport
-                    .format_hover_with_angle(wx, wy, self.angle_mode)
-            },
-        );
+                |(wx, wy)| {
+                    let sign = if wy < 0.0 { "−" } else { "+" };
+                    format!(
+                        "z = {:.3} {sign} {:.3}i   |z| = {:.3}",
+                        wx,
+                        wy.abs(),
+                        wx.hypot(wy)
+                    )
+                },
+            ),
+            SceneKind::ModularEC => {
+                if let Some(RichSceneData::ModularEC { p, a, b, order, .. }) =
+                    self.rich_scene.as_deref()
+                {
+                    if let Some((wx, wy)) = self.hover_world {
+                        format!(
+                            "E(𝔽_{p}): y² ≡ x³ + {a}x + {b}  ·  #E = {order}  ·  ({wx:.1}, {wy:.1})"
+                        )
+                    } else {
+                        format!(
+                            "E(𝔽_{p}): y² ≡ x³ + {a}x + {b} (mod {p})  ·  #E = {order}  ·  {}",
+                            self.labels.hint_pan_zoom
+                        )
+                    }
+                } else {
+                    self.labels.hint_pan_zoom.clone()
+                }
+            }
+            _ => self.hover_world.map_or_else(
+                || match self.viewport.kind {
+                    SceneKind::Polar2D => match self.angle_mode {
+                        AngleMode::Degree => {
+                            format!("θ ∈ [0°, 360°] · {}", self.labels.hint_pan_zoom)
+                        }
+                        AngleMode::Radian => {
+                            format!("θ ∈ [0, 2π] · {}", self.labels.hint_pan_zoom)
+                        }
+                    },
+                    _ => format!(
+                        "x ∈ [{}, {}]  ·  y ∈ [{}, {}]  ·  {}",
+                        format_tick_label(self.viewport.x_min),
+                        format_tick_label(self.viewport.x_max),
+                        format_tick_label(self.viewport.y_min),
+                        format_tick_label(self.viewport.y_max),
+                        self.labels.hint_pan_zoom
+                    ),
+                },
+                |(wx, wy)| {
+                    self.viewport
+                        .format_hover_with_angle(wx, wy, self.angle_mode)
+                },
+            ),
+        };
 
         let roots = self.combined_root_markers();
         let root_chips = if self.show_header {
@@ -939,10 +1120,6 @@ impl Render for PlotView {
         let has_plot = rich_snap.is_some() || !curves_snap.is_empty() || self.multi_mode;
         let show_header = self.show_header;
 
-        let rect = self.canvas_rect();
-        let canvas_w = f32::from(rect.size.width).max(160.0);
-        let canvas_h = f32::from(rect.size.height).max(160.0);
-
         // Adaptive tick density sized to the live canvas dimensions so ticks never crowd.
         let x_target = ((canvas_w / 78.0).floor() as usize).clamp(3, 8);
         let y_target = ((canvas_h / 54.0).floor() as usize).clamp(3, 8);
@@ -959,11 +1136,23 @@ impl Render for PlotView {
         let x_ticks_paint = Arc::clone(&x_ticks);
         let y_ticks_paint = Arc::clone(&y_ticks);
 
-        // Build clean, non-overlapping Cartesian tick labels (min 64px X spacing, 40px Y spacing).
-        let (x_positioned, y_positioned) = if has_plot && self.viewport.kind == SceneKind::Curve2D {
+        // Build clean, non-overlapping Cartesian tick labels for ALL 2D coordinate scenes
+        // (Curve2D, VectorField, PhasePortrait, DomainColoring, LpPolytope, ModularEC).
+        let show_cartesian_ticks = has_plot
+            && matches!(
+                self.viewport.kind,
+                SceneKind::Curve2D
+                    | SceneKind::VectorField
+                    | SceneKind::PhasePortrait
+                    | SceneKind::DomainColoring
+                    | SceneKind::LpPolytope
+                    | SceneKind::ModularEC
+            );
+        let (x_positioned, y_positioned) = if show_cartesian_ticks {
             let mut xs: Vec<(f32, String)> = Vec::new();
             let mut last_x_px = f32::NEG_INFINITY;
             let mut has_origin_x = false;
+            let is_complex = self.viewport.kind == SceneKind::DomainColoring;
             for &tx in x_ticks.iter() {
                 let (lx, _) = self.viewport.world_to_local(tx, 0.0, canvas_w, canvas_h);
                 if lx.is_finite() && lx >= 44.0 && lx <= canvas_w - 28.0 && (lx - last_x_px) >= 64.0
@@ -984,7 +1173,12 @@ impl Render for PlotView {
                 let (_, ly) = self.viewport.world_to_local(0.0, ty, canvas_w, canvas_h);
                 if ly.is_finite() && ly >= 14.0 && ly <= canvas_h - 32.0 && (ly - last_y_px) >= 40.0
                 {
-                    ys.push((ly, format_tick_label(ty)));
+                    let lbl = if is_complex && ty.abs() > 1e-12 {
+                        format!("{}i", format_tick_label(ty))
+                    } else {
+                        format_tick_label(ty)
+                    };
+                    ys.push((ly, lbl));
                     last_y_px = ly;
                 }
             }
@@ -992,6 +1186,77 @@ impl Render for PlotView {
         } else {
             (Vec::new(), Vec::new())
         };
+
+        // Projected 3D X / Y / Z axis tip labels & scene legend for Surface3D / Frenet3D.
+        let mut labels_3d: Vec<(f32, f32, String, Hsla)> = Vec::new();
+        let mut legend_badge: Option<String> = None;
+        if let Some(rs) = &rich_snap {
+            match rs.as_ref() {
+                RichSceneData::Surface3D { z_min, z_max, .. } => {
+                    let scale3 = f64::from(canvas_w.min(canvas_h)) * 0.145;
+                    let cx3 = canvas_w * 0.5;
+                    let cy3 = canvas_h * 0.5;
+                    for (end, lbl, col) in [
+                        ([3.25, 0.0, 0.0], "X", hsla(0.02, 0.72, 0.56, 0.95)),
+                        ([0.0, 3.25, 0.0], "Y", hsla(0.45, 0.68, 0.44, 0.95)),
+                        ([0.0, 0.0, 2.45], "Z", hsla(0.64, 0.70, 0.56, 0.95)),
+                    ] {
+                        let (sx, sy, _) = orbit_snap.project(end, cx3, cy3, scale3);
+                        if sx.is_finite()
+                            && sy.is_finite()
+                            && sx >= 8.0
+                            && sx <= canvas_w - 24.0
+                            && sy >= 8.0
+                            && sy <= canvas_h - 24.0
+                        {
+                            labels_3d.push((sx - 8.0, sy - 8.0, lbl.to_owned(), col));
+                        }
+                    }
+                    legend_badge = Some(format!(
+                        "z ∈ [{}, {}]",
+                        format_tick_label(*z_min),
+                        format_tick_label(*z_max)
+                    ));
+                }
+                RichSceneData::Frenet3D { .. } => {
+                    let scale3 = f64::from(canvas_w.min(canvas_h)) * 0.34;
+                    let cx3 = canvas_w * 0.5;
+                    let cy3 = canvas_h * 0.5;
+                    for (end, lbl, col) in [
+                        ([1.32, 0.0, 0.0], "X", hsla(0.02, 0.72, 0.56, 0.95)),
+                        ([0.0, 1.32, 0.0], "Y", hsla(0.45, 0.68, 0.44, 0.95)),
+                        ([0.0, 0.0, 1.32], "Z", hsla(0.64, 0.70, 0.56, 0.95)),
+                    ] {
+                        let (sx, sy, _) = orbit_snap.project(end, cx3, cy3, scale3);
+                        if sx.is_finite()
+                            && sy.is_finite()
+                            && sx >= 8.0
+                            && sx <= canvas_w - 24.0
+                            && sy >= 8.0
+                            && sy <= canvas_h - 24.0
+                        {
+                            labels_3d.push((sx - 8.0, sy - 8.0, lbl.to_owned(), col));
+                        }
+                    }
+                    legend_badge = Some("T (coral) · N (teal) · B (violet)".to_owned());
+                }
+                RichSceneData::DomainColoring { .. } => {
+                    legend_badge =
+                        Some("arg(f) = hue · |f| = contours · zero = ● · pole = ○".to_owned());
+                }
+                RichSceneData::LpPolytope {
+                    optimum: Some((ox_v, oy_v)),
+                    ..
+                } => {
+                    legend_badge = Some(format!(
+                        "opt ({}, {})",
+                        format_tick_label(*ox_v),
+                        format_tick_label(*oy_v)
+                    ));
+                }
+                _ => {}
+            }
+        }
 
         // Cardinal polar angle labels (`0° / 90° / 180° / 270°` or `0 / π/2 / π / 3π/2`) + ring ticks.
         let polar_labels: Vec<(f32, f32, String)> =
@@ -1146,7 +1411,7 @@ impl Render for PlotView {
                                         .on_click(cx.listener(|_, _, _, cx| {
                                             cx.emit(PlotViewEvent::CloseRequested);
                                         }))
-                                        .child("✕"),
+                                        .child("×"),
                                 ),
                         ),
                 )
@@ -1265,6 +1530,42 @@ impl Render for PlotView {
                                 .child(lbl)
                         }))
                     })
+                    // Projected 3D X / Y / Z axis tip labels
+                    .when(!labels_3d.is_empty(), |container| {
+                        container.children(labels_3d.into_iter().map(|(x, y, lbl, col)| {
+                            div()
+                                .absolute()
+                                .left(px(x.max(4.0)))
+                                .top(px(y.max(4.0)))
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(label_bg)
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(col)
+                                .child(lbl)
+                        }))
+                    })
+                    // Compact floating rich-scene legend badge (top-right)
+                    .when_some(legend_badge, |container, text| {
+                        container.child(
+                            div()
+                                .absolute()
+                                .top(px(10.0))
+                                .right(px(10.0))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(label_bg)
+                                .border_1()
+                                .border_color(to_gpui(c.border.with_alpha(0.75)))
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(to_gpui(c.muted))
+                                .child(text),
+                        )
+                    })
                     .when(!has_plot, |container| {
                         let msg = self
                             .error_message
@@ -1336,6 +1637,17 @@ impl Render for PlotView {
                     .child(hover_text),
             )
     }
+}
+
+/// Adjusts `vp.y_min` / `vp.y_max` around their midpoint so 1 world unit along X equals 1 world
+/// unit along Y on a canvas with aspect ratio `width / height` (keeps circles circular!).
+fn fit_equal_aspect_viewport(vp: &mut PlotViewport, aspect: f32) {
+    let a = f64::from(aspect.clamp(0.4, 2.5));
+    let x_span = (vp.x_max - vp.x_min).abs().max(1e-6);
+    let y_mid = f64::midpoint(vp.y_min, vp.y_max);
+    let half_y = 0.5 * (x_span / a);
+    vp.y_min = y_mid - half_y;
+    vp.y_max = y_mid + half_y;
 }
 
 #[allow(clippy::too_many_arguments)]

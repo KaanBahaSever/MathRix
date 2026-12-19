@@ -198,11 +198,13 @@ pub fn to_svg(math_box: &MathBox, fg_hex: &str, op_hex: &str) -> String {
                 points,
                 stroke_width,
                 role,
+                ..
             }
             | LayoutItem::IntegralPath {
                 points,
                 stroke_width,
                 role,
+                ..
             } => {
                 if points.len() >= 2 {
                     let color = resolve_color(*role);
@@ -226,6 +228,7 @@ pub fn to_svg(math_box: &MathBox, fg_hex: &str, op_hex: &str) -> String {
                 height,
                 stroke_width,
                 role,
+                ..
             } => {
                 let color = resolve_color(*role);
                 let px = x + pad;
@@ -345,7 +348,7 @@ impl LayoutCtx<'_> {
         let fs = self.style_fs(style);
         let width = self
             .metrics
-            .measure_text_width(&text, fs, font_style == FontStyle::Italic);
+            .measure_text_width_styled(&text, fs, font_style);
         let ascent = self.metrics.run_ascent(fs);
         let descent = self.metrics.run_descent(fs);
         MathBox {
@@ -828,6 +831,7 @@ impl LayoutCtx<'_> {
         items.push(LayoutItem::RadicalPath {
             points,
             stroke_width: rule_h,
+            font_size: fs,
             role: ColorRole::Operator,
         });
         items.push(LayoutItem::RuleRect {
@@ -933,7 +937,7 @@ impl LayoutCtx<'_> {
             body_raw
         };
         let var_box = self.layout_node(&args[1], style, 0, depth);
-        let d_box = self.glyph("d", style, FontStyle::Roman, self.base_role);
+        let d_box = self.glyph("d", style, FontStyle::Roman, ColorRole::Operator);
 
         // Tall balanced integral sign centered around the mathematical axis using STIX Two Math's
         // real OpenType `MATH` display-style variant / vertical assembly dimensions.
@@ -1009,6 +1013,7 @@ impl LayoutCtx<'_> {
             items: vec![LayoutItem::IntegralPath {
                 points: pts,
                 stroke_width: stroke_w,
+                font_size: fs,
                 role: ColorRole::Operator,
             }],
         };
@@ -1350,6 +1355,7 @@ impl LayoutCtx<'_> {
             width: delim_w,
             height: delim_h,
             stroke_width: stroke_w,
+            font_size: fs,
             role: ColorRole::Operator,
         });
         for mut it in inner.items {
@@ -1363,6 +1369,7 @@ impl LayoutCtx<'_> {
             width: delim_w,
             height: delim_h,
             stroke_width: stroke_w,
+            font_size: fs,
             role: ColorRole::Operator,
         });
 
@@ -1572,7 +1579,13 @@ pub fn attach_source_spans(ast: &SurfaceAst, math_box: &mut MathBox) {
             LayoutItem::SlotBox { span, .. } => {
                 *span = slot_spans.next();
             }
-            LayoutItem::GlyphRun { text, span, .. } if !is_synthetic_punctuation(text) => {
+            LayoutItem::GlyphRun {
+                text,
+                style,
+                role,
+                span,
+                ..
+            } if !is_synthetic_punctuation(text, *style, *role) => {
                 *span = leaf_spans.next();
             }
             _ => {}
@@ -1608,7 +1621,12 @@ fn item_span(item: &LayoutItem) -> Option<(usize, usize)> {
     }
 }
 
-fn is_synthetic_punctuation(text: &str) -> bool {
+fn is_synthetic_punctuation(text: &str, style: FontStyle, role: ColorRole) -> bool {
+    // Only skip differential `"d"` emitted as upright Roman Operator inside `∫ ... dx`,
+    // NEVER skip ordinary math variable `d` (Italic) or user function `d(x)` (Ink).
+    if text == "d" {
+        return style == FontStyle::Roman && role == ColorRole::Operator;
+    }
     matches!(
         text,
         "+" | "−"
@@ -1621,7 +1639,6 @@ fn is_synthetic_punctuation(text: &str) -> bool {
             | ">"
             | "≥"
             | ","
-            | "d"
             | "→"
             | "!"
             | "°"
@@ -1671,6 +1688,14 @@ fn collect_visual_span_tokens(ast: &SurfaceAst, id: SId, out: &mut Vec<SpanToken
                 let mid = (s0 + base.len()).min(s1);
                 out.push(SpanToken::Leaf(s0, mid));
                 out.push(SpanToken::Leaf((mid + 1).min(s1), s1));
+            } else if let Some(sub_start) = name.find(|c: char| ('₀'..='₉').contains(&c))
+                && sub_start > 0
+                && name[sub_start..].chars().all(|c| ('₀'..='₉').contains(&c))
+            {
+                // Matches `layout_symbol_name`'s two-run split for Unicode subscripts like `x₁`.
+                let mid = (s0 + sub_start).min(s1);
+                out.push(SpanToken::Leaf(s0, mid));
+                out.push(SpanToken::Leaf(mid, s1));
             } else {
                 out.push(SpanToken::Leaf(s0, s1));
             }
@@ -1695,8 +1720,22 @@ fn collect_visual_span_tokens(ast: &SurfaceAst, id: SId, out: &mut Vec<SpanToken
             collect_visual_span_tokens(ast, unwrap_surface_parens(ast, *b), out, next);
         }
         SNodeKind::Pow(a, b) => {
+            // Mirror `layout_node`'s `x^(1/n) -> nthroot(n, x)` visual order (`index` then `base`).
+            let exp_unwrapped = unwrap_surface_parens(ast, *b);
+            if let SNodeKind::Div(num, den) = ast.get(exp_unwrapped).kind
+                && matches!(&ast.get(unwrap_surface_parens(ast, num)).kind, SNodeKind::IntLit(s) if s == "1")
+            {
+                let den_unwrapped = unwrap_surface_parens(ast, den);
+                let is_sqrt =
+                    matches!(&ast.get(den_unwrapped).kind, SNodeKind::IntLit(s) if s == "2");
+                if !is_sqrt {
+                    collect_visual_span_tokens(ast, den_unwrapped, out, next);
+                }
+                collect_visual_span_tokens(ast, *a, out, next);
+                return;
+            }
             collect_visual_span_tokens(ast, *a, out, next);
-            collect_visual_span_tokens(ast, unwrap_surface_parens(ast, *b), out, next);
+            collect_visual_span_tokens(ast, exp_unwrapped, out, next);
         }
         SNodeKind::Sqrt { index, radicand } => {
             if let Some(i) = index {

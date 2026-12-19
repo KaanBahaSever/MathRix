@@ -57,10 +57,13 @@ impl OrbitCamera {
         let y2 = y1 * cp - z1 * sp;
         let z2 = y1 * sp + z1 * cp;
 
-        let cam_dist = 8.5 / self.zoom.clamp(0.35, 3.5);
-        let persp = cam_dist / (cam_dist - y2).max(1.2);
-        let sx = cx + (x1 * scale * persp) as f32;
-        let sy_px = cy - (z2 * scale * persp) as f32;
+        // Keep camera safely outside the mesh bounding sphere (`cam_dist = 10.5`) and apply
+        // zoom multiplicatively to screen scale so high zoom never clips or flattens perspective.
+        let cam_dist = 10.5_f64;
+        let eff_scale = scale * self.zoom.clamp(0.35, 3.5);
+        let persp = cam_dist / (cam_dist - y2).max(2.5);
+        let sx = cx + (x1 * eff_scale * persp) as f32;
+        let sy_px = cy - (z2 * eff_scale * persp) as f32;
         (sx, sy_px, y2)
     }
 }
@@ -146,14 +149,28 @@ pub fn compile_rich_scene(
     expr: &str,
     viewport: &PlotViewport,
 ) -> Result<RichSceneData, String> {
+    compile_rich_scene_with_options(kind, expr, viewport, 1.0, false)
+}
+
+/// Compiles & samples a rich mathematical scene with canvas `aspect_ratio` (`width / height`) and
+/// optional lightweight `interactive_preview` mode for lag-free panning/zooming.
+pub fn compile_rich_scene_with_options(
+    kind: SceneKind,
+    expr: &str,
+    viewport: &PlotViewport,
+    aspect_ratio: f32,
+    interactive_preview: bool,
+) -> Result<RichSceneData, String> {
     match kind {
         SceneKind::Surface3D => build_surface_3d(expr),
         SceneKind::Frenet3D => build_frenet_3d(expr),
-        SceneKind::VectorField => build_vector_field(expr, viewport, false),
-        SceneKind::PhasePortrait => build_vector_field(expr, viewport, true),
-        SceneKind::DomainColoring => build_domain_coloring(expr, viewport),
-        SceneKind::LpPolytope => Ok(build_lp_polytope(expr)),
-        SceneKind::ModularEC => Ok(build_modular_ec(expr)),
+        SceneKind::VectorField => build_vector_field(expr, viewport, false, interactive_preview),
+        SceneKind::PhasePortrait => build_vector_field(expr, viewport, true, interactive_preview),
+        SceneKind::DomainColoring => {
+            build_domain_coloring(expr, viewport, aspect_ratio, interactive_preview)
+        }
+        SceneKind::LpPolytope => build_lp_polytope(expr),
+        SceneKind::ModularEC => build_modular_ec(expr),
         _ => Err(format!("scene kind `{kind:?}` is not a rich scene")),
     }
 }
@@ -249,16 +266,16 @@ fn build_surface_3d(expr: &str) -> Result<RichSceneData, String> {
         for ix in 0..=grid_n {
             let x = -bound + 2.0 * bound * (ix as f64) / (grid_n as f64);
             let z = eval_snode_env(&parsed.ast, parsed.ast.root, &[("x", x), ("y", y)], 0);
-            let z_clamped = if z.is_finite() {
-                z.clamp(-8.0, 8.0)
-            } else {
-                0.0
-            };
-            if z.is_finite() {
+            if z.is_finite() && z.abs() <= 1e4 {
+                let z_clamped = z.clamp(-8.0, 8.0);
                 z_min = z_min.min(z_clamped);
                 z_max = z_max.max(z_clamped);
+                verts.push([x, y, z_clamped]);
+            } else {
+                // Keep non-finite poles/holes as `NaN` so painter skips their quads instead of
+                // synthesizing a fake flat `z = 0` sheet over singularities.
+                verts.push([x, y, f64::NAN]);
             }
-            verts.push([x, y, z_clamped]);
         }
     }
     if !z_min.is_finite() || !z_max.is_finite() {
@@ -353,6 +370,7 @@ fn build_vector_field(
     expr: &str,
     viewport: &PlotViewport,
     is_phase: bool,
+    interactive_preview: bool,
 ) -> Result<RichSceneData, String> {
     let trimmed = expr.trim();
     let parsed = parse(trimmed, &ParseConfig::default());
@@ -395,7 +413,7 @@ fn build_vector_field(
     }
 
     let mut streamlines = Vec::new();
-    if is_phase {
+    if is_phase && !interactive_preview {
         let cancel = CancelToken::new();
         let opts = Rk45Config {
             rtol: 1e-4,
@@ -458,10 +476,23 @@ fn build_vector_field(
     })
 }
 
-fn build_domain_coloring(expr: &str, viewport: &PlotViewport) -> Result<RichSceneData, String> {
+fn build_domain_coloring(
+    expr: &str,
+    viewport: &PlotViewport,
+    aspect_ratio: f32,
+    interactive_preview: bool,
+) -> Result<RichSceneData, String> {
+    let aspect = if aspect_ratio.is_finite() && aspect_ratio > 0.1 {
+        aspect_ratio.clamp(0.4, 2.5)
+    } else {
+        1.0
+    };
+    let base: f32 = if interactive_preview { 112.0 } else { 300.0 };
+    let width = (base * aspect.sqrt()).round().clamp(64.0, 440.0) as u32;
+    let height = (base / aspect.sqrt()).round().clamp(64.0, 440.0) as u32;
     let cfg = DomainColoringConfig {
-        width: 280,
-        height: 280,
+        width,
+        height,
         re_min: viewport.x_min,
         re_max: viewport.x_max,
         im_min: viewport.y_min,
@@ -470,7 +501,7 @@ fn build_domain_coloring(expr: &str, viewport: &PlotViewport) -> Result<RichScen
     };
     let img = render_domain_coloring_rgba(expr, &cfg).map_err(|e| e.to_string())?;
     let mut bgra = img.rgba;
-    // GPUI 0.3 `RenderImage` expects premultiplied BGRA8 (alpha is 255 everywhere so swap(0,2) is exact).
+    // GPUI 0.3 `RenderImage` expects straight BGRA8 (alpha is 255 everywhere so swap(0,2) is exact).
     for px_b in bgra.chunks_exact_mut(4) {
         px_b.swap(0, 2);
     }
@@ -488,29 +519,58 @@ fn build_domain_coloring(expr: &str, viewport: &PlotViewport) -> Result<RichScen
     })
 }
 
-fn build_lp_polytope(expr: &str) -> RichSceneData {
-    // Parse semicolon/comma separated triples `a,b,c` or matrix `[[a1,b1,c1],[a2,b2,c2]]`
-    // representing `a*x + b*y <= c` (with `x >= 0, y >= 0`). Default demo if bare `lp` passed.
+fn build_lp_polytope(expr: &str) -> Result<RichSceneData, String> {
+    // Parse matrix `[[a1,b1,c1],[a2,b2,c2]]` representing `a*x + b*y <= c` (with `x >= 0, y >= 0`).
+    // Optional objective prefix `max(c1*x + c2*y); [[...]]` or `[c1, c2]; [[...]]` computes optimum.
     let trimmed = expr.trim();
-    let parsed = parse(trimmed, &ParseConfig::default());
+    let is_default_demo = trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("lp")
+        || trimmed.eq_ignore_ascii_case("default");
+
+    let (custom_obj, mat_str) = if let Some((lhs, rhs)) = trimmed.split_once(';') {
+        let nums: Vec<f64> = lhs
+            .split(|c: char| !c.is_ascii_digit() && c != '-' && c != '.')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        let obj = if nums.len() >= 2 && nums[0].is_finite() && nums[1].is_finite() {
+            Some((nums[0], nums[1]))
+        } else {
+            None
+        };
+        (obj, rhs.trim())
+    } else {
+        (None, trimmed)
+    };
+
     let mut constraints: Vec<(f64, f64, f64)> = Vec::new();
-    if !parsed.ast.has_errors()
-        && let SNodeKind::Matrix { rows } = &parsed.ast.get(parsed.ast.root).kind
-    {
-        for row in rows {
-            if row.len() == 3 {
-                let a = eval_snode_env(&parsed.ast, row[0], &[], 0);
-                let b = eval_snode_env(&parsed.ast, row[1], &[], 0);
-                let c = eval_snode_env(&parsed.ast, row[2], &[], 0);
-                if a.is_finite() && b.is_finite() && c.is_finite() {
-                    constraints.push((a, b, c));
+    let mut objective = custom_obj;
+    if is_default_demo {
+        // Default textbook LP polytope: max 3x + 5y s.t. x <= 4, 2y <= 12, 3x + 2y <= 18
+        constraints = vec![(1.0, 0.0, 4.0), (0.0, 2.0, 12.0), (3.0, 2.0, 18.0)];
+        objective = Some((3.0, 5.0));
+    } else {
+        let parsed = parse(mat_str, &ParseConfig::default());
+        if !parsed.ast.has_errors()
+            && let SNodeKind::Matrix { rows } = &parsed.ast.get(parsed.ast.root).kind
+        {
+            for row in rows {
+                if row.len() == 3 {
+                    let a = eval_snode_env(&parsed.ast, row[0], &[], 0);
+                    let b = eval_snode_env(&parsed.ast, row[1], &[], 0);
+                    let c = eval_snode_env(&parsed.ast, row[2], &[], 0);
+                    if a.is_finite() && b.is_finite() && c.is_finite() {
+                        constraints.push((a, b, c));
+                    }
                 }
             }
         }
-    }
-    if constraints.is_empty() {
-        // Default textbook LP polytope: x <= 4, 2y <= 12, 3x + 2y <= 18
-        constraints = vec![(1.0, 0.0, 4.0), (0.0, 2.0, 12.0), (3.0, 2.0, 18.0)];
+        if constraints.is_empty() {
+            return Err(
+                "invalid LP constraints (use `[[a1,b1,c1],[a2,b2,c2]]` for a*x + b*y <= c)"
+                    .to_owned(),
+            );
+        }
     }
 
     let mut lines = vec![(-1.0, 0.0, 0.0), (0.0, -1.0, 0.0)];
@@ -547,30 +607,58 @@ fn build_lp_polytope(expr: &str) -> RichSceneData {
                 .total_cmp(&(b.1 - cy).atan2(b.0 - cx))
         });
     }
-    let optimum = pts
-        .iter()
-        .copied()
-        .max_by(|a, b| (3.0 * a.0 + 5.0 * a.1).total_cmp(&(3.0 * b.0 + 5.0 * b.1)));
+    let optimum = objective.and_then(|(c1, c2)| {
+        pts.iter()
+            .copied()
+            .max_by(|a, b| (c1 * a.0 + c2 * a.1).total_cmp(&(c1 * b.0 + c2 * b.1)))
+    });
 
-    RichSceneData::LpPolytope {
+    Ok(RichSceneData::LpPolytope {
         expr: trimmed.to_owned(),
         constraints,
         polygon: pts,
         optimum,
-    }
+    })
 }
 
-fn build_modular_ec(expr: &str) -> RichSceneData {
-    // Accepts `[p, a, b]` or `"17, 2, 2"` (defaults to E(F_17): y^2 = x^3 + 2x + 2).
-    let nums: Vec<i64> = expr
-        .split(|c: char| !c.is_ascii_digit() && c != '-')
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<i64>().ok())
-        .collect();
-    let (p, a, b) = if nums.len() >= 3 && nums[0] >= 5 && nums[0] <= 257 {
-        (nums[0] as u64, nums[1], nums[2])
-    } else {
+fn is_small_prime(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    let mut d = 2u64;
+    while d * d <= n {
+        if n % d == 0 {
+            return false;
+        }
+        d += 1;
+    }
+    true
+}
+
+fn build_modular_ec(expr: &str) -> Result<RichSceneData, String> {
+    // Accepts `[p, a, b]` or `"17, 2, 2"` (defaults to E(F_17): y^2 = x^3 + 2x + 2 only if empty).
+    let trimmed = expr.trim();
+    let (p, a, b) = if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("ec")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
         (17u64, 2i64, 2i64)
+    } else {
+        let nums: Vec<i64> = trimmed
+            .split(|c: char| !c.is_ascii_digit() && c != '-')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<i64>().ok())
+            .collect();
+        if nums.len() < 3 {
+            return Err("Modular EC expects `[p, a, b]` (prime 5 <= p <= 257)".to_owned());
+        }
+        let p_raw = nums[0];
+        if !(5..=257).contains(&p_raw) || !is_small_prime(p_raw as u64) {
+            return Err(format!(
+                "Modular EC modulus `p = {p_raw}` must be a prime between 5 and 257"
+            ));
+        }
+        (p_raw as u64, nums[1], nums[2])
     };
     let a_m = a.rem_euclid(p as i64) as u64;
     let b_m = b.rem_euclid(p as i64) as u64;
@@ -586,13 +674,13 @@ fn build_modular_ec(expr: &str) -> RichSceneData {
         }
     }
     let order = points.len() + 1;
-    RichSceneData::ModularEC {
+    Ok(RichSceneData::ModularEC {
         p,
         a,
         b,
         points,
         order,
-    }
+    })
 }
 
 #[inline]
@@ -658,15 +746,21 @@ pub fn paint_rich_scene(
             let z_norm_scale = 1.6 / z_span.max(1.0);
             let stride = grid_n + 1;
 
-            // Paint 3D reference axes first
-            let axis_col = to_gpui(theme.colors.muted.with_alpha(0.50));
+            // Paint color-coded 3D reference axes (X coral, Y teal, Z indigo)
+            let x_axis_col = hsla(0.02, 0.72, 0.56, 0.72);
+            let y_axis_col = hsla(0.45, 0.68, 0.44, 0.72);
+            let z_axis_col = hsla(0.64, 0.70, 0.56, 0.72);
             let o3 = cam.project([0.0, 0.0, 0.0], cx, cy, scale);
-            for end in [[3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 2.2]] {
+            for (end, col) in [
+                ([3.0, 0.0, 0.0], x_axis_col),
+                ([0.0, 3.0, 0.0], y_axis_col),
+                ([0.0, 0.0, 2.2], z_axis_col),
+            ] {
                 let p = cam.project(end, cx, cy, scale);
-                stroke_line(window, o3.0, o3.1, p.0, p.1, 1.2, axis_col);
+                stroke_line(window, o3.0, o3.1, p.0, p.1, 1.5, col);
             }
 
-            // Collect depth-sorted quads for painter's algorithm
+            // Collect depth-sorted quads for painter's algorithm (skipping non-finite pole cells)
             let mut quads: Vec<DepthQuad> = Vec::with_capacity((*grid_n) * (*grid_n));
             for iy in 0..*grid_n {
                 for ix in 0..*grid_n {
@@ -675,6 +769,9 @@ pub fn paint_rich_scene(
                     let i11 = i00 + stride + 1;
                     let i01 = i00 + stride;
                     let raw = [verts[i00], verts[i10], verts[i11], verts[i01]];
+                    if raw.iter().any(|p| !p[2].is_finite()) {
+                        continue;
+                    }
                     let avg_z = 0.25 * (raw[0][2] + raw[1][2] + raw[2][2] + raw[3][2]);
                     let t_col = ((avg_z - z_min) / z_span).clamp(0.0, 1.0);
                     let mut proj = [(0.0f32, 0.0f32); 4];
@@ -818,17 +915,32 @@ pub fn paint_rich_scene(
                 }
             }
         }
-        RichSceneData::DomainColoring { image, .. } => {
+        RichSceneData::DomainColoring {
+            image,
+            re_min,
+            re_max,
+            im_min,
+            im_max,
+            ..
+        } => {
+            // Paint the cached bitmap at its exact world-space rectangle mapped through the live
+            // viewport so panning slides smoothly at 120 FPS until mouse-up triggers crisp rebuild.
+            let (lx0, ly_top) = viewport.world_to_local(*re_min, *im_max, w, h);
+            let (lx1, ly_bot) = viewport.world_to_local(*re_max, *im_min, w, h);
+            let img_bounds = Bounds::new(
+                point(px(ox + lx0), px(oy + ly_top)),
+                size(px((lx1 - lx0).max(1.0)), px((ly_bot - ly_top).max(1.0))),
+            );
             let _ = window.paint_image(
-                bounds,
-                bounds,
+                img_bounds,
+                img_bounds,
                 Corners::default(),
                 Arc::clone(image),
                 0,
                 false,
             );
             // Subtle white hairline Re/Im axes over the complex plane
-            let axis_col = hsla(0.0, 0.0, 1.0, 0.45);
+            let axis_col = hsla(0.0, 0.0, 1.0, 0.50);
             let (ax, ay) = viewport.world_to_local(0.0, 0.0, w, h);
             if ay >= 0.0 && ay <= h {
                 stroke_line(window, ox, oy + ay, ox + w, oy + ay, 1.1, axis_col);
@@ -840,30 +952,20 @@ pub fn paint_rich_scene(
         RichSceneData::LpPolytope {
             polygon, optimum, ..
         } => {
-            let mut max_x = 6.0_f64;
-            let mut max_y = 6.0_f64;
-            for &(px_v, py_v) in polygon {
-                max_x = max_x.max(px_v * 1.25);
-                max_y = max_y.max(py_v * 1.25);
-            }
-            let vp = PlotViewport {
-                kind: SceneKind::LpPolytope,
-                x_min: -max_x * 0.12,
-                x_max: max_x,
-                y_min: -max_y * 0.12,
-                y_max: max_y,
-                theta_min: 0.0,
-                theta_max: std::f64::consts::TAU,
-            };
+            // Honor the live interactive `viewport` so pan/zoom and hover readouts stay 100% synced!
             let axis_col = to_gpui(theme.colors.muted.with_alpha(0.6));
-            let (ax, ay) = vp.world_to_local(0.0, 0.0, w, h);
-            stroke_line(window, ox, oy + ay, ox + w, oy + ay, 1.3, axis_col);
-            stroke_line(window, ox + ax, oy, ox + ax, oy + h, 1.3, axis_col);
+            let (ax, ay) = viewport.world_to_local(0.0, 0.0, w, h);
+            if ay >= 0.0 && ay <= h {
+                stroke_line(window, ox, oy + ay, ox + w, oy + ay, 1.3, axis_col);
+            }
+            if ax >= 0.0 && ax <= w {
+                stroke_line(window, ox + ax, oy, ox + ax, oy + h, 1.3, axis_col);
+            }
 
             if polygon.len() >= 3 {
                 let mut pb = PathBuilder::fill();
                 for (i, &(vx, vy)) in polygon.iter().enumerate() {
-                    let (lx, ly) = vp.world_to_local(vx, vy, w, h);
+                    let (lx, ly) = viewport.world_to_local(vx, vy, w, h);
                     if i == 0 {
                         pb.move_to(point(px(ox + lx), px(oy + ly)));
                     } else {
@@ -878,12 +980,12 @@ pub fn paint_rich_scene(
                 for i in 0..polygon.len() {
                     let a = polygon[i];
                     let b = polygon[(i + 1) % polygon.len()];
-                    let (x0, y0) = vp.world_to_local(a.0, a.1, w, h);
-                    let (x1, y1) = vp.world_to_local(b.0, b.1, w, h);
+                    let (x0, y0) = viewport.world_to_local(a.0, a.1, w, h);
+                    let (x1, y1) = viewport.world_to_local(b.0, b.1, w, h);
                     stroke_line(window, ox + x0, oy + y0, ox + x1, oy + y1, 2.2, border_col);
                 }
                 for &(vx, vy) in polygon {
-                    let (lx, ly) = vp.world_to_local(vx, vy, w, h);
+                    let (lx, ly) = viewport.world_to_local(vx, vy, w, h);
                     window.paint_quad(fill(
                         Bounds::new(
                             point(px(ox + lx - 4.0), px(oy + ly - 4.0)),
@@ -894,7 +996,7 @@ pub fn paint_rich_scene(
                 }
             }
             if let Some((ox_v, oy_v)) = optimum {
-                let (lx, ly) = vp.world_to_local(*ox_v, *oy_v, w, h);
+                let (lx, ly) = viewport.world_to_local(*ox_v, *oy_v, w, h);
                 window.paint_quad(fill(
                     Bounds::new(
                         point(px(ox + lx - 6.0), px(oy + ly - 6.0)),
@@ -905,47 +1007,32 @@ pub fn paint_rich_scene(
             }
         }
         RichSceneData::ModularEC { p, points, .. } => {
-            let pad = 28.0_f32;
-            let uw = (w - 2.0 * pad).max(40.0);
-            let uh = (h - 2.0 * pad).max(40.0);
-            let side = uw.min(uh);
-            let gx0 = ox + (w - side) * 0.5;
-            let gy0 = oy + (h - side) * 0.5;
-            let pf = (*p as f32).max(2.0);
+            // Render lattice directly in world coordinates `[0, p] x [0, p]` via live `viewport`
+            // so pan, zoom, axis ticks, and hover readouts stay 100% locked together!
+            let pf = (*p as f64).max(2.0);
             let grid_col = to_gpui(theme.colors.text.with_alpha(0.10));
-
             let step = if *p <= 29 { 1 } else { (*p / 16).max(1) };
             let mut k = 0u64;
             while k <= *p {
-                let f = (k as f32) / pf;
-                stroke_line(
-                    window,
-                    gx0 + f * side,
-                    gy0,
-                    gx0 + f * side,
-                    gy0 + side,
-                    1.0,
-                    grid_col,
-                );
-                stroke_line(
-                    window,
-                    gx0,
-                    gy0 + f * side,
-                    gx0 + side,
-                    gy0 + f * side,
-                    1.0,
-                    grid_col,
-                );
+                let kf = k as f64;
+                let (vx, vy0) = viewport.world_to_local(kf, 0.0, w, h);
+                let (_, vy1) = viewport.world_to_local(kf, pf, w, h);
+                stroke_line(window, ox + vx, oy + vy0, ox + vx, oy + vy1, 1.0, grid_col);
+
+                let (hx0, hy) = viewport.world_to_local(0.0, kf, w, h);
+                let (hx1, _) = viewport.world_to_local(pf, kf, w, h);
+                stroke_line(window, ox + hx0, oy + hy, ox + hx1, oy + hy, 1.0, grid_col);
                 k += step;
             }
-            // Horizontal symmetry axis y = p / 2
-            let sym_y = gy0 + side * 0.5;
+            // Horizontal symmetry line y = p / 2
+            let (sx0, sym_y) = viewport.world_to_local(0.0, pf * 0.5, w, h);
+            let (sx1, _) = viewport.world_to_local(pf, pf * 0.5, w, h);
             stroke_line(
                 window,
-                gx0,
-                sym_y,
-                gx0 + side,
-                sym_y,
+                ox + sx0,
+                oy + sym_y,
+                ox + sx1,
+                oy + sym_y,
                 1.3,
                 to_gpui(theme.plot[1].with_alpha(0.45)),
             );
@@ -953,11 +1040,10 @@ pub fn paint_rich_scene(
             let dot_col = to_gpui(theme.plot[0]);
             let dot_r = if *p <= 29 { 5.0_f32 } else { 3.0_f32 };
             for &(x_i, y_i) in points {
-                let px_x = gx0 + ((x_i as f32 + 0.5) / pf) * side;
-                let px_y = gy0 + side - ((y_i as f32 + 0.5) / pf) * side;
+                let (lx, ly) = viewport.world_to_local(x_i as f64, y_i as f64, w, h);
                 window.paint_quad(fill(
                     Bounds::new(
-                        point(px(px_x - dot_r), px(px_y - dot_r)),
+                        point(px(ox + lx - dot_r), px(oy + ly - dot_r)),
                         size(px(dot_r * 2.0), px(dot_r * 2.0)),
                     ),
                     dot_col,

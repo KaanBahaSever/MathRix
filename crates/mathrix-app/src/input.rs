@@ -5,11 +5,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
-    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
+    size,
 };
 use mathrix_editor::{paint_math_box_interactive, surface_ast_to_dnode};
 use mathrix_ir::{DNode, SNodeKind, SurfaceAst};
@@ -114,6 +115,7 @@ pub(crate) struct ExprInput {
     cached_2d_box: Option<Arc<MathBox>>,
     cached_visual_slots: Vec<Range<usize>>,
     last_math_origin: Option<Point<Pixels>>,
+    scroll_x: f32,
 }
 
 impl EventEmitter<InputEvent> for ExprInput {}
@@ -143,6 +145,7 @@ impl ExprInput {
             cached_2d_box: None,
             cached_visual_slots: Vec::new(),
             last_math_origin: None,
+            scroll_x: 0.0,
         }
     }
 
@@ -206,7 +209,7 @@ impl ExprInput {
             (None, Vec::new())
         } else {
             let dnode = surface_ast_to_dnode(&parsed.ast);
-            let metrics = MathMetrics::default_tex();
+            let metrics = MathMetrics::stix_two_math();
             let mut raw_box = layout_dnode_with_role(&dnode, 20.5, &metrics, ColorRole::Ink);
             attach_source_spans(&parsed.ast, &mut raw_box);
             let boxed = Arc::new(raw_box);
@@ -240,6 +243,16 @@ impl ExprInput {
         cx: &mut Context<'_, Self>,
     ) {
         self.palette = palette;
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
+    /// Updates only the placeholder text (e.g., when switching Graphing Studio modes).
+    pub(crate) fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.placeholder = placeholder.into();
         cx.notify();
     }
@@ -514,7 +527,7 @@ impl ExprInput {
         }
         clamp_char_boundary(
             &self.content,
-            line.closest_index_for_x(position.x - bounds.left()),
+            line.closest_index_for_x(position.x - bounds.left() + px(self.scroll_x)),
         )
     }
 
@@ -919,7 +932,7 @@ impl Element for InputTextElement {
         style.size.width = relative(1.0).into();
         let active_2d = self.input.update(cx, |inp, _| inp.ensure_2d_cache());
         style.size.height = match active_2d {
-            Some(mbox) => px((mbox.height() + 8.0).clamp(24.0, 92.0)).into(),
+            Some(mbox) => px((mbox.height() + 10.0).clamp(26.0, 128.0)).into(),
             None => window.line_height().into(),
         };
         (window.request_layout(style, [], cx), ())
@@ -1067,48 +1080,68 @@ impl Element for InputTextElement {
         );
         if let Some(m2d) = prepaint.math_2d.take() {
             let mbox = m2d.math_box;
+            let avail_w = f32::from(bounds.size.width).max(32.0);
+            let caret_local_x = estimate_math_caret_x(&mbox, m2d.active_slot, m2d.cursor_offset);
+            let prev_scroll = self.input.read(cx).scroll_x;
+            let scroll_x =
+                update_caret_scroll(prev_scroll, caret_local_x, mbox.width + 12.0, avail_w);
             let origin_y =
                 bounds.origin.y + ((bounds.size.height - px(mbox.height())) * 0.5).max(px(0.0));
-            let origin = point(bounds.origin.x + px(2.0), origin_y);
+            let origin = point(bounds.origin.x + px(2.0 - scroll_x), origin_y);
             let show_caret = focus_handle.is_focused(window) && m2d.selection_range.is_none();
-            paint_math_box_interactive(
-                &mbox,
-                Bounds::new(origin, size(px(mbox.width), px(mbox.height()))),
-                &m2d.theme,
-                m2d.active_slot,
-                Some(m2d.cursor_offset),
-                m2d.selection_range,
-                show_caret,
-                window,
-                cx,
-            );
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                paint_math_box_interactive(
+                    &mbox,
+                    Bounds::new(origin, size(px(mbox.width), px(mbox.height()))),
+                    &m2d.theme,
+                    m2d.active_slot,
+                    Some(m2d.cursor_offset),
+                    m2d.selection_range,
+                    show_caret,
+                    window,
+                    cx,
+                );
+            });
             self.input.update(cx, |input, _| {
                 input.last_math_origin = Some(origin);
                 input.last_bounds = Some(bounds);
+                input.scroll_x = scroll_x;
             });
             return;
         }
-        if let Some(sel) = prepaint.selection.take() {
-            window.paint_quad(sel);
-        }
         if let Some(line) = prepaint.line.take() {
-            let _ = line.paint(
-                bounds.origin,
-                window.line_height(),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-            if focus_handle.is_focused(window)
-                && let Some(cursor) = prepaint.cursor.take()
-            {
-                window.paint_quad(cursor);
-            }
+            let avail_w = f32::from(bounds.size.width).max(32.0);
+            let cursor_idx = self.input.read(cx).cursor_offset();
+            let caret_local_x = f32::from(line.x_for_index(cursor_idx));
+            let prev_scroll = self.input.read(cx).scroll_x;
+            let total_w = f32::from(line.width) + 12.0;
+            let scroll_x = update_caret_scroll(prev_scroll, caret_local_x, total_w, avail_w);
+            let text_origin = point(bounds.origin.x - px(scroll_x), bounds.origin.y);
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                if let Some(mut sel) = prepaint.selection.take() {
+                    sel.bounds.origin.x -= px(scroll_x);
+                    window.paint_quad(sel);
+                }
+                let _ = line.paint(
+                    text_origin,
+                    window.line_height(),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                if focus_handle.is_focused(window)
+                    && let Some(mut cursor) = prepaint.cursor.take()
+                {
+                    cursor.bounds.origin.x -= px(scroll_x);
+                    window.paint_quad(cursor);
+                }
+            });
             self.input.update(cx, |input, _| {
                 input.last_layout = Some(line);
                 input.last_bounds = Some(bounds);
                 input.last_math_origin = None;
+                input.scroll_x = scroll_x;
             });
         }
     }
@@ -1163,6 +1196,76 @@ impl Render for ExprInput {
             .text_color(self.palette.text)
             .child(InputTextElement { input: cx.entity() })
     }
+}
+
+fn update_caret_scroll(prev_scroll: f32, caret_x: f32, content_w: f32, avail_w: f32) -> f32 {
+    let max_scroll = (content_w - avail_w).max(0.0);
+    if max_scroll <= 0.5 {
+        return 0.0;
+    }
+    let margin = 20.0_f32.min(avail_w * 0.25);
+    let mut s = prev_scroll.clamp(0.0, max_scroll);
+    if caret_x - s > avail_w - margin {
+        s = caret_x - (avail_w - margin);
+    } else if caret_x - s < margin {
+        s = caret_x - margin;
+    }
+    s.clamp(0.0, max_scroll)
+}
+
+fn estimate_math_caret_x(math_box: &MathBox, active_slot: Option<usize>, cursor: usize) -> f32 {
+    if let Some(target_slot) = active_slot {
+        let mut slot_idx = 0usize;
+        for item in &math_box.items {
+            if let LayoutItem::SlotBox { x, width, .. } = item {
+                if slot_idx == target_slot {
+                    return *x + *width * 0.5;
+                }
+                slot_idx += 1;
+            }
+        }
+    }
+    let mut best_inside: Option<(usize, f32)> = None;
+    let mut best_before: Option<(usize, f32)> = None;
+    let mut max_end = 0usize;
+    for item in &math_box.items {
+        let (a, b, ix, iw) = match item {
+            LayoutItem::GlyphRun {
+                x,
+                width,
+                span: Some((a, b)),
+                ..
+            }
+            | LayoutItem::SlotBox {
+                x,
+                width,
+                span: Some((a, b)),
+                ..
+            } => (*a, *b, *x, *width),
+            _ => continue,
+        };
+        max_end = max_end.max(b);
+        if cursor >= a && cursor <= b {
+            let span_len = b.saturating_sub(a);
+            let frac = if span_len == 0 {
+                0.0
+            } else {
+                (cursor - a) as f32 / (span_len as f32)
+            };
+            if best_inside.is_none_or(|(pl, _)| span_len < pl) {
+                best_inside = Some((span_len, ix + iw * frac));
+            }
+        } else if b < cursor && best_before.is_none_or(|(pb, _)| b >= pb) {
+            best_before = Some((b, ix + iw + 2.0));
+        }
+    }
+    if let Some((_, x)) = best_inside {
+        return x;
+    }
+    if cursor > max_end && max_end > 0 {
+        return math_box.width + 2.0;
+    }
+    best_before.map_or(math_box.width + 2.0, |(_, x)| x)
 }
 
 fn clamp_char_boundary(s: &str, idx: usize) -> usize {

@@ -232,12 +232,23 @@ impl MathMetrics {
     /// from the embedded `STIXTwoMath-Regular.otf` font's `hmtx` and OpenType `MATH` italic
     /// correction tables, guaranteeing zero overlap or clipping between adjacent runs.
     pub fn measure_text_width(&self, text: &str, font_size: f32, italic: bool) -> f32 {
-        let fs = sanitize_font_size(font_size);
         let style = if italic {
             crate::box_model::FontStyle::Italic
         } else {
             crate::box_model::FontStyle::Roman
         };
+        self.measure_text_width_styled(text, font_size, style)
+    }
+
+    /// Measures the exact horizontal advance width (in pixels) of `text` at `font_size` using the
+    /// exact [`crate::box_model::FontStyle`] (Roman, Italic, or Bold).
+    pub fn measure_text_width_styled(
+        &self,
+        text: &str,
+        font_size: f32,
+        style: crate::box_model::FontStyle,
+    ) -> f32 {
+        let fs = sanitize_font_size(font_size);
         crate::stix_font::StixMathFont::global().measure_text_px(text, fs, style)
     }
 

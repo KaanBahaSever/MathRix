@@ -145,6 +145,8 @@ pub enum LayoutItem {
         points: Vec<[f32; 2]>,
         /// Stroke width (pixels).
         stroke_width: f32,
+        /// Exact layout font size (pixels) used for OpenType `MATH` glyph variant/assembly selection.
+        font_size: f32,
         /// Semantic color role.
         role: ColorRole,
     },
@@ -154,6 +156,8 @@ pub enum LayoutItem {
         points: Vec<[f32; 2]>,
         /// Stroke width (pixels).
         stroke_width: f32,
+        /// Exact layout font size (pixels) used for OpenType `MATH` glyph variant/assembly selection.
+        font_size: f32,
         /// Semantic color role (neutral operator ink).
         role: ColorRole,
     },
@@ -171,6 +175,8 @@ pub enum LayoutItem {
         height: f32,
         /// Stroke thickness (pixels).
         stroke_width: f32,
+        /// Exact layout font size (pixels) used for OpenType `MATH` glyph variant/assembly selection.
+        font_size: f32,
         /// Semantic color role.
         role: ColorRole,
     },

@@ -389,14 +389,17 @@ fn hash_math_box(math_box: &MathBox) -> u64 {
             LayoutItem::RadicalPath {
                 points,
                 stroke_width,
+                font_size,
                 role,
             }
             | LayoutItem::IntegralPath {
                 points,
                 stroke_width,
+                font_size,
                 role,
             } => {
                 stroke_width.to_bits().hash(&mut h);
+                font_size.to_bits().hash(&mut h);
                 role.hash(&mut h);
                 for &[px_x, py_y] in points {
                     px_x.to_bits().hash(&mut h);
@@ -410,6 +413,7 @@ fn hash_math_box(math_box: &MathBox) -> u64 {
                 width,
                 height,
                 stroke_width,
+                font_size,
                 role,
             } => {
                 kind.hash(&mut h);
@@ -418,6 +422,7 @@ fn hash_math_box(math_box: &MathBox) -> u64 {
                 width.to_bits().hash(&mut h);
                 height.to_bits().hash(&mut h);
                 stroke_width.to_bits().hash(&mut h);
+                font_size.to_bits().hash(&mut h);
                 role.hash(&mut h);
             }
             LayoutItem::SlotBox {
@@ -462,12 +467,13 @@ fn get_or_rasterize_math_image(
     }
 
     let raster = render_math_box_pixmap(math_box, &palette, clamped_scale, None)?;
-    // GPUI 0.3 `RenderImage` expects premultiplied BGRA8 bytes inside `image::RgbaImage`.
-    // `tiny-skia::Pixmap` already yields premultiplied RGBA8, so an in-place R<->B swap is exact.
+    // GPUI 0.3 Direct3D11 / Metal `RenderImage` expects **straight (un-premultiplied) BGRA8**
+    // inside `image::RgbaImage` (shaders blend with `SRC_ALPHA / INV_SRC_ALPHA`, matching
+    // `gpui::swap_rgba_pa_to_bgra`). `tiny-skia::Pixmap` emits premultiplied RGBA8, so we MUST
+    // un-premultiply RGB by alpha while swapping R<->B to eliminate dark fringing halos on light
+    // themes and thinned edges on dark themes!
     let mut raw = raster.pixmap.take();
-    for px_bytes in raw.chunks_exact_mut(4) {
-        px_bytes.swap(0, 2);
-    }
+    unpremultiply_rgba_to_bgra(&mut raw);
     let rgba_img = image::RgbaImage::from_raw(raster.width_px, raster.height_px, raw)?;
     let frame = image::Frame::new(rgba_img);
     let render_image = Arc::new(RenderImage::new(smallvec::smallvec![frame]));
@@ -487,6 +493,52 @@ fn get_or_rasterize_math_image(
         map.insert(key, entry.clone());
     });
     Some(entry)
+}
+
+/// Converts premultiplied RGBA8 pixels (from `tiny-skia::Pixmap`) in-place into **straight
+/// (un-premultiplied) BGRA8** pixels expected by GPUI 0.3 `RenderImage` (`SRC_ALPHA / INV_SRC_ALPHA`).
+pub fn unpremultiply_rgba_to_bgra(pixels: &mut [u8]) {
+    for px_bytes in pixels.chunks_exact_mut(4) {
+        let a = px_bytes[3];
+        if a == 0 {
+            px_bytes[0] = 0;
+            px_bytes[1] = 0;
+            px_bytes[2] = 0;
+        } else if a == 255 {
+            px_bytes.swap(0, 2);
+        } else {
+            let a_u32 = u32::from(a);
+            let half = a_u32 / 2;
+            let r = ((u32::from(px_bytes[0]) * 255 + half) / a_u32).min(255) as u8;
+            let g = ((u32::from(px_bytes[1]) * 255 + half) / a_u32).min(255) as u8;
+            let b = ((u32::from(px_bytes[2]) * 255 + half) / a_u32).min(255) as u8;
+            px_bytes[0] = b;
+            px_bytes[1] = g;
+            px_bytes[2] = r;
+        }
+    }
+}
+
+/// Maps a UTF-8 byte offset `pos` within `[span_start, span_end]` to a visual fraction in `[0, 1]`,
+/// respecting multi-byte UTF-8 character boundaries (Greek `π`, `θ`, Turkish `ğüşöçı`) cleanly.
+fn span_offset_fraction(text: &str, span_start: usize, span_end: usize, pos: usize) -> f32 {
+    if pos <= span_start || span_end <= span_start {
+        return 0.0;
+    }
+    if pos >= span_end {
+        return 1.0;
+    }
+    let rel_byte = pos - span_start;
+    let span_bytes = span_end - span_start;
+    if text.len() == span_bytes {
+        let total_chars = text.chars().count().max(1);
+        let chars_before = text
+            .char_indices()
+            .take_while(|(idx, _)| *idx < rel_byte)
+            .count();
+        return (chars_before as f32 / total_chars as f32).clamp(0.0, 1.0);
+    }
+    (rel_byte as f32 / span_bytes as f32).clamp(0.0, 1.0)
 }
 
 /// Paints a pre-laid-out [`MathBox`] directly into the GPUI `window` at `bounds.origin`.
@@ -544,15 +596,15 @@ pub fn paint_math_box_interactive(
                     y,
                     width,
                     font_size,
+                    text,
                     span: Some((a, b)),
                     ..
                 } => {
                     let lo = sel_s.max(*a);
                     let hi = sel_e.min(*b);
                     if lo < hi {
-                        let span_len = (*b - *a).max(1) as f32;
-                        let f0 = (lo - *a) as f32 / span_len;
-                        let f1 = (hi - *a) as f32 / span_len;
+                        let f0 = span_offset_fraction(text, *a, *b, lo);
+                        let f1 = span_offset_fraction(text, *a, *b, hi);
                         let rx = (f32::from(ox) + *x + *width * f0).round();
                         let rw = ((*width) * (f1 - f0)).round().max(4.0);
                         let ry = (f32::from(oy) + *y - *font_size * 0.85).round();
@@ -682,12 +734,13 @@ fn resolve_caret_geometry(
     let mut max_end = 0usize;
 
     for item in &math_box.items {
-        let (a, b, ix, iy_top, iw, ih) = match item {
+        let (a, b, ix, iy_top, iw, ih, run_text) = match item {
             LayoutItem::GlyphRun {
                 x,
                 y,
                 width,
                 font_size,
+                text,
                 span: Some((a, b)),
                 ..
             } => (
@@ -697,6 +750,7 @@ fn resolve_caret_geometry(
                 oy_f + *y - *font_size * 0.85,
                 *width,
                 (*font_size * 1.15).clamp(14.0, 32.0),
+                text.as_str(),
             ),
             LayoutItem::SlotBox {
                 x,
@@ -705,17 +759,21 @@ fn resolve_caret_geometry(
                 height,
                 span: Some((a, b)),
                 ..
-            } => (*a, *b, ox_f + *x, oy_f + *y, *width, (*height).max(14.0)),
+            } => (
+                *a,
+                *b,
+                ox_f + *x,
+                oy_f + *y,
+                *width,
+                (*height).max(14.0),
+                "",
+            ),
             _ => continue,
         };
         max_end = max_end.max(b);
         if cursor >= a && cursor <= b {
             let span_len = b.saturating_sub(a);
-            let frac = if span_len == 0 {
-                0.0
-            } else {
-                (cursor - a) as f32 / (span_len as f32)
-            };
+            let frac = span_offset_fraction(run_text, a, b, cursor);
             let cx = ix + iw * frac;
             if best_inside.is_none_or(|(prev_len, ..)| span_len < prev_len) {
                 best_inside = Some((span_len, cx, iy_top, ih));
@@ -935,12 +993,17 @@ impl MathViewCache {
         font_size: f32,
         base_role: ColorRole,
     ) -> Option<Arc<MathBox>> {
+        let safe_fs = if font_size.is_finite() {
+            font_size.clamp(6.0, 256.0)
+        } else {
+            20.0
+        };
         let key = CacheKey {
             kind: 0,
             lhs: String::new(),
             src: src.to_owned(),
             decimal_comma: config.decimal == DecimalMark::Comma,
-            font_size_tenths: (font_size.max(6.0) * 10.0).round() as u32,
+            font_size_tenths: (safe_fs * 10.0).round() as u32,
             role: base_role,
         };
         if let Some(hit) = self.entries.get(&key) {
@@ -953,7 +1016,7 @@ impl MathViewCache {
             self.layout_count = self.layout_count.saturating_add(1);
             Arc::new(layout_dnode_with_role(
                 &dnode,
-                font_size,
+                safe_fs,
                 &self.metrics,
                 base_role,
             ))
@@ -991,12 +1054,17 @@ impl MathViewCache {
         font_size: f32,
         base_role: ColorRole,
     ) -> Option<Arc<MathBox>> {
+        let safe_fs = if font_size.is_finite() {
+            font_size.clamp(6.0, 256.0)
+        } else {
+            20.0
+        };
         let key = CacheKey {
             kind: 1,
             lhs: lhs_label.to_owned(),
             src: rhs_code.to_owned(),
             decimal_comma: config.decimal == DecimalMark::Comma,
-            font_size_tenths: (font_size.max(6.0) * 10.0).round() as u32,
+            font_size_tenths: (safe_fs * 10.0).round() as u32,
             role: base_role,
         };
         if let Some(hit) = self.entries.get(&key) {
@@ -1010,7 +1078,7 @@ impl MathViewCache {
             Arc::new(layout_equation_pair_with_role(
                 lhs_label,
                 &rhs,
-                font_size,
+                safe_fs,
                 &self.metrics,
                 base_role,
             ))
@@ -1137,5 +1205,42 @@ mod tests {
         assert_eq!(to_math_italic("h"), "ℎ");
         assert_eq!(to_math_italic("θ"), "𝜃");
         assert_eq!(to_math_italic("n"), "𝑛");
+    }
+
+    #[test]
+    fn audit_straight_bgra_unpremultiply_and_nan_font_size_cache_isolation() {
+        // 1. Premultiplied light-theme ink [r=10, g=10, b=10, a=128] -> straight [b=20, g=20, r=20, a=128],
+        //    and premultiplied white-on-dark [128, 128, 128, 128] -> straight [255, 255, 255, 128]!
+        let mut px = vec![
+            128, 128, 128, 128, // 50% alpha white -> must unpremultiply to pure white 255!
+            10, 20, 40, 255, // opaque RGBA -> straight BGRA [40, 20, 10, 255]
+            50, 50, 50, 0, // zero alpha -> cleared RGB [0, 0, 0, 0]
+        ];
+        unpremultiply_rgba_to_bgra(&mut px);
+        assert_eq!(&px[0..4], &[255, 255, 255, 128]);
+        assert_eq!(&px[4..8], &[40, 20, 10, 255]);
+        assert_eq!(&px[8..12], &[0, 0, 0, 0]);
+
+        // 2. NaN font_size MUST normalize to 20.0px BEFORE hashing so it NEVER poisons 6.0px lookups!
+        let mut cache = MathViewCache::new();
+        let cfg = ParseConfig::default();
+        let b_nan = cache
+            .layout_code("x^2 + 1", &cfg, f32::NAN, ColorRole::Ink)
+            .unwrap();
+        let b_20 = cache
+            .layout_code("x^2 + 1", &cfg, 20.0, ColorRole::Ink)
+            .unwrap();
+        let b_6 = cache
+            .layout_code("x^2 + 1", &cfg, 6.0, ColorRole::Ink)
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&b_nan, &b_20),
+            "NaN font_size must map to 20.0px cache entry"
+        );
+        assert!(
+            !Arc::ptr_eq(&b_nan, &b_6),
+            "NaN font_size must NEVER poison 6.0px entry"
+        );
+        assert!(b_20.height() > b_6.height() * 2.0);
     }
 }

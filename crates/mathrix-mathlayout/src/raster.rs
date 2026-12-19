@@ -154,6 +154,50 @@ fn fill_stix_glyph(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fill_stix_assembly(
+    pixmap: &mut Pixmap,
+    stix: &StixMathFont,
+    vc: &crate::stix_font::VerticalConstruction,
+    origin_x_dev: f32,
+    baseline_y_dev: f32,
+    font_size_dev: f32,
+    color: Color,
+) {
+    // Merge all assembly segment outlines into a single `tiny_skia::Path` filled once with
+    // `FillRule::Winding` so overlapping OpenType `GlyphAssembly` connectors NEVER double-composite
+    // into dark seam bands on semi-transparent antialiased edges!
+    let du_to_dev = font_size_dev / stix.upm();
+    let mut bridge = SkiaOutlineBridge {
+        pb: PathBuilder::new(),
+        ox: origin_x_dev,
+        oy: baseline_y_dev,
+        scale_px: du_to_dev,
+    };
+    let mut outlined_any = false;
+    for piece in &vc.pieces {
+        bridge.ox = origin_x_dev + piece.x_du * du_to_dev;
+        bridge.oy = baseline_y_dev - piece.y_du * du_to_dev;
+        if stix.outline_glyph(piece.glyph_id, &mut bridge).is_some() {
+            outlined_any = true;
+        }
+    }
+    if outlined_any && let Some(path) = bridge.pb.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(color);
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
 /// Rasterizes a [`MathBox`] using embedded `STIXTwoMath-Regular.otf` Bézier outlines and real
 /// OpenType `MATH` `GlyphVariants`/`GlyphAssembly` onto an anti-aliased high-DPI `tiny_skia::Pixmap`.
 ///
@@ -180,12 +224,11 @@ pub fn render_math_box_pixmap(
     let logical_w = (math_box.width + pad_x * 2.0).max(4.0);
     let logical_h = (math_box.height() + pad_y * 2.0).max(12.0);
 
-    // Clamp device texture dimensions to stay GPU-atlas safe (max 4096 px per side).
-    let raw_w = (logical_w * scale).ceil().max(1.0);
-    let raw_h = (logical_h * scale).ceil().max(1.0);
-    let eff_scale = if raw_w > 4096.0 || raw_h > 4096.0 {
-        let cap = (4096.0 / raw_w.max(raw_h)).clamp(0.25, 1.0);
-        (scale * cap).max(0.5)
+    // Clamp device texture dimensions to stay GPU-atlas safe (max 4096 px per side) while
+    // preserving exact 1:1 aspect ratio even for ultra-wide formulas (> 8192 logical px).
+    let max_dim = logical_w.max(logical_h).max(1.0);
+    let eff_scale = if max_dim * scale > 4096.0 {
+        (4096.0 / max_dim).min(scale)
     } else {
         scale
     };
@@ -283,6 +326,7 @@ pub fn paint_math_box_onto_pixmap(
             LayoutItem::RadicalPath {
                 points,
                 stroke_width,
+                font_size,
                 role,
             } => {
                 if points.len() < 4 {
@@ -294,8 +338,11 @@ pub fn paint_math_box_onto_pixmap(
                 let overbar_y = points[3][1] - *stroke_width * 0.5;
                 let box_bot = points[2][1];
                 let target_h = (box_bot - overbar_y).max(12.0);
-                let base_fs =
-                    (*stroke_width / stix.metrics().radical_rule_thickness).clamp(10.0, 48.0);
+                let base_fs = if font_size.is_finite() && *font_size > 0.0 {
+                    font_size.clamp(6.0, 256.0)
+                } else {
+                    (*stroke_width / stix.metrics().radical_rule_thickness).clamp(6.0, 256.0)
+                };
 
                 if let Some(vc) = stix.build_vertical_glyph('\u{221A}', target_h, base_fs) {
                     let du_to_dev = (base_fs * scale) / stix.upm();
@@ -307,22 +354,21 @@ pub fn paint_math_box_onto_pixmap(
                     let hook_right_dev = ox + hook_right * scale;
                     let baseline_y_dev = snapped_overbar_top + vc.y_max_du * du_to_dev;
                     let origin_x_dev = hook_right_dev - vc.x_max_du * du_to_dev + 1.0;
-                    for piece in &vc.pieces {
-                        fill_stix_glyph(
-                            pixmap,
-                            stix,
-                            piece.glyph_id,
-                            origin_x_dev + piece.x_du * du_to_dev,
-                            baseline_y_dev - piece.y_du * du_to_dev,
-                            base_fs * scale,
-                            color,
-                        );
-                    }
+                    fill_stix_assembly(
+                        pixmap,
+                        stix,
+                        &vc,
+                        origin_x_dev,
+                        baseline_y_dev,
+                        base_fs * scale,
+                        color,
+                    );
                 }
             }
             LayoutItem::IntegralPath {
                 points,
                 stroke_width,
+                font_size,
                 role,
             } => {
                 if points.len() < 2 {
@@ -332,7 +378,11 @@ pub fn paint_math_box_onto_pixmap(
                 let (min_x, min_y, max_x, max_y) = points_bounds(points);
                 let bw = (max_x - min_x).max(8.0);
                 let bh = (max_y - min_y).max(16.0);
-                let base_fs = (*stroke_width / 0.088).clamp(12.0, 48.0);
+                let base_fs = if font_size.is_finite() && *font_size > 0.0 {
+                    font_size.clamp(6.0, 256.0)
+                } else {
+                    (*stroke_width / 0.088).clamp(6.0, 256.0)
+                };
 
                 if let Some(vc) = stix.build_vertical_glyph('\u{222B}', bh, base_fs) {
                     let du_to_dev = (base_fs * scale) / stix.upm();
@@ -343,17 +393,15 @@ pub fn paint_math_box_onto_pixmap(
                     let origin_x_dev = box_cx - vc_w_dev * 0.5 - vc.x_min_du * du_to_dev;
                     let top_dev = box_cy - vc_h_dev * 0.5;
                     let baseline_y_dev = top_dev + vc.y_max_du * du_to_dev;
-                    for piece in &vc.pieces {
-                        fill_stix_glyph(
-                            pixmap,
-                            stix,
-                            piece.glyph_id,
-                            origin_x_dev + piece.x_du * du_to_dev,
-                            baseline_y_dev - piece.y_du * du_to_dev,
-                            base_fs * scale,
-                            color,
-                        );
-                    }
+                    fill_stix_assembly(
+                        pixmap,
+                        stix,
+                        &vc,
+                        origin_x_dev,
+                        baseline_y_dev,
+                        base_fs * scale,
+                        color,
+                    );
                 }
             }
             LayoutItem::StretchyDelim {
@@ -363,14 +411,18 @@ pub fn paint_math_box_onto_pixmap(
                 width,
                 height,
                 stroke_width,
+                font_size,
                 role,
             } => {
                 if *width <= 0.0 || *height <= 0.0 {
                     continue;
                 }
                 let color = palette.color_for_role(*role);
-                let base_fs =
-                    (*stroke_width / stix.metrics().fraction_rule_thickness).clamp(11.0, 48.0);
+                let base_fs = if font_size.is_finite() && *font_size > 0.0 {
+                    font_size.clamp(6.0, 256.0)
+                } else {
+                    (*stroke_width / stix.metrics().fraction_rule_thickness).clamp(6.0, 256.0)
+                };
                 let ch = StixMathFont::delim_char(*kind);
                 if let Some(vc) = stix.build_vertical_glyph(ch, *height, base_fs) {
                     let du_to_dev = (base_fs * scale) / stix.upm();
@@ -381,17 +433,15 @@ pub fn paint_math_box_onto_pixmap(
                     let origin_x_dev = box_cx - vc_w_dev * 0.5 - vc.x_min_du * du_to_dev;
                     let top_dev = box_cy - vc_h_dev * 0.5;
                     let baseline_y_dev = top_dev + vc.y_max_du * du_to_dev;
-                    for piece in &vc.pieces {
-                        fill_stix_glyph(
-                            pixmap,
-                            stix,
-                            piece.glyph_id,
-                            origin_x_dev + piece.x_du * du_to_dev,
-                            baseline_y_dev - piece.y_du * du_to_dev,
-                            base_fs * scale,
-                            color,
-                        );
-                    }
+                    fill_stix_assembly(
+                        pixmap,
+                        stix,
+                        &vc,
+                        origin_x_dev,
+                        baseline_y_dev,
+                        base_fs * scale,
+                        color,
+                    );
                 }
             }
             LayoutItem::SlotBox {
